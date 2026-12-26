@@ -91,6 +91,8 @@ nvcc -O3 -std=c++17 --use_fast_math -arch=sm_89 -I native -I native/include -I n
 
 Prompt-reading speed: `cargo run --release --features cuda -p torsion-sys --example prompt_timing -- [--reps N] [--set name=value]...` prints Torsion's prefill times as JSON, and `python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin>` compares them with `llama-bench` in interleaved rounds.
 
+Decode speed: `torsion bench <model> --ctx 32768`, on an otherwise idle PC, and `python bench/llama_baseline.py --server --reps 2 --bin <llama.cpp build/bin> --model <gguf> -- --n-cpu-moe <N>` for llama.cpp on the same prompts. Try several `N`: which one is fastest depends on the free VRAM. What another program holds in VRAM or RAM is missing for the experts, so compare runs of the same day, in turn.
+
 ## Test hooks
 
 These environment variables exist so tests and developers can control the environment:
