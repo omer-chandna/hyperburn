@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use torsion_sys::cpu::{
-    EXPERT_DIM, EXPERT_FFN, ExpertJob, ExpertPool, Format, Isa, best_isa, expert_silu,
-    expert_swiglu_quant, gemv, gemv_rows,
+    EXPERT_DIM, EXPERT_FFN, ExpertJob, ExpertPool, Format, Isa, MAX_GEMV_COLS, best_isa,
+    expert_silu, expert_swiglu_quant, gemv, gemv_cols, gemv_rows,
 };
 use torsion_sys::engine::Status;
 
@@ -256,6 +256,92 @@ fn a_range_of_rows_equals_those_rows_of_the_whole() {
                 }
             }
         }
+    }
+}
+
+/// Several columns at once: each gets the bits it gets alone, whatever the others are, in the rows
+/// asked for, and nothing else is written.
+#[test]
+fn columns_together_equal_each_column_alone() {
+    let untouched = f32::from_bits(0x7FC0_1234);
+    let mut rng = Rng(5);
+    for format in FORMATS {
+        for k in KS {
+            for scales in [Scales::Close, Scales::AnyFinite] {
+                let w = weights(&mut rng, format, k, scales);
+                let mut columns: Vec<(Vec<i8>, Vec<f32>)> = (0..MAX_GEMV_COLS)
+                    .map(|_| (random_xq(&mut rng, k), random_xd(&mut rng, k)))
+                    .collect();
+                columns[1].0.fill(127);
+                columns[2].0.fill(-127);
+                columns[3].1.fill(0.0);
+                // Scales with all 24 bits, as the GPU's quantizer leaves them.
+                for d in columns.iter_mut().skip(4).flat_map(|c| &mut c.1) {
+                    *d *= 1.0 + (rng.next() >> 41) as f32 / (1u32 << 23) as f32;
+                }
+                let columns: Vec<(&[i8], &[f32])> =
+                    columns.iter().map(|(xq, xd)| (&xq[..], &xd[..])).collect();
+                let want: Vec<Vec<f32>> = columns
+                    .iter()
+                    .map(|(xq, xd)| {
+                        gemv(Isa::Reference, format, &w, xq, xd, ROWS, k).expect("reference")
+                    })
+                    .collect();
+                for isa in isas() {
+                    for nc in 1..=MAX_GEMV_COLS {
+                        // Whole, and with a rest for any grouping of rows.
+                        for rows in [0..ROWS, nc..ROWS - 1, 7..7 + nc % 8] {
+                            let mut y = vec![vec![untouched; ROWS]; nc];
+                            gemv_cols(isa, format, &w, &columns[..nc], &mut y, rows.clone(), k)
+                                .expect("a supported instruction set runs");
+                            for (c, y) in y.iter().enumerate() {
+                                for (r, got) in y.iter().enumerate() {
+                                    let want = if rows.contains(&r) {
+                                        want[c][r]
+                                    } else {
+                                        untouched
+                                    };
+                                    assert_eq!(
+                                        got.to_bits(),
+                                        want.to_bits(),
+                                        "{format:?}, K = {k}, {isa:?}, {scales:?} scales, rows {rows:?}: \
+                                         row {r} of column {c} of {nc}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_impossible_number_of_columns_is_refused() {
+    let (w, xq, xd) = (vec![0u8; 144], vec![0i8; 256], vec![0f32; 8]);
+    let run = |isa, nc: usize| {
+        let mut y = vec![vec![0f32; 1]; nc];
+        gemv_cols(
+            isa,
+            Format::Q4K,
+            &w,
+            &vec![(&xq[..], &xd[..]); nc],
+            &mut y,
+            0..1,
+            256,
+        )
+    };
+    assert_eq!(run(Isa::Scalar, MAX_GEMV_COLS), Ok(()));
+    for (isa, nc) in [
+        (Isa::Scalar, 0),
+        (Isa::Scalar, MAX_GEMV_COLS + 1),
+        (Isa::Reference, 1),
+    ] {
+        assert_eq!(run(isa, nc), Err(Status::Invalid), "{isa:?}, {nc} columns");
+    }
+    for isa in ISAS.into_iter().filter(|&i| i > best_isa()) {
+        assert_eq!(run(isa, 1), Err(Status::Unsupported));
     }
 }
 
@@ -800,6 +886,51 @@ fn pool_runs_equal_the_scalar_path() {
             data.check("after end", &mut pool, &[3, 9]);
         }
     });
+}
+
+/// Experts with 1, 2, 16, 17 and 300 columns in one batch, their jobs in a row or scattered: each job
+/// gives what it gives alone.
+#[test]
+fn pool_shares_an_expert_between_any_number_of_columns() {
+    const COLUMNS: [usize; 5] = [2, 300, 1, 17, 16];
+    within_limit(
+        "pool_shares_an_expert_between_any_number_of_columns",
+        || {
+            let mut data = PoolData::new(25, 2);
+            let mut rng = Rng(26);
+            let fresh = (data.columns.len()..300).map(|_| Column {
+                xq: random_xq(&mut rng, EXPERT_DIM),
+                xd: random_xd(&mut rng, EXPERT_DIM)
+                    .iter()
+                    .map(|d| d / 32.0)
+                    .collect(),
+            });
+            data.columns.extend(fresh.collect::<Vec<_>>());
+            let mut ids: Vec<usize> = (0..5)
+                .flat_map(|e| (0..COLUMNS[e]).map(move |c| 5 * c + e))
+                .collect();
+            // Alone, a job goes through the path that the other tests compare with the scalar one.
+            let mut single = ExpertPool::new(all_threads()).expect("pool");
+            single.begin().expect("begin");
+            data.want.resize(5 * 300, Vec::new());
+            for &i in ids.iter().filter(|&&i| i >= 10) {
+                let mut out = vec![0f32; EXPERT_DIM];
+                single.run(&[data.job(i)], &mut out).expect("run");
+                data.want[i] = out;
+            }
+            single.end().expect("end");
+            for threads in [1, 2, 6] {
+                let mut pool = ExpertPool::new(threads).expect("pool");
+                data.check("in a row", &mut pool, &ids);
+                for i in (1..ids.len()).rev() {
+                    ids.swap(i, rng.below(i as u64 + 1) as usize);
+                }
+                data.check("scattered", &mut pool, &ids);
+                // The same job twice in a batch.
+                data.check("twice", &mut pool, &[ids[0], ids[1], ids[0]]);
+            }
+        },
+    );
 }
 
 /// Back-to-back batches of changing size: a worker that comes late to one batch must do no harm to the

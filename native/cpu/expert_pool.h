@@ -46,7 +46,8 @@ public:
     // Sends the workers to sleep. A second begin or an end without a begin changes nothing: the two do not nest.
     void end();
 
-    // Computes n jobs, taking part in the work, and returns when all outputs are written. Outside begin and end the
+    // Computes n jobs, taking part in the work, and returns when all outputs are written. Jobs with the same expert (w
+    // and code), next to each other or not, share the reading and decoding of its weights. Outside begin and end the
     // workers are woken for this call only. Allocates only if n is larger than ever before; if that fails it throws
     // std::bad_alloc and has done nothing.
     void run(const ExpertJob* jobs, int n);

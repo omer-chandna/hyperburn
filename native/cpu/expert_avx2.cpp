@@ -4,8 +4,8 @@
 // AVX2 has no vpdpbusd. vpmaddubsw multiplies unsigned by signed bytes and adds neighbours into 16 bits with signed
 // saturation, so each use must stay within +-32767. Activations are in [-127, 127]:
 //   Q4_K, Q5_K  weights 0..31: a pair is at most 2 * 31 * 127 = 7,874, and two pairs added in 16 bits 15,748.
-//   Q6_K        weights 0..63 before the bias of 32: 2 * 63 * 127 = 16,002. The bias' share, 32 * (x0 + x1), is at most
-//               8,128 and the difference is the pair's true value, at most 2 * 32 * 127 = 8,128.
+//   Q6_K        weights 0..63, 32 too large: a pair is at most 2 * 63 * 127 = 16,002, and two pairs added in 16 bits
+//               32,004. What they are too large by is in ActBlock::bias_k6.
 //   Q8_0        signed weights: |w| is the unsigned operand and the activation takes w's sign. |-128| = 128 is right as
 //               an unsigned byte, and -x is exact because x is never -128. 2 * 128 * 127 = 32,512.
 //   IQ4_XS      signed as well, |w| <= 127: 2 * 127 * 127 = 32,258.
@@ -47,21 +47,6 @@ inline __m256 fp16x8(const uint8_t* p) {
     return _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(load_u16(p))));
 }
 
-// The sums of neighbours: a0 + a1, a2 + a3, ..., b0 + b1, ...
-inline __m256i add_pairs(__m256i a, __m256i b) {
-    return _mm256_permute4x64_epi64(_mm256_hadd_epi32(a, b), _MM_SHUFFLE(3, 1, 2, 0));
-}
-
-// Values 0, 2, .. and 1, 3, .. of the 16 in (a, b).
-inline __m256 evens(__m256 a, __m256 b) {
-    return _mm256_castpd_ps(
-        _mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(a, b, 0x88)), _MM_SHUFFLE(3, 1, 2, 0)));
-}
-inline __m256 odds(__m256 a, __m256 b) {
-    return _mm256_castpd_ps(
-        _mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(a, b, 0xDD)), _MM_SHUFFLE(3, 1, 2, 0)));
-}
-
 // Lane 0 of the xor reduction over 16 lanes, 0-7 in a and 8-15 in b.
 inline float xor_reduce(__m256 a, __m256 b) {
     __m256 v = _mm256_add_ps(a, b);
@@ -71,143 +56,175 @@ inline float xor_reduce(__m256 a, __m256 b) {
     return _mm256_cvtss_f32(v);
 }
 
-// 16-bit factors: bytes[a] in the first eight, bytes[b] in the last eight.
-inline __m256i two_factors(__m128i bytes, int a, int b) {
-    const __m128i index =
-        _mm_unpacklo_epi64(_mm_set1_epi8(static_cast<char>(a)), _mm_set1_epi8(static_cast<char>(b)));
-    return _mm256_cvtepi8_epi16(_mm_shuffle_epi8(bytes, index));
+// ---- The K-quants
+//
+// The 16 calls of a super-block fill its 8 lanes twice: calls 2t, then calls 2t + 1. The weights are put at the lanes
+// of their calls, as the activations are in ActBlock: [low, high nibbles][call 2t, 2t + 1][first, last 4 of the 8
+// values].
+
+// Format::Weights holds a decoded super-block and Format::add adds one column's product with it to acc; `at` is 32 for
+// a super-block in the second half of an ActBlock, else 0.
+template <class Format>
+void gemv_cols_k(const uint8_t* W, const ActBlock* const* acts, float* const* y, int nc, int row0, int row1, int K) {
+    const int blocks = K / 256;
+    for (int r = row0; r < row1; ++r) {
+        const uint8_t* blk = W + static_cast<size_t>(r) * blocks * Format::kBytes;
+        __m256 acc[kMaxGemvCols][2];
+        for (int c = 0; c < nc; ++c) acc[c][0] = acc[c][1] = _mm256_setzero_ps();
+        for (int b = 0; b < blocks; ++b, blk += Format::kBytes) {
+            prefetch<Format::kBytes>(blk);
+            const typename Format::Weights w(blk);
+            for (int c = 0; c < nc; ++c) acc[c][b & 1] = Format::add(w, acts[c][b / 2], 32 * (b & 1), acc[c][b & 1]);
+        }
+        for (int c = 0; c < nc; ++c) y[c][r] = xor_reduce(acc[c][0], acc[c][1]);
+    }
 }
 
-// Two registers of 8 calls each.
-struct Calls {
-    __m256 first, last;
-};
+// The 16-bit sums of 2 products each, two per lane, of the 8 products of a call.
+inline __m256i pair_sums(const __m256i (&w)[2], const int8_t (*x)[64], int at) {
+    return _mm256_add_epi16(_mm256_maddubs_epi16(w[0], loadu(x[0] + at)), _mm256_maddubs_epi16(w[1], loadu(x[1] + at)));
+}
 
 // ---- Q4_K, Q5_K
 
-// The scaled dots of 8 calls: call k is ints k and k + 4 of the 32-byte weight group w0, call 4 + k those of w1.
-// factors: each group's scale, in its half.
-inline __m256 scaled_dots_q45_k(__m256i w0, __m256i w1, const int8_t* x, __m256i factors) {
-    const __m256i a = _mm256_maddubs_epi16(w0, loadu(x)), b = _mm256_maddubs_epi16(w1, loadu(x + 32));
-    const __m256i sums = _mm256_add_epi16(_mm256_permute2x128_si256(a, b, 0x20), _mm256_permute2x128_si256(a, b, 0x31));
-    return _mm256_cvtepi32_ps(_mm256_madd_epi16(sums, factors));
+// Ints 0, 2 (Last: 1, 3) of both halves of a and b, the lower halves first.
+template <bool Last>
+inline __m256i every_other(__m256i a, __m256i b) {
+    return _mm256_castps_si256(
+        _mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), Last ? 0xDD : 0x88));
 }
 
-inline __m256 scaled_sums_q45_k(const int32_t* sums, __m256i factors) {
-    return _mm256_cvtepi32_ps(_mm256_mullo_epi32(loadu(sums), _mm256_srli_epi32(factors, 16)));
-}
-
-// Bit `bit` of every byte, moved to the value 16.
-inline __m256i fifth_bits(__m256i qh, int bit) {
-    const __m256i mask = _mm256_set1_epi8(static_cast<char>(1 << bit));
-    return _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, mask), mask), _mm256_set1_epi8(16));
-}
-
-// The values of calls 8h .. 8h + 7, which use weight groups 2h and 2h + 1.
-template <bool Q5>
-inline __m256 half_calls_q45_k(const uint8_t* blk, const ActBlock& a, __m128i scales, __m128i mins, __m256 d,
-                               __m256 dmin, int h) {
-    const __m256i q0 = loadu(blk + (Q5 ? 48 : 16) + 64 * h), q1 = loadu(blk + (Q5 ? 48 : 16) + 64 * h + 32);
-    __m256i even0 = low_nibbles(q0), even1 = low_nibbles(q1), odd0 = high_nibbles(q0), odd1 = high_nibbles(q1);
-    if constexpr (Q5) {
-        const __m256i qh = loadu(blk + 16);
-        even0 = _mm256_or_si256(even0, fifth_bits(qh, 4 * h));
-        odd0 = _mm256_or_si256(odd0, fifth_bits(qh, 4 * h + 1));
-        even1 = _mm256_or_si256(even1, fifth_bits(qh, 4 * h + 2));
-        odd1 = _mm256_or_si256(odd1, fifth_bits(qh, 4 * h + 3));
-    }
-    const __m256 d_even = _mm256_load_ps(a.d_even + 8 * h), d_odd = _mm256_load_ps(a.d_odd + 8 * h);
-    const int even = 4 * h, odd = 4 * h + 1;  // the group 2h blocks; those of group 2h + 1 are 2 on
-    __m256 sum_d = _mm256_fmadd_ps(
-        d_even, scaled_dots_q45_k(even0, even1, a.x_even + 64 * h, two_factors(scales, even, even + 2)),
-        _mm256_setzero_ps());
-    sum_d = _mm256_fmadd_ps(
-        d_odd, scaled_dots_q45_k(odd0, odd1, a.x_odd + 64 * h, two_factors(scales, odd, odd + 2)), sum_d);
-    __m256 sum_m = _mm256_fmadd_ps(
-        d_even, scaled_sums_q45_k(a.sum_even + 8 * h, two_factors(mins, even, even + 2)), _mm256_setzero_ps());
-    sum_m = _mm256_fmadd_ps(d_odd, scaled_sums_q45_k(a.sum_odd + 8 * h, two_factors(mins, odd, odd + 2)), sum_m);
-    return _mm256_fmsub_ps(sum_d, d, _mm256_mul_ps(sum_m, dmin));
+// Bits `bits` of every byte, any of which stands for the value 16.
+inline __m256i fifth_bits(__m256i qh, __m256i bits) {
+    return _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, bits), bits), _mm256_set1_epi8(16));
 }
 
 template <bool Q5>
-inline Calls calls_q45_k(const uint8_t* blk, const ActBlock& a) {
-    const ScalesK4 k4 = unpack_scales_k4(blk + 4);
-    const __m128i scales = _mm_cvtsi64_si128(static_cast<long long>(k4.scale));
-    const __m128i mins = _mm_cvtsi64_si128(static_cast<long long>(k4.min));
-    const __m256 d = fp16x8(blk), dmin = fp16x8(blk + 2);
-    return {half_calls_q45_k<Q5>(blk, a, scales, mins, d, dmin, 0),
-            half_calls_q45_k<Q5>(blk, a, scales, mins, d, dmin, 1)};
-}
+struct FormatQ45K {
+    static constexpr int kBytes = Q5 ? 176 : 144;
 
-// Super-block b feeds lanes 0-7 if b is even and 8-15 if it is odd: call 2t, then call 2t + 1, to the t-th of them.
-template <bool Q5>
-void gemv_q45_k(const uint8_t* W, const ActBlock* acts, float* y, int row0, int row1, int K) {
-    constexpr int kBytes = Q5 ? 176 : 144;
-    const int blocks = K / 256;
-    for (int r = row0; r < row1; ++r) {
-        const uint8_t* blk = W + static_cast<size_t>(r) * blocks * kBytes;
-        __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
-        for (int b = 0; b < blocks; ++b, blk += kBytes) {
-            prefetch<kBytes>(blk);
-            const Calls c = calls_q45_k<Q5>(blk, acts[b]);
-            acc[b & 1] = _mm256_add_ps(acc[b & 1], evens(c.first, c.last));
-            acc[b & 1] = _mm256_add_ps(acc[b & 1], odds(c.first, c.last));
+    struct Weights {
+        __m256i w[2][2][2];
+        __m256i scale[2];  // 16 bits each, two per lane
+        __m256 min[2];
+        __m256 d, dmin;
+
+        explicit Weights(const uint8_t* blk) {
+            const uint8_t* q = blk + (Q5 ? 48 : 16);
+            const __m256i q0 = loadu(q), q1 = loadu(q + 32), q2 = loadu(q + 64), q3 = loadu(q + 96);
+            const __m256i qh = Q5 ? loadu(blk + 16) : _mm256_setzero_si256();
+            split(0, every_other<false>(q0, q1), every_other<false>(q2, q3), every_other<false>(qh, qh));
+            split(1, every_other<true>(q0, q1), every_other<true>(q2, q3), every_other<true>(qh, qh));
+
+            const ScalesK4 k4 = unpack_scales_k4(blk + 4);
+            const __m128i scales = _mm_cvtsi64_si128(static_cast<long long>(k4.scale));
+            const __m128i mins = _mm_cvtsi64_si128(static_cast<long long>(k4.min));
+            __m128i to = _mm_setr_epi8(0, 0, 0, 0, 2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6);
+            for (int o = 0; o < 2; ++o) {
+                scale[o] = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(scales, to));
+                min[o] = _mm256_cvtepi32_ps(_mm256_srli_epi32(_mm256_cvtepu8_epi16(_mm_shuffle_epi8(mins, to)), 16));
+                to = _mm_add_epi8(to, _mm_set1_epi8(1));
+            }
+            d = fp16x8(blk);
+            dmin = fp16x8(blk + 2);
         }
-        y[r] = xor_reduce(acc[0], acc[1]);
+
+        // Call 4j + k is ints k and k + 4 of the 32-byte group j: a has those of groups 0 and 1, b of 2 and 3, and h
+        // the bytes with their fifth bits, which are bits 2j (low nibbles) and 2j + 1 (high).
+        void split(int call, __m256i a, __m256i b, __m256i h) {
+            const __m256i q[2] = {_mm256_permute2x128_si256(a, b, 0x20), _mm256_permute2x128_si256(a, b, 0x31)};
+            const __m256i of_lane = _mm256_setr_epi32(0x01010101, 0x01010101, 0x04040404, 0x04040404, 0x10101010,
+                                                      0x10101010, 0x40404040, 0x40404040);
+            for (int i = 0; i < 2; ++i) {
+                w[0][call][i] = low_nibbles(q[i]);
+                w[1][call][i] = high_nibbles(q[i]);
+                if constexpr (Q5) {
+                    const __m256i part = i == 0 ? _mm256_permute2x128_si256(h, h, 0x00)
+                                                : _mm256_permute2x128_si256(h, h, 0x11);
+                    w[0][call][i] = _mm256_or_si256(w[0][call][i], fifth_bits(part, of_lane));
+                    w[1][call][i] = _mm256_or_si256(w[1][call][i], fifth_bits(part, _mm256_add_epi8(of_lane, of_lane)));
+                }
+            }
+        }
+    };
+
+    static inline __m256 add(const Weights& w, const ActBlock& a, int at, __m256 acc) {
+        const __m256 d_even = _mm256_load_ps(a.d_k4[0] + at / 4), d_odd = _mm256_load_ps(a.d_k4[1] + at / 4);
+        for (int call = 0; call < 2; ++call) {
+            const auto dots = [&](int o) {
+                return _mm256_cvtepi32_ps(_mm256_madd_epi16(pair_sums(w.w[o][call], a.x_k4[o][call], at), w.scale[o]));
+            };
+            const auto mins = [&](int o) {
+                return _mm256_mul_ps(w.min[o], _mm256_load_ps(a.sum_k4[o][call] + at / 4));
+            };
+            const __m256 sum_d = _mm256_fmadd_ps(d_odd, dots(1), _mm256_fmadd_ps(d_even, dots(0), _mm256_setzero_ps()));
+            const __m256 sum_m = _mm256_fmadd_ps(d_odd, mins(1), _mm256_fmadd_ps(d_even, mins(0), _mm256_setzero_ps()));
+            acc = _mm256_add_ps(acc, _mm256_fmsub_ps(sum_d, w.d, _mm256_mul_ps(sum_m, w.dmin)));
+        }
+        return acc;
     }
-}
+};
 
 // ---- Q6_K
 
-// The 16-bit pair sums of (w - 32) * x, w in 0 .. 63.
-inline __m256i pair_sums_q6_k(__m256i w, const int8_t* x) {
-    const __m256i v = loadu(x);
-    return _mm256_sub_epi16(_mm256_maddubs_epi16(w, v), _mm256_maddubs_epi16(_mm256_set1_epi8(32), v));
-}
+struct FormatQ6K {
+    static constexpr int kBytes = 210;
 
-// The values of calls 8h .. 8h + 7 before the block's scale d. Weight group g (32 bytes at 64h + 32g) makes calls
-// 8h + 4g + k, each from two neighbouring ints: its low nibbles are block 4h + g, its high nibbles block 4h + g + 2,
-// and their top two bits are bits 2g and 2g + 4 of the bytes qh[32h ..].
-inline __m256 half_calls_q6_k(const uint8_t* blk, const ActBlock& a, const int8_t* xq, __m128i scales, int h) {
-    const __m256i q0 = loadu(blk + 64 * h), q1 = loadu(blk + 64 * h + 32), qh = loadu(blk + 128 + 32 * h);
-    const __m256i bits_0_1 = _mm256_set1_epi8(3), bits_4_5 = _mm256_set1_epi8(0x30);
-    const __m256i qh1 = _mm256_srli_epi16(qh, 2);
-    const __m256i low0 = _mm256_or_si256(low_nibbles(q0), _mm256_slli_epi16(_mm256_and_si256(qh, bits_0_1), 4));
-    const __m256i low1 = _mm256_or_si256(low_nibbles(q1), _mm256_slli_epi16(_mm256_and_si256(qh1, bits_0_1), 4));
-    const __m256i high0 = _mm256_or_si256(high_nibbles(q0), _mm256_and_si256(qh, bits_4_5));
-    const __m256i high1 = _mm256_or_si256(high_nibbles(q1), _mm256_and_si256(qh1, bits_4_5));
+    struct Weights {
+        __m256i w[2][2][2];
+        __m256 scale[2], zero[2];  // zero: kBiasedZeroFloat * scale
+        __m256 d;
 
-    const int8_t* x = xq + 128 * h;
-    const int s = 8 * h;  // one scale per pair of calls: s .. s + 3 for the low nibbles, s + 4 .. s + 7 for the high
-    const auto scaled = [&](__m256i w0, __m256i w1, const int8_t* x0, int s0) {
-        const __m256i dots0 = _mm256_madd_epi16(pair_sums_q6_k(w0, x0), two_factors(scales, s0, s0 + 1));
-        const __m256i dots1 = _mm256_madd_epi16(pair_sums_q6_k(w1, x0 + 32), two_factors(scales, s0 + 2, s0 + 3));
-        return _mm256_cvtepi32_ps(add_pairs(dots0, dots1));
-    };
-    const __m256 sum =
-        _mm256_fmadd_ps(_mm256_load_ps(a.d_q6_low + 8 * h), scaled(low0, low1, x, s), _mm256_setzero_ps());
-    return _mm256_fmadd_ps(_mm256_load_ps(a.d_q6_high + 8 * h), scaled(high0, high1, x + 64, s + 4), sum);
-}
-
-// Lanes as in gemv_q45_k; a call folds into its lane with d as the multiplier.
-void gemv_q6_k(const uint8_t* W, const ActBlock* acts, const int8_t* xq, float* y, int row0, int row1, int K) {
-    constexpr int kBytes = 210;
-    const int blocks = K / 256;
-    for (int r = row0; r < row1; ++r) {
-        const uint8_t* blk = W + static_cast<size_t>(r) * blocks * kBytes;
-        __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
-        for (int b = 0; b < blocks; ++b, blk += kBytes) {
-            prefetch<kBytes>(blk);
-            const __m128i scales = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 192));
-            const __m256 first = half_calls_q6_k(blk, acts[b], xq + 256 * b, scales, 0);
-            const __m256 last = half_calls_q6_k(blk, acts[b], xq + 256 * b, scales, 1);
-            const __m256 d = fp16x8(blk + 208);
-            acc[b & 1] = _mm256_fmadd_ps(d, evens(first, last), acc[b & 1]);
-            acc[b & 1] = _mm256_fmadd_ps(d, odds(first, last), acc[b & 1]);
+        explicit Weights(const uint8_t* blk) {
+            const __m256i h0 = loadu(blk + 128), h1 = loadu(blk + 160);
+            __m256i q[4], h[4];
+            in_lanes(loadu(blk), loadu(blk + 32), loadu(blk + 64), loadu(blk + 96), q);
+            // The top 2 bits: for ints 0-7 of a half from bit 0 (low nibbles) and 4 (high) up, for the rest from bit 2
+            // and 6 up.
+            in_lanes(h0, _mm256_srli_epi16(h0, 2), h1, _mm256_srli_epi16(h1, 2), h);
+            const __m256i bits_4_5 = _mm256_set1_epi8(0x30);
+            for (int i = 0; i < 4; ++i) {
+                w[0][i / 2][i % 2] =
+                    _mm256_or_si256(low_nibbles(q[i]), _mm256_and_si256(_mm256_slli_epi16(h[i], 4), bits_4_5));
+                w[1][i / 2][i % 2] = _mm256_or_si256(high_nibbles(q[i]), _mm256_and_si256(h[i], bits_4_5));
+            }
+            // Scales 0-3 and 8-11 are those of the low nibbles.
+            const __m128i scales = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 192)),
+                                                     _MM_SHUFFLE(3, 1, 2, 0));
+            scale[0] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(scales));
+            scale[1] = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(scales, 8)));
+            for (int o = 0; o < 2; ++o) zero[o] = _mm256_mul_ps(scale[o], _mm256_set1_ps(kBiasedZeroFloat));
+            d = fp16x8(blk + 208);
         }
-        y[r] = xor_reduce(acc[0], acc[1]);
+
+        // Call 8h + m is ints 2m and 2m + 1 of the 64 bytes q[2h], q[2h + 1]. So out[i] gets int i of each 16 bytes.
+        static void in_lanes(__m256i q0, __m256i q1, __m256i q2, __m256i q3, __m256i out[4]) {
+            const __m256i a = _mm256_permute2x128_si256(q0, q2, 0x20), b = _mm256_permute2x128_si256(q0, q2, 0x31);
+            const __m256i c = _mm256_permute2x128_si256(q1, q3, 0x20), e = _mm256_permute2x128_si256(q1, q3, 0x31);
+            const __m256i ab_low = _mm256_unpacklo_epi32(a, b), ab_high = _mm256_unpackhi_epi32(a, b);
+            const __m256i ce_low = _mm256_unpacklo_epi32(c, e), ce_high = _mm256_unpackhi_epi32(c, e);
+            out[0] = _mm256_unpacklo_epi64(ab_low, ce_low);
+            out[1] = _mm256_unpackhi_epi64(ab_low, ce_low);
+            out[2] = _mm256_unpacklo_epi64(ab_high, ce_high);
+            out[3] = _mm256_unpackhi_epi64(ab_high, ce_high);
+        }
+    };
+
+    static inline __m256 add(const Weights& w, const ActBlock& a, int at, __m256 acc) {
+        const __m256 d_low = _mm256_load_ps(a.d_k6[0] + at / 4), d_high = _mm256_load_ps(a.d_k6[1] + at / 4);
+        for (int call = 0; call < 2; ++call) {
+            const auto dots = [&](int o) {
+                const __m256i sums =
+                    _mm256_madd_epi16(pair_sums(w.w[o][call], a.x_k6[o][call], at), _mm256_set1_epi16(1));
+                const __m256i biased = _mm256_add_epi32(sums, loadu(a.bias_k6[o][call] + at / 4));
+                return _mm256_fmsub_ps(_mm256_castsi256_ps(biased), w.scale[o], w.zero[o]);
+            };
+            const __m256 sum = _mm256_fmadd_ps(d_high, dots(1), _mm256_fmadd_ps(d_low, dots(0), _mm256_setzero_ps()));
+            acc = _mm256_fmadd_ps(w.d, sum, acc);
+        }
+        return acc;
     }
-}
+};
 
 // ---- signed weights (IQ4_XS, Q8_0)
 
@@ -270,6 +287,11 @@ inline __m256 factors_q8_0(const uint8_t* blk, const float* d8) {
     const auto half = [blk](int i) { return static_cast<short>(load_u16(blk + 34 * i)); };
     const __m128i d = _mm_setr_epi16(half(0), half(1), half(2), half(3), half(4), half(5), half(6), half(7));
     return _mm256_mul_ps(_mm256_cvtph_ps(d), _mm256_loadu_ps(d8));
+}
+
+// The sums of neighbours: a0 + a1, a2 + a3, ..., b0 + b1, ...
+inline __m256i add_pairs(__m256i a, __m256i b) {
+    return _mm256_permute4x64_epi64(_mm256_hadd_epi32(a, b), _MM_SHUFFLE(3, 1, 2, 0));
 }
 
 // Eight blocks per step, one call (two neighbouring ints) for each of the 32 lanes.
@@ -365,15 +387,22 @@ void expert_swiglu_quant(const float* gate, const float* up, int8_t* q, float* d
     }
 }
 
-void gemv(int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y, int row0,
-          int row1, int K) {
+void gemv_cols(int code, const uint8_t* W, const ActBlock* const* acts, const int8_t* const* xq,
+               const float* const* xd, float* const* y, int nc, int row0, int row1, int K) {
     switch (code) {
-        case akd::kQtQ8_0: return gemv_q8_0(W, xq, xd, y, row0, row1, K);
-        case akd::kQtQ4_K: return gemv_q45_k<false>(W, acts, y, row0, row1, K);
-        case akd::kQtQ5_K: return gemv_q45_k<true>(W, acts, y, row0, row1, K);
-        case akd::kQtQ6_K: return gemv_q6_k(W, acts, xq, y, row0, row1, K);
-        case akd::kQtIQ4_XS: return gemv_iq4_xs(W, xq, xd, y, row0, row1, K);
-        default: return;
+        case akd::kQtQ4_K: return gemv_cols_k<FormatQ45K<false>>(W, acts, y, nc, row0, row1, K);
+        case akd::kQtQ5_K: return gemv_cols_k<FormatQ45K<true>>(W, acts, y, nc, row0, row1, K);
+        case akd::kQtQ6_K: return gemv_cols_k<FormatQ6K>(W, acts, y, nc, row0, row1, K);
+        default: break;
+    }
+    // These two are stored almost as they are multiplied. The columns share the reads of a few rows.
+    constexpr int kRows = 8;
+    for (int r = row0; r < row1; r += kRows) {
+        const int end = row1 - r < kRows ? row1 : r + kRows;
+        for (int c = 0; c < nc; ++c) {
+            if (code == akd::kQtQ8_0) gemv_q8_0(W, xq[c], xd[c], y[c], r, end, K);
+            if (code == akd::kQtIQ4_XS) gemv_iq4_xs(W, xq[c], xd[c], y[c], r, end, K);
+        }
     }
 }
 
