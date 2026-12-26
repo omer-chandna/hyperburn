@@ -10,9 +10,11 @@
 //     reduction (the grouped RMSNorm, the GDN delta rule and gated norm, attention prep and attention); each line
 //     prints the largest error found.
 // The kernels that do the work of others (the grouped experts, qwen4exp_fused.cuh, and k_router_post and k_hand_finish
-// in qwen4exp_hybrid.cuh) are compared with those, bitwise.
+// in qwen4exp_hybrid.cuh) are compared with those, bitwise; so are the tiles of qgemm_ll.cuh with the GEMVs of
+// qgemv.cuh.
 // Exit code 1 on any failure. Build with --use_fast_math (the header refuses otherwise) and run from the repository
 // root: see CONTRIBUTING.md ("Kernel bit-equality checks").
+#include "qgemm_ll.cuh"
 #include "qwen4exp_fused.cuh"
 #include "qwen4exp_hybrid.cuh"
 #include "qwen4exp_lookahead.cuh"
@@ -1560,6 +1562,163 @@ static void check_qsa(std::mt19937& rng) {
     }
 }
 
+// ---- The tiles of qgemm_ll.cuh against the GEMVs of qgemv.cuh, bitwise.
+
+constexpr int kGemmMaxCols = 2048;
+constexpr int kGemmMaxK = 8192;
+
+// rows x K weights whose bytes are extremes, the same ones in all of a block: the largest sums of products a format can
+// give, and with them the largest integers the kernels turn into floats.
+static std::vector<uint8_t> extreme_quant(int code, int rows, int K, std::mt19937& rng) {
+    std::vector<uint8_t> buf = random_quant(code, rows, K, rng);
+    const size_t bb = akd::qt_block_bytes(code);
+    const uint8_t bytes[] = {0x00, 0xff, 0x80, 0x7f};
+    // Block layouts: qtypes.h. [s0, s1) are the scales; before s0 and at Q6_K's end are the float ones.
+    const size_t s0 = code == akd::kQtQ6_K ? 192 : (code == akd::kQtQ4_K || code == akd::kQtQ5_K) ? 4 : 2;
+    const size_t s1 = code == akd::kQtQ6_K ? 208 : code == akd::kQtQ8_0 ? 2 : code == akd::kQtIQ4_XS ? 8 : 16;
+    const size_t q0 = code == akd::kQtQ6_K ? 0 : s1, q1 = code == akd::kQtQ6_K ? s0 : bb;
+    for (size_t at = 0; at < buf.size(); at += bb) {
+        std::memset(&buf[at + s0], bytes[rng() % 4], s1 - s0);
+        std::memset(&buf[at + q0], bytes[rng() % 4], q1 - q0);
+    }
+    return buf;
+}
+
+// rows x K random float weights.
+static std::vector<uint8_t> random_float_weights(int code, int rows, int K, std::mt19937& rng) {
+    const std::vector<float> v = randn(static_cast<size_t>(rows) * K, rng, 0.1f);
+    std::vector<uint8_t> buf(v.size() * akd::qt_block_bytes(code));
+    for (size_t i = 0; i < v.size(); ++i) {
+        const char* f = reinterpret_cast<const char*>(&v[i]);
+        if (code == akd::kQtF32) std::memcpy(&buf[4 * i], f, 4);
+        if (code == akd::kQtBF16) std::memcpy(&buf[2 * i], f + 2, 2);
+    }
+    return buf;
+}
+
+static __global__ void k_count_diff(const uint32_t* a, const uint32_t* b, size_t n, unsigned* count) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        if (a[i] != b[i]) atomicAdd(count, 1u);
+    }
+}
+
+// Activations of kGemmMaxCols columns of kGemmMaxK values, read as columns of any K, and the outputs.
+struct GemmBufs {
+    int8_t* xq;
+    float *xd, *x, *y, *want;
+    unsigned* count;
+};
+
+// Every number of columns and rows, with tiles of R x C. Compares the whole of y, so that nothing may be written past
+// the last row or column either.
+template <int code, int R, int C>
+static void check_gemm_tile(const std::string& what, const uint8_t* W, int max_rows, int K, const GemmBufs& b) {
+    constexpr bool is_float = code == akd::kQtF32 || code == akd::kQtBF16;
+    unsigned bad = 0;
+    size_t values = 0;
+    const uint8_t** ptrs = to_dev(std::vector<const uint8_t*>{nullptr, W - 64});
+    for (const int rows : {1, 7, 16, max_rows}) {
+        for (const int ncols : {1, 2, 3, 7, 8, 9, 31, kGemmMaxCols}) {
+            const int stride = rows + 3;
+            const size_t n = static_cast<size_t>(ncols + 1) * stride;
+            const dim3 grid = akd::qgemm_ll_grid(C, rows, K, ncols);
+            const int threads = akd::qgemm_ll_threads(R);
+            const auto compare = [&] {
+                k_count_diff<<<256, 256>>>(reinterpret_cast<const uint32_t*>(b.y),
+                                           reinterpret_cast<const uint32_t*>(b.want), n, b.count);
+                values += n;
+            };
+            CK(cudaMemset(b.want, 0xff, n * sizeof(float)));
+            CK(cudaMemset(b.y, 0xff, n * sizeof(float)));
+            if constexpr (is_float) {
+                q4x::k_fgemv<code, 8><<<dim3((rows + 3) / 4, (ncols + 7) / 8), 128>>>(W, b.x, b.want, stride, rows, K,
+                                                                                     ncols);
+                akd::k_fgemm<code, R, C><<<grid, threads>>>(W, b.x, b.y, stride, rows, K, ncols);
+                compare();
+            } else {
+                const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+                q4x::k_gemv_ll<code, 8><<<dim3((rows + per_block - 1) / per_block, (ncols + 7) / 8), 128>>>(
+                    W, b.xq, b.xd, b.want, stride, rows, K, ncols);
+                akd::k_qgemm_ll<code, R, C><<<grid, threads>>>(W, b.xq, b.xd, b.y, stride, rows, K, ncols);
+                compare();
+                CK(cudaMemset(b.y, 0xff, n * sizeof(float)));
+                akd::k_qgemm_ll_ind<code, R, C><<<grid, threads>>>(ptrs, 1, 64, b.xq, b.xd, b.y, stride, rows, K,
+                                                                   ncols);
+                compare();
+            }
+            CK(cudaGetLastError());
+        }
+    }
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(&bad, b.count, sizeof(bad), cudaMemcpyDeviceToHost));
+    CK(cudaMemset(b.count, 0, sizeof(bad)));
+    CK(cudaFree(ptrs));
+    const std::string line = what + " K " + std::to_string(K) + " tile " + std::to_string(R) + "x" + std::to_string(C);
+    std::printf("%-52s %8zu values, bitwise: %u mismatches\n", line.c_str(), values, bad);
+    g_bad += bad;
+}
+
+template <int code>
+static void check_gemm(const char* name, const GemmBufs& random, const GemmBufs& extreme, std::mt19937& rng) {
+    constexpr bool is_float = code == akd::kQtF32 || code == akd::kQtBF16;
+    constexpr int C = code == akd::kQtBF16 ? 16 : 8;
+    const std::string what = std::string("gemm ") + name;
+    for (const int K : {256, 512, 2048, 4096, 8192}) {
+        // Rows that leave a block and a tile of it unfinished.
+        const int max_rows = akd::qgemm_ll_rows_per_block(K) + 21;
+        uint8_t* W = to_dev(is_float ? random_float_weights(code, max_rows, K, rng)
+                                     : random_quant(code, max_rows, K, rng));
+        check_gemm_tile<code, 2, 4>(what, W, max_rows, K, random);
+        check_gemm_tile<code, 8, C>(what, W, max_rows, K, random);
+        CK(cudaFree(W));
+        if constexpr (!is_float) {
+            W = to_dev(extreme_quant(code, max_rows, K, rng));
+            check_gemm_tile<code, 2, 4>(what + " extremes", W, max_rows, K, extreme);
+            check_gemm_tile<code, 8, C>(what + " extremes", W, max_rows, K, extreme);
+            CK(cudaFree(W));
+        }
+    }
+}
+
+static void check_gemms(std::mt19937& rng) {
+    const size_t n = static_cast<size_t>(kGemmMaxCols) * kGemmMaxK;
+    std::vector<int8_t> q(n), qe(n);
+    std::vector<float> d(n / 32), de(n / 32);
+    std::uniform_int_distribution<int> value(-127, 127);
+    const auto scale = [&] {
+        return std::ldexp(1.f + static_cast<float>(rng() % 1024) / 1024.f, -8 + static_cast<int>(rng() % 6));
+    };
+    for (size_t i = 0; i < n; i += 32) {
+        // A block of zeros has the scale 0. Extremes: blocks of one sign, and blocks of both.
+        const bool zero = rng() % 16 == 0;
+        const int kind = static_cast<int>(rng() % 4);
+        for (size_t j = i; j < i + 32; ++j) {
+            q[j] = static_cast<int8_t>(zero ? 0 : value(rng));
+            qe[j] = kind == 0 ? 127 : kind == 1 ? -127 : rng() % 2 ? 127 : -127;
+        }
+        d[i / 32] = zero ? 0.f : scale();
+        de[i / 32] = scale();
+    }
+    const size_t ny = static_cast<size_t>(kGemmMaxCols + 1) * 256;
+    unsigned* count = to_dev(std::vector<unsigned>{0});
+    float *y = dev_n<float>(ny), *want = dev_n<float>(ny);
+    const GemmBufs random = {to_dev(q), to_dev(d), to_dev(randn(n, rng)), y, want, count};
+    const GemmBufs extreme = {to_dev(qe), to_dev(de), nullptr, y, want, count};
+    check_gemm<akd::kQtQ8_0>("Q8_0", random, extreme, rng);
+    check_gemm<akd::kQtQ4_K>("Q4_K", random, extreme, rng);
+    check_gemm<akd::kQtQ5_K>("Q5_K", random, extreme, rng);
+    check_gemm<akd::kQtQ6_K>("Q6_K", random, extreme, rng);
+    check_gemm<akd::kQtIQ4_XS>("IQ4_XS", random, extreme, rng);
+    check_gemm<akd::kQtF32>("F32", random, extreme, rng);
+    check_gemm<akd::kQtBF16>("BF16", random, extreme, rng);
+    for (void* p : {static_cast<void*>(y), static_cast<void*>(want), static_cast<void*>(count),
+                    static_cast<void*>(random.xq), static_cast<void*>(random.xd), static_cast<void*>(random.x),
+                    static_cast<void*>(extreme.xq), static_cast<void*>(extreme.xd)}) {
+        CK(cudaFree(p));
+    }
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -1592,6 +1751,7 @@ int main() {
     check_fused_experts<akd::kQtQ5_K>("Q5_K", rng);
     check_fused_experts<akd::kQtQ6_K>("Q6_K", rng);
     check_fused_experts<akd::kQtIQ4_XS>("IQ4_XS", rng);
+    check_gemms(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;
