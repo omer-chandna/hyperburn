@@ -65,7 +65,8 @@ struct QgTile<kQtQ8_0> {
     __device__ __forceinline__ static W load_w(const uint8_t* row, int i, int sub) {
         const uint8_t* blk = row + (i >> 5) * 34;
         // 8 bytes at a 2-byte aligned address, from the three words that end with them or 2 bytes later. They begin
-        // after the block's scale, so this stays inside the matrix.
+        // after the block's scale. They may end 2 bytes past it, but only if the block starts at a multiple of 4 bytes:
+        // the last one of a matrix does not, because K is a multiple of 64 and so the number of blocks even.
         const uint8_t* p = blk + 2 + 8 * (sub & 3);
         const uint32_t shift = 32 - (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)) & 2) * 8;
         const uint32_t* u = reinterpret_cast<const uint32_t*>(p - shift / 8);

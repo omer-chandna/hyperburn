@@ -29,7 +29,7 @@ enum class Isa { Scalar = 0, Avx2 = 1, Avx512 = 2 };
 // The fastest version this CPU and OS can run. Safe to call from any thread.
 Isa best_isa();
 
-// Whether gemv takes weights of this format code.
+// Whether gemv_cols takes weights of this format code.
 bool is_expert_format(int code);
 
 // Two super-blocks (512 values) of activations, arranged as the kernels read them. Filled by prepare_acts; the same for
@@ -67,18 +67,15 @@ static constexpr float kBiasedZeroFloat = 12582912.0f;
 // An odd last super-block is followed by zeros.
 void prepare_acts(const int8_t* xq, const float* xd, int K, ActBlock* out);
 
-// y[r] = (row r of W) . x for r in [row0, row1); y is indexed by row, so ranges of one matrix can run on different
-// threads. code: kQtQ8_0, kQtQ4_K, kQtQ5_K, kQtQ6_K or kQtIQ4_XS (native/cuda/qtypes.h); any other code does nothing.
-// W: the whole matrix in GGUF block layout, any alignment, finite scales. xq, xd: the activations `acts` was made from.
-// The caller checks that the CPU has `isa`. No allocation, no global state.
-void gemv(Isa isa, int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y,
-          int row0, int row1, int K);
-
 // The most columns gemv_cols takes.
 constexpr int kMaxGemvCols = 16;
 
-// gemv for nc columns, 1 to kMaxGemvCols: acts[c], xq[c] and xd[c] are column c's activations, y[c] its result. The
-// bits are those of nc calls of gemv, but every weight is read from memory once, and the K-quants are decoded once.
+// y[c][r] = (row r of W) . (column c) for r in [row0, row1) and nc columns, 1 to kMaxGemvCols. y[c] is indexed by row,
+// so ranges of one matrix can run on different threads. The bits of a column do not depend on the others, but every
+// weight is read from memory once, and the K-quants are decoded once.
+// code: kQtQ8_0, kQtQ4_K, kQtQ5_K, kQtQ6_K or kQtIQ4_XS (native/cuda/qtypes.h); any other code does nothing.
+// W: the whole matrix in GGUF block layout, any alignment, finite scales. xq[c], xd[c]: the activations acts[c] was
+// made from. The caller checks that the CPU has `isa`. No allocation, no global state.
 void gemv_cols(Isa isa, int code, const uint8_t* W, const ActBlock* const* acts, const int8_t* const* xq,
                const float* const* xd, float* const* y, int nc, int row0, int row1, int K);
 

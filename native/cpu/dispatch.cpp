@@ -109,11 +109,6 @@ void gemv_cols(Isa isa, int code, const uint8_t* W, const ActBlock* const* acts,
     }
 }
 
-void gemv(Isa isa, int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y,
-          int row0, int row1, int K) {
-    gemv_cols(isa, code, W, &acts, &xq, &xd, &y, 1, row0, row1, K);
-}
-
 }  // namespace torsion::cpu
 
 extern "C" int32_t torsion_cpu_best_isa(void) { return static_cast<int32_t>(torsion::cpu::best_isa()); }

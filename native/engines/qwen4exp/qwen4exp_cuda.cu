@@ -243,7 +243,7 @@ uint64_t buffer_bytes(const Model& m, int tc, int max_seq) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// GEMV dispatch: weight code x column tile NC (1..16)
+// GEMV dispatch: weight code x tile (one column, 2 x 4, wide)
 // ------------------------------------------------------------------------------------------------
 
 using LlFn = void (*)(const uint8_t*, const int8_t*, const float*, float*, int, int, int, int, cudaStream_t);

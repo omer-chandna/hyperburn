@@ -200,7 +200,8 @@ void gemv_cols(int code, const uint8_t* W, const ActBlock* const* acts, const in
     const size_t block_bytes = akd::qt_bytes(code, 256);
     for (int r = row0; r < row1; ++r) {
         const uint8_t* blk = W + static_cast<size_t>(r) * blocks * block_bytes;
-        float p[kMaxGemvCols][32] = {};
+        float p[kMaxGemvCols][32];
+        std::fill(p[0], p[0] + 32 * nc, 0.0f);
         for (int b = 0; b < blocks; ++b, blk += block_bytes) {
             int8_t w[256];
             switch (code) {

@@ -18,7 +18,8 @@ void set_default_float_env();
 
 // One expert applied to one column: out = down . (silu(gate . x) * (up . x)), the bits of the GPU's kernels.
 struct ExpertJob {
-    // gate [512 rows of 2048], up [512 rows of 2048], down [2048 rows of 512], as gemv takes them, and their formats.
+    // gate [512 rows of 2048], up [512 rows of 2048], down [2048 rows of 512], as gemv_cols takes them, and their
+    // formats.
     const uint8_t* w[3];
     int code[3];
     // The column in q8_1 form: 2048 values in [-127, 127] and 64 scales. Jobs with the same two pointers share the
