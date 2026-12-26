@@ -557,8 +557,8 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
 | M1 | Hardware + catalog | `torsion hw`, `recommend` (with estimator), `pull`, local GGUF discovery, GGUF parser + tests |
 | M2 | Engine ABI + `qwen35/cuda` + server | port lands; numbers within 3% of qwen-coder-kernel; OpenCode works against `torsion serve` |
 | M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | logits within llama.cpp's own spread on the 6 prompts (§2); GPU-only expert streaming from pinned RAM |
-| M4 | SSD tier + 2-layer lookahead | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated |
-| M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location |
+| M4 | SSD tier + 2-layer lookahead (built after M5) | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated. Done 2026-12-26: `docs/perf/2026-12-25-hybrid-experts.md` |
+| M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location. Done 2026-12-26: same document |
 | M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8) on qwen4exp, then the performance push | every success criterion in §2 met; **v1.0 release** |
 
 M6's performance push pulls in work until the bar is met. Candidates, each adopted only if measured faster
