@@ -4,12 +4,14 @@ What `docs/specs/2026-12-25-hybrid-experts-design.md` brought, measured on 2026-
 of `6acddb0`). How each part was chosen, with its own measurements, is in the design document.
 
 **Machine:** RTX 4060 8 GB (PCIe 3.0 x4, 3.3 GB/s), Ryzen 5 7600X, 32 GB DDR5-4800, Samsung 980 PRO, Windows 11: the one of
-`2026-12-14-baselines.md`. At the start 21 GB of RAM were free and the desktop held 0.57 GB of VRAM.
+`2026-12-14-baselines.md`. At the start 20.8 GiB of RAM were free and the desktop held 572 MiB of VRAM.
 
 **Method:** the six coding prompts, thinking on (the template's default), 256 tokens greedy, `--ctx 32768`, best of 2 runs
 per prompt, geometric mean over the prompts. llama.cpp is `b13259`, driven by `bench/llama_baseline.py --server --reps 2`
-with `-ngl 99 -fa on` (its automatic placement: without `-ngl`). The runs were made one after the other, Torsion and
-llama.cpp in turn, with nothing else running on purpose.
+with `-ngl 99 -fa on` (its automatic placement: without `-ngl`). `torsion bench` also reads and decodes a few tokens of each
+prompt before it measures; `llama_baseline.py` does not. The runs were made one after the other on the same morning, with
+nothing else running on purpose. The first six alternated between Torsion and llama.cpp; the other llama.cpp placements,
+its best ones among them, ran after all of Torsion's.
 
 ## Decode
 
@@ -36,13 +38,14 @@ Tokens per second:
 - **Torsion decodes 25 % faster than llama.cpp's best setup of the day on `UD-Q4_K_M` (42.8 against 34.2 tok/s) and 26 %
   faster on `UD-Q6_K` (38.8 against 30.8).** M3 was 2.9 times slower than llama.cpp.
 - llama.cpp was faster than on 2026-12-14 (31.5 on `UD-Q4_K_M`, 27.9 on `UD-Q6_K`). The cause was not looked into; about
-  15 GB of RAM were free then, 21 GB now. So its placement was searched again, from `--n-cpu-moe 35` down until it got
-  slower: at 32 (`UD-Q4_K_M`) and 33 (`UD-Q6_K`) decode collapses, as it did at 34 on 2026-12-14, when VRAM was full.
+  15 GB of RAM were free then, 20.8 GiB now. So its placement was searched again, from `--n-cpu-moe 35` down until it got
+  slower: at 32 (`UD-Q4_K_M`) and 33 (`UD-Q6_K`) decode collapses, as it did at 34 on 2026-12-14 (`UD-Q6_K`),
+  when VRAM was full.
 - llama.cpp's own speculative decoding was not measured again. On 2026-12-14 it was slower than its greedy decoding on this
   model and card (28.8 against 31.5 tok/s on `UD-Q4_K_M`).
 - Torsion's `UD-Q4_K_M` runs used what `torsion tune` had stored: the default settings, and the most used experts in RAM.
-  Without it the bench gives the same speed (43.2 against 43.2 and 43.3 tok/s a day earlier); it helps the first tokens
-  after a load. `UD-Q6_K` ran untuned.
+  Without it the bench gave the same speed on an earlier build of the branch (43.2 and 43.2 tok/s without, 43.2 and 43.3
+  with); it helps the first tokens after a load. `UD-Q6_K` ran untuned.
 - The v1.0 target is 75 tok/s, with speculative decoding (M6). Greedy decode is at 57 % of it.
 
 Where the gain on `UD-Q4_K_M` came from, geomean with the default placement. The runs were made at different times, so
@@ -60,7 +63,8 @@ differences in free RAM and VRAM are in them (the last 0.6 tok/s were not looked
 
 ## Reading prompts
 
-Tokens per second, from the same runs. For llama.cpp `--n-cpu-moe 34`, which reads prompts fastest of the setups above:
+Tokens per second, from the same runs. For llama.cpp `--n-cpu-moe 34`, which reads the five longer prompts fastest of the
+setups above:
 
 | | write tests (2378) | refactor (1148) | explain (1690) | add comments (1083) | implement (96) | to python (994) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -70,10 +74,11 @@ Tokens per second, from the same runs. For llama.cpp `--n-cpu-moe 34`, which rea
 | `UD-Q6_K`, llama.cpp, `--n-cpu-moe 34` | 88.6 | 86.1 | 90.1 | 84.7 | 26.9 | 98.1 |
 
 - **Short prompts are slower than llama.cpp's.** The 96 tokens of "implement" take Torsion 3.7 s and llama.cpp 2.8 s
-  (`UD-Q4_K_M`). In a prompt of more than 16 tokens, every expert that is not in VRAM is still copied
-  there, over a 3.3 GB/s link.
+  (`UD-Q4_K_M`). Why was not measured. A likely part of it: in a prompt of more than 16 tokens, every expert that is not in
+  VRAM is still copied there, over a 3.3 GB/s link.
 - On the five longer prompts Torsion is 1 to 43 % faster on `UD-Q4_K_M` and 13 to 65 % on `UD-Q6_K`.
-- The agent-turn criterion (6K tokens in 6 s) was not measured. At these rates such a prompt takes about 40 s.
+- The agent-turn criterion (6K tokens in 6 s) was not measured. If the rates of the longer prompts hold, such a prompt
+  takes about 35 to 55 s.
 
 ## Where the experts came from
 
@@ -131,10 +136,12 @@ experts only in the files.
 | `UD-Q6_K` runs, hit rates per layer and of the predictor reported | met, above; its logits were not compared with a reference |
 
 **What turned out differently than planned**
-- Lookahead brings 1 to 2 %. Keeping read experts in RAM and reading a layer's missing ones all at once brought nearly all
-  the gain, and left little for prediction to hide. It looks one layer ahead by default: two were no faster.
-- The fitted correction of the predictor was evaluated, not built. It finds 4 to 9 points more, but at most about 1 ms per
-  token of waiting is left to save, and its weights would have to be fitted for every model file.
+- Lookahead brings about 1 to 3 %. In that step, keeping read experts in RAM and reading a layer's missing ones all at once
+  brought nearly all the gain, and left little for prediction to hide. It looks one layer ahead by default: two were no
+  faster.
+- The fitted correction of the predictor was evaluated, not built. On top of a costlier predictor than the one built, it
+  finds 4 to 9 points more of the experts that are only in the files. At most about 1 ms per token of waiting is left to
+  save, and its weights would have to be fitted for every model file.
 - The tuner finds nothing faster than the defaults on this machine (best 0.6 %, 1 % is asked for). Placing the most used
   experts in RAM shortens the first 64 tokens after a load by 5 % (`UD-Q4_K_M`) and 12 % (`UD-Q6_K`).
 
@@ -142,7 +149,9 @@ experts only in the files.
 
 Before the stand-in thread, decoding could fail with "the GPU gave up waiting for experts after 1.0 s". The cause was not a
 busy CPU, but other programs taking or freeing video memory: the driver then holds launches back until the GPU is idle,
-while the GPU waits for the host. Failed tokens before and after:
+while the GPU waits for the host. When much video memory is taken, Windows also suspends the GPU in the middle of a wait, and
+the wait gave up although the answer was there. The stand-in thread solves the first; for the second, a wait now looks at its
+flag once more before it gives up. Failed tokens before and after:
 
 | Situation | Before | After |
 |---|---:|---:|
@@ -151,25 +160,31 @@ while the GPU waits for the host. Failed tokens before and after:
 | PC left alone, some desktop program using the GPU | 11 of 357 | 0 of 1,280 |
 | CPU load only (12 threads) | 0 of 2,474 | 0 of 2,720 |
 
+Most of the 7,941 tokens and those of the last row were measured with the stand-in alone. The 1,500 MiB case needs both: with
+the stand-in alone, 7 of 1,293 failed.
+
 Decoding still pauses for 0.6 to 3.5 s while the other program takes the memory. Through `torsion serve`, 400 tokens took
 17.8 s instead of 11.3 s with a program taking and freeing 256 MiB about once a second; the text was the same.
 
 ## Limits
 
 - **Slow drives.** The GPU waits for an expert for at most 1 s. On a drive that cannot deliver a layer's experts in that
-  time, a prompt is read a second time in a way without the limit; decoding fails with an error that names the drive, and
-  the model stays loaded. Tested with delayed reads, not with a real slow drive. Keep model files on an SSD.
+  time, a prompt that is read from its start is read a second time in a way without the limit. A prompt that continues an
+  earlier one, and decoding, fail with an error that names the drive; the model stays loaded. Tested with delayed reads, not
+  with a real slow drive. Keep model files on an SSD.
 - **Windows' commit limit.** Loading commits up to 52 GB with other programs open, more than this machine's RAM, so Windows
   grows the page file. With a page file of fixed size the RAM tier gets less (tested only with a limit set on the process).
   If other programs use up the limit after the model is loaded, the NVIDIA driver can crash Torsion.
-- **Not run on real hardware:** a card that holds every expert (about 24 GB), a PC that holds every expert in RAM, other GPUs,
-  and the GPU tests on Linux and macOS.
+- **Not run on real hardware:** a card that holds every expert (about 24 GB), a PC that holds every expert in RAM, other
+  GPUs, and the GPU tests on Linux and macOS.
 - **Not measured:** decode at long contexts, and with thinking off.
 
 ## Commands
 
+`$N` was fastest at 33 for `UD-Q4_K_M` and at 34 for `UD-Q6_K`.
+
 ```powershell
 torsion bench $MODEL --ctx 32768
-python bench/llama_baseline.py --server --reps 2 --bin $LLAMA --path-add $CUDA --model $MODEL --ctx 32768 -- --n-cpu-moe 35
+python bench/llama_baseline.py --server --reps 2 --bin $LLAMA --path-add $CUDA --model $MODEL --ctx 32768 -- --n-cpu-moe $N
 python bench/llama_baseline.py --server --reps 2 --auto-fit --bin $LLAMA --path-add $CUDA --model $MODEL --ctx 32768
 ```

@@ -106,10 +106,10 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 - **Done:** Tasks 1–10, a whole-branch review and its fixes. Results and measurements:
   `docs/perf/2026-12-18-qwen4exp.md`. GPU suites: `qwen4exp_gpu` and `qwen35_gpu` (commands in `CONTRIBUTING.md`).
 - **Gate (changed 2026-12-25, author's decision):** Torsion's logits are no farther from the llama.cpp reference than
-  llama.cpp's two farthest configurations are from each other. Torsion is at 0.370, the bound is 0.389
-  (`bench/data/qwen4_35b_logits.json`, test `qwen4exp_logits_are_within_llama_cpp_spread`). The same rule replaces the
+  llama.cpp's two farthest configurations are from each other. Torsion was at 0.370 at M3 and is at 0.366 since M5; the
+  bound is 0.389 (`bench/data/qwen4_35b_logits.json`, test `qwen4exp_logits_are_within_llama_cpp_spread`). The same rule replaces the
   64-token match in the v1.0 criteria, for `qwen4exp` only (spec §2).
-- **What the gate does not show:** the original gate, 64 equal greedy tokens, holds on 0 of 6 prompts (2, 18, 17, 37, 29
+- **What the gate does not show:** the original gate, 64 equal greedy tokens, held on 0 of 6 prompts at M3 (2, 18, 17, 37, 29
   and 35 tokens). The bound was picked after measuring; the stricter one set before it (0.346, llama.cpp's farthest
   batched configuration) is missed. An offset of about 0.15 RMS from llama.cpp is unexplained.
 - **Open issue, seen once (2026-12-25), cause unknown:** in `qwen4exp_placement_does_not_change_bits`, a prefill returned
@@ -173,5 +173,6 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - Merged PR #13 (M3). Planned and built M5 and M4 in 10 tasks, each reviewed, then a review of the whole branch with one
     round of fixes. `qwen4exp_gpu` 35/35, `check_ops` 0 failures, CI green on all four jobs.
   - Found why decoding failed with "the GPU gave up waiting for experts": other programs changing their use of video memory,
-    not a busy CPU. Fixed with the stand-in thread.
+    not a busy CPU. Fixed with the stand-in thread and a second look at the flag
+    before a wait gives up.
   - Benchmarked the finished branch against llama.cpp on the same day.

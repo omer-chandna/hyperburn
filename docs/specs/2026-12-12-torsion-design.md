@@ -80,7 +80,8 @@ Back-of-envelope behind the 75 tok/s target (to be replaced by measurement): per
 non-expert weights (mostly Q8_0 in the Unsloth file; VRAM, ~10 ms) plus 8 routed experts × 40 layers × ~2 MB ≈
 0.65 GB of expert weights (20.7 GB of experts in total at `UD-Q4_K_M`, which keeps some experts above 4 bits), of
 which only ~3 GB (~15% of all experts) can be cached in VRAM. llama.cpp's best on this file is 31.5 tok/s
-(`docs/perf/2026-12-14-baselines.md`; 27.9 at Q6_K). Plain greedy is therefore expected to top out at
+(`docs/perf/2026-12-14-baselines.md`; 27.9 at Q6_K; measured again on 2026-12-26: 34.2 and 30.8,
+`docs/perf/2026-12-25-hybrid-experts.md`). Plain greedy is therefore expected to top out at
 ~35-50 tok/s; reaching 75 requires speculative decoding amortizing the non-expert read across verified columns and
 code-heavy prompts reusing experts across columns.
 
