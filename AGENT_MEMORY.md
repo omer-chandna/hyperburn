@@ -33,6 +33,8 @@
   is being built on `feat/m6-speculation-kv-prefill`: design `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`,
   plan `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`. The Agent Connect live gates (C1–C4) are still open.
 - **Open PRs:** none.
+- **Name:** the project will be called Hyperburn. The GitHub repo is already `omer-chandna/hyperburn` (old links redirect);
+  code, CLI and documents keep the name Torsion until a rename of its own after M6, before v1.0.
 - **Superseded branch on `origin`:** `feat/m3-qwen4exp-engine` (HEAD `15f4b57`), an earlier cloud build of M3's Tasks
   6–9. Do not build on it.
 
