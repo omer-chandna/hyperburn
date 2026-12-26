@@ -29,11 +29,10 @@
 
 ## 2. Current Status Snapshot (2026-12-26)
 
-- **State:** M3 is merged into `main` (PR #13, 2026-12-25). M5 and M4 are built and reviewed on
-  `feat/m5-qwen4exp-decode-speed`: design `docs/specs/2026-12-25-hybrid-experts-design.md`, plan
-  `docs/plans/2026-12-25-m5-m4-hybrid-experts.md`, results `docs/perf/2026-12-25-hybrid-experts.md`. Next is M6. The Agent
-  Connect live gates (C1–C4) are still open.
-- **Open PRs:** the one of `feat/m5-qwen4exp-decode-speed` (M5 and M4) into `main`; the author merges.
+- **State:** M5 and M4 are merged into `main` (PR #14, 2026-12-26); results in `docs/perf/2026-12-25-hybrid-experts.md`. M6
+  is being built on `feat/m6-speculation-kv-prefill`: design `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`,
+  plan `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`. The Agent Connect live gates (C1–C4) are still open.
+- **Open PRs:** none.
 - **Superseded branch on `origin`:** `feat/m3-qwen4exp-engine` (HEAD `15f4b57`), an earlier cloud build of M3's Tasks
   6–9. Do not build on it.
 
@@ -96,9 +95,9 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M2** | Engine ABI, `qwen35/cuda` port, `torsion-server` OpenAI API | Done | PR #2 (`main`) |
 | **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done | PR #13 (`main`) |
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
-| **M4** | SSD tier + 2-layer lookahead (after M5) | Done, PR open | `feat/m5-qwen4exp-decode-speed` |
-| **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done, PR open | `feat/m5-qwen4exp-decode-speed` |
-| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | Not started | — |
+| **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
+| **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
+| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress | `feat/m6-speculation-kv-prefill` |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
 ### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine-v2`)
