@@ -2,7 +2,8 @@ use torsion_gguf::testutil::GgufBuilder;
 use torsion_gguf::{GgmlType, GgufModel, Value};
 use torsion_hw::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, RamInfo};
 use torsion_plan::{
-    ModelLayout, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM, pinned_ram_cap, plan,
+    HOST_RUNTIME_BYTES, ModelLayout, Plan, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM,
+    pinned_ram_cap, plan,
 };
 
 const GB: u64 = 1_000_000_000;
@@ -80,6 +81,7 @@ fn req(ctx: u32) -> PlanRequest {
         ram_budget: None,
         ram_safety: 2 * GB,
         vram_reserve: 256 * MIB,
+        expert_uses: None,
     }
 }
 
@@ -97,6 +99,130 @@ fn ram_bytes_of(l: &ModelLayout, tiers: &[u8]) -> u64 {
         .sum()
 }
 
+/// The RAM tier takes `budget` bytes to within one expert per layer: pinned memory up to `pin_cap`,
+/// ordinary memory for the rest.
+fn assert_split(p: &Plan, l: &ModelLayout, pin_cap: u64, budget: u64) {
+    let slack = 40 * 2_301_952;
+    let total = ram_bytes_of(l, &p.expert_tier);
+    assert_eq!(p.ram_bytes(), total);
+    assert_eq!(p.ram_expert_bytes + p.ram_pageable_bytes, total);
+    assert!(total <= budget && total + slack > budget, "{total}");
+    let pinned = pin_cap.min(total);
+    assert!(
+        p.ram_expert_bytes <= pinned && p.ram_expert_bytes + slack > pinned,
+        "{} of {pinned} pinned",
+        p.ram_expert_bytes
+    );
+}
+
+/// 20 GB free, of which 2 GB stay free and the engine itself takes some: as much as the cap allows is
+/// pinned, and the rest of the budget is ordinary memory. An explicit budget is the experts' alone.
+#[test]
+fn ordinary_memory_takes_what_may_not_be_pinned() {
+    let l = q4_layout();
+    let pin_cap = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes;
+    let hw = author_hw(20 * GB);
+    let p = plan(&hw, &l, 4 * GB, &req(32768)).unwrap();
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, pin_cap, 18 * GB - own);
+    assert!(p.ram_pageable_bytes > 2 * GB, "{p:?}");
+
+    // The plan prints both sizes.
+    let line = p.to_string();
+    for part in [
+        format!("RAM tier {} MiB", p.ram_bytes() >> 20),
+        format!("{} MiB pinned", p.ram_expert_bytes >> 20),
+        format!("{} MiB ordinary", p.ram_pageable_bytes >> 20),
+    ] {
+        assert!(line.contains(&part), "no `{part}` in: {line}");
+    }
+
+    // `--ram-budget` bounds the sum of the two, above the cap and below it.
+    let mut r = req(32768);
+    r.ram_budget = Some(17 * GB);
+    assert_split(&plan(&hw, &l, 4 * GB, &r).unwrap(), &l, pin_cap, 17 * GB);
+    r.ram_budget = Some(6 * GB);
+    let p = plan(&hw, &l, 4 * GB, &r).unwrap();
+    assert_split(&p, &l, pin_cap, 6 * GB);
+    assert_eq!(p.ram_pageable_bytes, 0);
+}
+
+/// With little free RAM the whole tier stays within it, less the margin, and can all be pinned.
+#[test]
+fn the_ram_tier_stays_within_the_free_ram() {
+    let l = q4_layout();
+    let p = plan(&author_hw(8 * GB), &l, 4 * GB, &req(32768)).unwrap();
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, u64::MAX, 6 * GB - own);
+    assert_eq!(p.ram_pageable_bytes, 0);
+    // Less than the margin: no RAM tier.
+    let p = plan(&author_hw(GB), &l, 4 * GB, &req(32768)).unwrap();
+    assert_eq!(p.ram_bytes(), 0);
+    assert!(p.expert_tier.iter().all(|t| *t == TIER_FILE));
+}
+
+/// The engine pins experts in the order (expert, layer) until the pinned size is used up. The plan's
+/// pinned size is exactly what that order fills, so the rest fits the ordinary size exactly.
+#[test]
+fn the_pinned_size_ends_between_two_experts_of_the_engines_order() {
+    let l = q4_layout();
+    let mut counted = req(32768);
+    counted.expert_uses = Some((0..40 * 256).map(|i| i * 7919 % 1009).collect());
+    for r in [req(32768), counted] {
+        let p = plan(&author_hw(20 * GB), &l, 4 * GB, &r).unwrap();
+        let mut left = p.ram_expert_bytes;
+        let mut rest = 0;
+        for x in 0..256 {
+            for layer in 0..40 {
+                if p.expert_tier[layer * 256 + x] != TIER_RAM {
+                    continue;
+                }
+                let bytes = l.expert_bytes[layer] / 256;
+                if left == 0 {
+                    rest += bytes;
+                } else {
+                    left = left.checked_sub(bytes).expect("ends between two experts");
+                }
+            }
+        }
+        assert_eq!((left, rest), (0, p.ram_pageable_bytes));
+    }
+}
+
+/// With use counts, each layer keeps its share of the RAM and gives it to its most used experts; equal
+/// ones go by number. The pinned size still ends between two experts of the engine's order.
+#[test]
+fn the_most_used_experts_of_each_layer_get_ram_first() {
+    let l = q4_layout();
+    let hw = author_hw(12 * GB);
+    let plain = plan(&hw, &l, 4 * GB, &req(32768)).unwrap();
+    let mut r = req(32768);
+    // Layer 0 has no counts; elsewhere the last experts are used most.
+    let uses = |i: usize| if i < 256 { 0 } else { (i % 256) as u64 };
+    r.expert_uses = Some((0..40 * 256).map(uses).collect());
+    let p = plan(&hw, &l, 4 * GB, &r).unwrap();
+    for layer in 0..40 {
+        let tiers = &p.expert_tier[layer * 256..][..256];
+        let n = count(tiers, TIER_RAM);
+        assert_eq!(n, count(&plain.expert_tier[layer * 256..][..256], TIER_RAM));
+        assert!(n > 0 && n < 256);
+        let first = if layer == 0 { 0 } else { 256 - n };
+        let want = |x: usize| (first..first + n).contains(&x);
+        assert!((0..256).all(|x| (tiers[x] == TIER_RAM) == want(x)));
+    }
+    assert_eq!(p.ram_bytes(), plain.ram_bytes());
+    assert_eq!(p.ram_bytes(), ram_bytes_of(&l, &p.expert_tier));
+}
+
+/// Counts of another model are refused, not guessed at.
+#[test]
+fn use_counts_must_have_the_models_shape() {
+    let mut r = req(32768);
+    r.expert_uses = Some(vec![1; 40 * 256 - 1]);
+    let e = plan(&author_hw(12 * GB), &q4_layout(), 4 * GB, &r).unwrap_err();
+    assert!(matches!(e, PlanError::BadRequest(_)), "{e}");
+}
+
 #[test]
 fn author_machine_q4() {
     let l = q4_layout();
@@ -105,13 +231,12 @@ fn author_machine_q4() {
     assert_eq!(p.ctx, 32768);
     assert!(p.vram_expert_bytes >= l.expert_bytes[39], "{p:?}");
     assert_eq!(p.vram_expert_bytes, 8_600_000_000 - 4 * GB - 256 * MIB);
-    // RAM tier: 20.3 - 2 = 18.3 GB are free, but Windows pins at most 45% of 33.4 GB (15.04 GB),
-    // less the engine's 453.6 MB of other pinned memory: 14.58 GB, to within one expert per layer.
-    let budget = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes;
-    assert_eq!(budget, 14_582_174_515);
-    let ram = ram_bytes_of(&l, &p.expert_tier);
-    assert_eq!(ram, p.ram_expert_bytes);
-    assert!(ram <= budget && ram > budget - 40 * 2_301_952, "{ram}");
+    // RAM tier: 20.3 - 2 = 18.3 GB, less 453.6 MB the engine pins for itself and 268.4 MB for the
+    // CUDA runtime. Windows pins at most 45% of 33.4 GB (15.04 GB), less the
+    // engine's 453.6 MB of other pinned memory: 14.58 GB. The rest is ordinary memory.
+    let pin_cap = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes;
+    assert_eq!(pin_cap, 14_582_174_515);
+    assert_split(&p, &l, pin_cap, 18_300_000_000 - 453_574_656 - 268_435_456);
     assert!(
         p.notes.iter().any(|n| n.contains("45% of physical RAM")),
         "{:?}",
@@ -119,6 +244,7 @@ fn author_machine_q4() {
     );
     assert!(count(&p.expert_tier, TIER_FILE) > 0);
     assert_eq!(count(&p.expert_tier, TIER_VRAM), 0);
+    assert!(!p.all_in_vram());
     // The lowest ids of each layer are the RAM ones.
     for layer in p.expert_tier.chunks(256) {
         let k = layer.iter().filter(|t| **t == TIER_RAM).count();
@@ -138,8 +264,9 @@ fn big_gpu_everything_in_vram() {
     )
     .unwrap();
     assert_eq!(p.vram_expert_bytes, total_experts(&l));
-    assert_eq!(p.ram_expert_bytes, 0);
+    assert_eq!(p.ram_bytes(), 0);
     assert!(p.expert_tier.iter().all(|t| *t == TIER_VRAM));
+    assert!(p.all_in_vram());
 }
 
 #[test]
@@ -148,16 +275,16 @@ fn ram_budget_override() {
     let mut r = req(32768);
     r.ram_budget = Some(5 * GB);
     let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();
-    assert!(p.ram_expert_bytes <= 5 * GB && p.ram_expert_bytes > 5 * GB - 40 * 2_301_952);
+    assert!(p.ram_bytes() <= 5 * GB && p.ram_bytes() > 5 * GB - 40 * 2_301_952);
     // A zero budget puts everything in the file tier.
     r.ram_budget = Some(0);
     let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();
-    assert_eq!(p.ram_expert_bytes, 0);
+    assert_eq!(p.ram_bytes(), 0);
     assert!(p.expert_tier.iter().all(|t| *t == TIER_FILE));
     // A budget above the available RAM is taken, with a note.
     r.ram_budget = Some(30 * GB);
     let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();
-    assert_eq!(p.ram_expert_bytes, total_experts(&l));
+    assert_eq!(p.ram_bytes(), total_experts(&l));
     assert!(
         p.notes.iter().any(|n| n.contains("available")),
         "{:?}",
@@ -363,9 +490,15 @@ fn pinned_memory_is_capped_by_os() {
     h.ram.total_bytes = 32 * GB;
     assert_eq!(pinned_ram_cap(&h), 14_400_000_000);
     let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
-    let budget = 14_400_000_000 - l.host_pinned_bytes;
-    assert!(p.ram_expert_bytes <= budget && p.ram_expert_bytes > budget - 40 * 2_301_952);
-    // Linux keeps 70%: 22.4 GB, more than the 20.15 GB of experts, so every expert is in RAM.
+    // Every expert is in RAM, 14.4 GB less the engine's other pinned memory of them pinned.
+    assert_split(
+        &p,
+        &l,
+        14_400_000_000 - l.host_pinned_bytes,
+        total_experts(&l),
+    );
+    assert!(count(&p.expert_tier, TIER_FILE) == 0);
+    // Linux keeps 70%: 22.4 GB, more than the 20.15 GB of experts, so every expert is pinned.
     h.os = "linux".into();
     assert_eq!(pinned_ram_cap(&h), 22_400_000_000);
     let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
@@ -375,18 +508,20 @@ fn pinned_memory_is_capped_by_os() {
         "{:?}",
         p.notes
     );
-    // ...unless less is free: then "available minus the safety margin" is the bound.
+    // ...unless less is free: then the available RAM less the safety margin and the engine's own
+    // memory is the bound.
     h.ram.available_bytes = 12 * GB;
     let p = plan(&h, &l, 4 * GB, &req(32768)).unwrap();
-    assert!(p.ram_expert_bytes <= 10 * GB && p.ram_expert_bytes > 10 * GB - 40 * 2_301_952);
-    // An explicit budget above the cap is taken, with a note (the engine demotes what the driver
-    // refuses to pin).
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, u64::MAX, 10 * GB - own);
+    // An explicit budget above the cap is taken; what may not be pinned is ordinary memory, with a
+    // note.
     let mut r = req(32768);
     r.ram_budget = Some(19 * GB);
     let p = plan(&author_hw(20 * GB), &l, 4 * GB, &r).unwrap();
-    assert!(p.ram_expert_bytes > 19 * GB - 40 * 2_301_952);
+    assert_split(&p, &l, 14_582_174_515, 19 * GB);
     assert!(
-        p.notes.iter().any(|n| n.contains("pinned-memory limit")),
+        p.notes.iter().any(|n| n.contains("45% of physical RAM")),
         "{:?}",
         p.notes
     );
@@ -396,14 +531,12 @@ fn pinned_memory_is_capped_by_os() {
 fn ram_safety_margin_is_configurable() {
     let l = q4_layout();
     let mut r = req(32768);
-    r.ram_safety = 6 * GB; // 20.3 - 6 = 14.3 GB of budget, below the 45% cap of 64 GB
+    r.ram_safety = 6 * GB; // 20.3 - 6 = 14.3 GB for the engine, below the 45% cap of 64 GB
     let mut h = hw(8_600_000_000, None, 20_300_000_000);
     h.ram.total_bytes = 64 * GB;
     let p = plan(&h, &l, 4 * GB, &r).unwrap();
-    assert!(
-        p.ram_expert_bytes <= 14_300_000_000
-            && p.ram_expert_bytes > 14_300_000_000 - 40 * 2_301_952
-    );
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, u64::MAX, 14_300_000_000 - own);
     // An explicit budget wins over the margin.
     r.ram_budget = Some(5 * GB);
     let p = plan(&hw(8_600_000_000, None, 20_300_000_000), &l, 4 * GB, &r).unwrap();

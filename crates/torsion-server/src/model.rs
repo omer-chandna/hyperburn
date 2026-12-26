@@ -4,6 +4,7 @@
 //! template and the prefix cache. Requests reach it through a queue and run one at a time. The
 //! thread waits on the queue with the idle timeout, so unloading can never overlap a request.
 
+use std::cell::OnceCell;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,7 +24,8 @@ use torsion_tokenizer::{ChatTemplate, Tokenizer};
 
 use crate::openai::{ApiError, ChatRequest, Completion, new_id, now};
 use crate::parse::{Delta, OutputParser, extract_tool_calls, split_cut_off_call};
-use crate::placement::{self, PlaceError};
+use crate::placement::{self, PlaceError, PlaceRequest};
+use crate::settings::settings;
 use crate::usage::{Record, Served, UsageLog};
 
 // --------------------------------------------------------------------------------- public types
@@ -91,11 +93,14 @@ pub struct ServerConfig {
     /// Context length in tokens (the engine's KV cache size).
     pub ctx: usize,
     pub kv: KvMode,
-    /// RAM for an engine's expert tier (`--ram-budget`); `None` = RAM available at load minus
-    /// `ram_safety`.
+    /// RAM for an engine's expert tier (`--ram-budget`), pinned and ordinary memory together;
+    /// `None` = RAM available at load minus `ram_safety` and what the engine takes for itself.
     pub ram_budget: Option<u64>,
-    /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
+    /// RAM kept free of model data (`memory.ram_safety_gb`). An explicit `ram_budget` is planned
+    /// without it, but the engine takes no more than leaves this much free.
     pub ram_safety: u64,
+    /// Where `torsion tune` keeps its results. `None` = engines run with their default settings.
+    pub tune_dir: Option<PathBuf>,
     /// The engine is dropped after this long without a request.
     pub idle_unload: Duration,
     /// A streaming Messages response sends a `ping` event when nothing else was sent for this long.
@@ -125,6 +130,7 @@ impl Default for ServerConfig {
             kv: KvMode::Fp16,
             ram_budget: None,
             ram_safety: torsion_plan::RAM_SAFETY_BYTES,
+            tune_dir: None,
             idle_unload: Duration::from_secs(3600),
             ping_every: Duration::from_secs(10),
             models_timeout: Duration::from_secs(5),
@@ -256,11 +262,7 @@ pub(crate) fn spawn(
     let (tx, rx) = channel();
     let worker = Worker {
         rx,
-        ctx: cfg.ctx,
-        kv: cfg.kv,
-        ram_budget: cfg.ram_budget,
-        ram_safety: cfg.ram_safety,
-        idle: cfg.idle_unload,
+        cfg: cfg.clone(),
         source,
         hook,
         stopping,
@@ -297,11 +299,7 @@ struct Loaded {
 
 struct Worker {
     rx: Receiver<Job>,
-    ctx: usize,
-    kv: KvMode,
-    ram_budget: Option<u64>,
-    ram_safety: u64,
-    idle: Duration,
+    cfg: ServerConfig,
     source: Arc<dyn ModelSource>,
     hook: Hook,
     stopping: Arc<AtomicBool>,
@@ -335,7 +333,7 @@ impl Worker {
     fn run(mut self) {
         loop {
             let job = if self.loaded.is_some() {
-                match self.rx.recv_timeout(self.idle) {
+                match self.rx.recv_timeout(self.cfg.idle_unload) {
                     Ok(j) => j,
                     Err(RecvTimeoutError::Timeout) => {
                         self.unload();
@@ -410,14 +408,7 @@ impl Worker {
             return Ok(());
         }
         self.unload();
-        let l = load(
-            spec,
-            key,
-            self.ctx,
-            self.kv,
-            self.ram_budget,
-            self.ram_safety,
-        )?;
+        let l = load(spec, key, &self.cfg)?;
         self.loaded = Some(l);
         (self.hook)(Event::Loaded);
         Ok(())
@@ -440,7 +431,7 @@ impl Worker {
         let t = self.text_for(&spec)?;
         let hook = self.hook.clone();
         let stopping = self.stopping.clone();
-        let ctx = self.ctx;
+        let ctx = self.cfg.ctx;
 
         let tools = req.active_tools();
         let text = t
@@ -645,32 +636,17 @@ impl Worker {
 
 // --------------------------------------------------------------------------------- loading
 
-/// The tunable values for `kv`: the engine's defaults, with `kv8` set. `Fp16` needs nothing on
-/// an engine that has no `kv8` knob; `Kv8` on one is an error.
-fn tunable_values(desc: &EngineDesc, kv: KvMode) -> Result<Vec<i32>, String> {
-    let ts = desc.tunables();
-    let want = i32::from(kv == KvMode::Kv8);
-    let Some(i) = ts.iter().position(|t| t.name == "kv8") else {
-        return if kv == KvMode::Kv8 {
-            Err(format!(
-                "engine `{}` has no 8-bit KV cache (kv8)",
-                desc.name()
-            ))
-        } else {
-            Ok(Vec::new())
-        };
-    };
-    if want < ts[i].min || want > ts[i].max {
-        return Err(format!(
-            "engine `{}` takes kv8 in {}..={}, not {want}",
-            desc.name(),
-            ts[i].min,
-            ts[i].max
-        ));
+/// What `kv` sets on an engine. `Fp16` needs nothing on one that has no `kv8` knob; `Kv8` on one is an error.
+fn kv_setting(desc: &EngineDesc, kv: KvMode) -> Result<Vec<(String, i32)>, String> {
+    let known = desc.tunables().iter().any(|t| t.name == "kv8");
+    match kv {
+        KvMode::Fp16 if !known => Ok(Vec::new()),
+        KvMode::Kv8 if !known => Err(format!(
+            "engine `{}` has no 8-bit KV cache (kv8)",
+            desc.name()
+        )),
+        _ => Ok(vec![("kv8".into(), i32::from(kv == KvMode::Kv8))]),
     }
-    let mut v: Vec<i32> = ts.iter().map(|t| t.default).collect();
-    v[i] = want;
-    Ok(v)
 }
 
 /// A 400 for a model that cannot run here: `code` says what is wrong, `param` is `model`.
@@ -771,24 +747,34 @@ fn load_failed(message: String) -> ApiError {
 
 /// Creates the engine. A file the engine refuses as unsupported is a 400; out of memory and
 /// other engine failures are 500s.
-fn load(
-    spec: &ModelSpec,
-    key: (PathBuf, String),
-    ctx: usize,
-    kv: KvMode,
-    ram_budget: Option<u64>,
-    ram_safety: u64,
-) -> Result<Loaded, ApiError> {
-    let tunables = tunable_values(&spec.engine, kv).map_err(load_failed)?;
+fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<Loaded, ApiError> {
+    let detected = OnceCell::new();
+    let hw = || detected.get_or_init(torsion_hw::detect).clone();
+    let kv = kv_setting(&spec.engine, cfg.kv).map_err(load_failed)?;
+    let set = settings(
+        &spec.engine,
+        &spec.name,
+        &spec.gguf,
+        &hw,
+        cfg.tune_dir.as_deref(),
+        &kv,
+    )
+    .map_err(load_failed)?;
+    for n in &set.notes {
+        eprintln!("[serve] {n}");
+    }
     // An engine with routed experts gets a placement; the planner may lower the context.
     let placed = placement::place(
         &spec.engine,
         &spec.gguf,
-        &torsion_hw::detect,
-        ctx,
-        &tunables,
-        ram_budget,
-        ram_safety,
+        &hw,
+        &PlaceRequest {
+            ctx: cfg.ctx,
+            tunables: &set.values,
+            ram_budget: cfg.ram_budget,
+            ram_safety: cfg.ram_safety,
+            expert_uses: set.expert_uses.as_deref(),
+        },
     )
     .map_err(|e| match e {
         PlaceError::DoesNotFit(m) => unusable(
@@ -798,7 +784,7 @@ fn load(
         PlaceError::Failed(m) => load_failed(format!("cannot load `{}`: {m}", spec.name)),
     })?;
     let created = match &placed {
-        None => spec.engine.create(&spec.gguf, ctx, &tunables),
+        None => spec.engine.create(&spec.gguf, cfg.ctx, &set.values),
         Some(p) => {
             eprintln!("[serve] placement: {}", p.plan);
             for n in &p.plan.notes {
@@ -807,13 +793,13 @@ fn load(
             spec.engine.create_with(
                 &spec.gguf,
                 p.plan.ctx as usize,
-                &tunables,
+                &p.tunables,
                 Some(&p.placement),
                 Some(p.io.clone()),
             )
         }
     };
-    let engine = created.map_err(|e| {
+    let mut engine = created.map_err(|e| {
         let m = format!("cannot load `{}`: {e}", spec.name);
         if e.status == Status::Unsupported {
             unusable(Unusable::Unsupported, m)
@@ -833,6 +819,9 @@ fn load(
         info.vram_bytes >> 20
     );
     let cache = PrefixCache::new(info.n_snapshot_slots);
+    if let Ok(st) = engine.expert_stats() {
+        eprintln!("[serve] {}", st.ram_tier());
+    }
     Ok(Loaded {
         key,
         name: spec.name.clone(),
@@ -845,6 +834,29 @@ fn load(
 mod tests {
     use super::*;
     use axum::http::StatusCode;
+    use std::io;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use torsion_gguf::Value;
+    use torsion_gguf::testutil::GgufBuilder;
+    use torsion_sys::{Completion, HostIo, Placement, Request};
+
+    /// The user asked for a KV precision, not for a setting called `kv8`.
+    #[test]
+    fn kv8_on_an_engine_without_it_is_refused_in_the_users_words() {
+        let spec = ModelSpec {
+            name: "m".into(),
+            gguf: PathBuf::from("none.gguf"),
+            engine: torsion_sys::engine::builtin_engines().remove(0),
+        };
+        let cfg = ServerConfig {
+            kv: KvMode::Kv8,
+            ..ServerConfig::default()
+        };
+        let e = load(&spec, (spec.gguf.clone(), "m".into()), &cfg);
+        let e = e.err().expect("the toy engine has no kv8");
+        assert_eq!(e.message, "engine `toy` has no 8-bit KV cache (kv8)");
+    }
 
     fn info(has_mtp: bool) -> ModelInfo {
         ModelInfo {
@@ -913,5 +925,166 @@ mod tests {
         }
         let d = parser_for_prompt("<|im_start|>assistant\n").feed("plain");
         assert_eq!((d.reasoning.as_str(), d.content.as_str()), ("", "plain"));
+    }
+
+    /// Every read ends at once: with zeros, or as a failure while `broken`.
+    #[derive(Default)]
+    struct TestIo {
+        broken: AtomicBool,
+        ended: Mutex<Vec<Completion>>,
+    }
+
+    impl TestIo {
+        fn result(&self) -> io::Result<()> {
+            if self.broken.load(Ordering::SeqCst) {
+                Err(io::Error::other("the drive is asleep"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl HostIo for TestIo {
+        fn read_at(&self, _: i32, _: u64, dst: &mut [u8]) -> io::Result<()> {
+            dst.fill(0);
+            self.result()
+        }
+
+        unsafe fn submit(&self, r: Request) -> io::Result<()> {
+            // SAFETY: the caller lets us write `len` bytes to `dst`.
+            unsafe { r.dst.write_bytes(0, r.len) };
+            let ended = Completion {
+                tag: r.tag,
+                result: self.result(),
+            };
+            self.ended.lock().unwrap().push(ended);
+            Ok(())
+        }
+
+        fn poll(&self, out: &mut Vec<Completion>, max: usize, _: Duration) -> usize {
+            let mut ended = self.ended.lock().unwrap();
+            let n = ended.len().min(max);
+            out.extend(ended.drain(..n));
+            n
+        }
+
+        fn cancel(&self) {
+            self.ended.lock().unwrap().clear();
+        }
+    }
+
+    /// A tokenizer with one token per byte, a-z first: the toy engine has 64 ids.
+    fn letters() -> Vec<u8> {
+        let mut others = 256..;
+        let mut chars: Vec<char> = (0..=255u8)
+            .map(|b| match b {
+                b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF => char::from(b),
+                _ => char::from_u32(others.next().unwrap()).unwrap(),
+            })
+            .collect();
+        chars.sort_by_key(|c| !c.is_ascii_lowercase());
+        let tokens: Vec<Value> = chars.into_iter().map(|c| Value::String(c.into())).collect();
+        let types = vec![Value::I32(1); tokens.len()];
+        let template = "{% for m in messages %}{{ m.content }}{% endfor %}";
+        GgufBuilder::new()
+            .kv("general.architecture", Value::String("qwen35".into()))
+            .kv("tokenizer.ggml.model", Value::String("gpt2".into()))
+            .kv("tokenizer.ggml.pre", Value::String("qwen35".into()))
+            .kv("tokenizer.ggml.tokens", Value::Array(tokens))
+            .kv("tokenizer.ggml.token_type", Value::Array(types))
+            .kv("tokenizer.ggml.merges", Value::Array(vec![]))
+            .kv("tokenizer.chat_template", Value::String(template.into()))
+            .build()
+    }
+
+    struct OneModel(ModelSpec);
+
+    impl ModelSource for OneModel {
+        fn resolve(&self, _: &str) -> Result<ModelSpec, ServeError> {
+            Ok(self.0.clone())
+        }
+        fn list(&self) -> Vec<String> {
+            vec![self.0.name.clone()]
+        }
+    }
+
+    /// Loading takes long, and from a slow drive longest: a read that failed or came too late fails its
+    /// request, and the next one finds the model where it was.
+    #[test]
+    fn a_failed_read_does_not_unload_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("m.gguf");
+        std::fs::write(&gguf, letters()).unwrap();
+        let toy = torsion_sys::engine::builtin_engines().remove(0);
+        let drive = Arc::new(TestIo::default());
+        let placement = Placement::new(vec![gguf.clone()]);
+        let engine = toy
+            .create_with(&gguf, 256, &[], Some(&placement), Some(drive.clone()))
+            .unwrap();
+        let spec = ModelSpec {
+            name: "m".into(),
+            gguf: gguf.clone(),
+            engine: toy,
+        };
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let seen = unloads.clone();
+        let mut worker = Worker {
+            rx: channel().1,
+            cfg: ServerConfig {
+                ctx: 256,
+                ..ServerConfig::default()
+            },
+            source: Arc::new(OneModel(spec.clone())),
+            hook: Arc::new(move |e| {
+                if matches!(e, Event::Loaded | Event::Unloaded) {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+            stopping: Arc::new(AtomicBool::new(false)),
+            usage: UsageLog::open(None),
+            loaded: Some(Loaded {
+                key: (gguf, spec.engine.name()),
+                name: "m".into(),
+                cache: PrefixCache::new(engine.info().n_snapshot_slots),
+                engine,
+            }),
+            text: None,
+        };
+        let mut ask = || {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let req = ChatRequest {
+                messages: vec![serde_json::json!({"role": "user", "content": "hello"})],
+                max_tokens: Some(8),
+                ..ChatRequest::default()
+            };
+            worker.handle(Job { req, tx });
+            let mut last = None;
+            while let Ok(m) = rx.try_recv() {
+                last = Some(m);
+            }
+            match last.expect("an answer") {
+                Msg::Done(c) => Ok(c.completion_tokens),
+                Msg::Fail(e) => Err(e),
+                _ => panic!("the request did not end"),
+            }
+        };
+
+        let n = ask().unwrap();
+        assert!(n > 0);
+        drive.broken.store(true, Ordering::SeqCst);
+        let e = ask().unwrap_err();
+        assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            e.message.contains("reading the model files"),
+            "{}",
+            e.message
+        );
+        drive.broken.store(false, Ordering::SeqCst);
+        assert_eq!(ask().unwrap(), n);
+        assert_eq!(
+            unloads.load(Ordering::SeqCst),
+            0,
+            "the model was loaded again"
+        );
     }
 }

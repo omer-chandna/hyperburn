@@ -5,15 +5,25 @@
 //     with the approximate functions (expf, sigmoid, SiLU, 1 / x, softplus) taken from the GPU for the same
 //     arguments (an oracle: the reference records the arguments, a probe kernel evaluates them with the kernels'
 //     own device functions), so everything around them must match bit for bit;
+//     The routed experts' activation needs no oracle: native/cpu/expert_act.cpp computes the same bits on the CPU;
 //   - within a tolerance against libm, for the approximate functions themselves and for the ops built on a
 //     reduction (the grouped RMSNorm, the GDN delta rule and gated norm, attention prep and attention); each line
 //     prints the largest error found.
+// The kernels that do the work of others (the grouped experts, qwen4exp_fused.cuh, and k_router_post and k_hand_finish
+// in qwen4exp_hybrid.cuh) are compared with those, bitwise.
 // Exit code 1 on any failure. Build with --use_fast_math (the header refuses otherwise) and run from the repository
 // root: see CONTRIBUTING.md ("Kernel bit-equality checks").
+#include "qwen4exp_fused.cuh"
+#include "qwen4exp_hybrid.cuh"
+#include "qwen4exp_lookahead.cuh"
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_ref.h"
 #include "quant_ref.h"
 
+#include "cpu/expert_kernels.h"
+#include "torsion/cpu.h"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -550,6 +560,483 @@ static void check_attn(std::mt19937& rng) {
 
 // ---- 6. MoE (§3.9): router, SwiGLU, expert sum.
 
+// The routed experts' activation (core/expert_act.h): GPU = CPU bitwise.
+
+static __global__ void k_expert_silu_probe(const float* x, float* y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = torsion::expert::expert_silu(x[i]);
+}
+
+static void check_expert_silu() {
+    // Every 257th float, infinities and NaN left out.
+    std::vector<float> x;
+    for (uint32_t b = 0; b < 0x7f800000u; b += 257) {
+        for (const uint32_t u : {b, b | 0x80000000u}) {
+            float v;
+            std::memcpy(&v, &u, 4);
+            x.push_back(v);
+        }
+    }
+    float *dx = to_dev(x), *dy = dev_n<float>(x.size());
+    k_expert_silu_probe<<<static_cast<int>((x.size() + 255) / 256), 256>>>(dx, dy, static_cast<int>(x.size()));
+    CK(cudaGetLastError());
+    const std::vector<float> got = to_host(dy, x.size());
+    std::vector<float> want(x.size());
+    for (size_t i = 0; i < x.size(); ++i) want[i] = torsion_cpu_expert_silu(x[i]);
+    expect_bits("expert_silu, every 257th float", got.data(), want.data(), x.size());
+    CK(cudaFree(dx));
+    CK(cudaFree(dy));
+}
+
+// gate, up: whole columns of kFf values.
+static void check_expert_swiglu(const std::string& what, const std::vector<float>& gate, const std::vector<float>& up) {
+    const int n = q4x::kFf, N = static_cast<int>(gate.size()), cols = N / n;
+    float *dg = to_dev(gate), *du = to_dev(up), *dd = dev_n<float>(N / 32);
+    int8_t* dq = dev_n<int8_t>(N);
+    q4x::k_swiglu_expert<<<dim3(n / 256, cols), 256>>>(dg, du, dq, dd, n);
+    CK(cudaGetLastError());
+    std::vector<int8_t> q(N);
+    std::vector<float> d(N / 32);
+    torsion::cpu::expert_swiglu_quant(torsion::cpu::Isa::Scalar, gate.data(), up.data(), q.data(), d.data(), N);
+    expect_bits("expert swiglu q8_1 values, " + what, to_host(dq, N).data(), q.data(), q.size());
+    expect_bits("expert swiglu q8_1 scales, " + what, to_host(dd, N / 32).data(), d.data(), d.size());
+    CK(cudaFree(dg));
+    CK(cudaFree(du));
+    CK(cudaFree(dd));
+    CK(cudaFree(dq));
+}
+
+static void check_expert_act(std::mt19937& rng) {
+    check_expert_silu();
+    const size_t N = static_cast<size_t>(2048) * q4x::kFf;
+    const std::vector<float> gate = randn(N, rng, 3.f), up = randn(N, rng);
+    check_expert_swiglu("model-like", gate, up);
+    // Blocks of every magnitude: the scales leave the fp16 range below, the products and quotients the normal floats.
+    std::vector<float> small = randn(N, rng);
+    for (size_t i = 0; i < N; ++i) small[i] = std::ldexp(small[i], -static_cast<int>(i / 32 % 150));
+    check_expert_swiglu("small up", gate, small);
+    check_expert_swiglu("small gate", small, up);
+    // Any magnitude below 2; then all finite numbers with an even exponent, where many scales are beyond fp16 and many
+    // products overflow.
+    for (const uint32_t mask : {0xbfffffffu, 0xff7fffffu}) {
+        std::vector<float> a(N), b(N);
+        for (std::vector<float>* v : {&a, &b}) {
+            for (float& x : *v) {
+                const uint32_t u = static_cast<uint32_t>(rng()) & mask;
+                std::memcpy(&x, &u, 4);
+            }
+        }
+        check_expert_swiglu(mask == 0xbfffffffu ? "any bits below 2" : "any finite bits", a, b);
+    }
+    std::vector<float> large = randn(N, rng);
+    for (size_t i = 0; i < N; ++i) large[i] = std::ldexp(large[i], static_cast<int>(i / 32 % 125));
+    check_expert_swiglu("large up", gate, large);
+    // Pairs of special values, each in a block whose other values are zero, small or ordinary.
+    const float special[] = {0.f,    87.f,   88.5f,  1e30f,  0x1p-126f, 0x1.fffffcp-127f, 0x1.fffffep-126f, 0x1p-125f,
+                             1e-45f, 1e-40f, 1.f,    0.3465736f, 1e-20f, 0x1p-24f, 0x1p-25f, 0x1p-14f, 127.f, 30.f,
+                             // d reaches 65,520, the first scale beyond fp16, at 128 * 65008.125.
+                             128.f,  65008.125f, 0x1.fbe03ep+15f, 200.f, 3e38f, 0x1.fffffep+127f};
+    std::vector<float> sg, su;
+    for (const float g : special) {
+        for (const float u : special) {
+            for (int signs = 0; signs < 4; ++signs) {
+                const float gs = signs & 1 ? -g : g, us = signs & 2 ? -u : u;
+                for (const float filler : {0.f, 1e-37f, 1e-5f, 1.f}) {
+                    const size_t at = sg.size() + rng() % 32;
+                    for (const float x : randn(32, rng, 4.f)) sg.push_back(x);
+                    for (const float x : randn(32, rng)) su.push_back(x * filler);
+                    sg[at] = gs;
+                    su[at] = us;
+                }
+            }
+        }
+    }
+    // Quotients of k + 1/2 and their neighbours: silu(128) = 128, and d = 128.
+    for (int k = 0; k < 127; ++k) {
+        for (int i = 0; i < 32; ++i) sg.push_back(128.f);
+        const float half = k + 0.5f, below = std::nextafter(half, 0.f), above = std::nextafter(half, 128.f);
+        for (const float x : {127.f, half, -half, below, -below, above, -above, 0.f}) su.push_back(x);
+        su.resize(sg.size(), 0.f);
+    }
+    while (sg.size() % q4x::kFf != 0) {
+        sg.push_back(0.f);
+        su.push_back(0.f);
+    }
+    check_expert_swiglu("special values", sg, su);
+}
+
+// rows x K random weights: random bytes with finite scales of a model's size.
+static std::vector<uint8_t> random_quant(int code, int rows, int K, std::mt19937& rng) {
+    const size_t bb = akd::qt_block_bytes(code);
+    std::vector<uint8_t> buf(static_cast<size_t>(rows) * akd::qt_bytes(code, static_cast<size_t>(K)));
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& b : buf) b = static_cast<uint8_t>(byte(rng));
+    for (size_t blk = 0; blk < buf.size() / bb; ++blk) {
+        const __half d = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -9 - byte(rng) % 5));
+        std::memcpy(&buf[blk * bb + (code == akd::kQtQ6_K ? 208 : 0)], &d, 2);
+        if (code == akd::kQtQ5_K || code == akd::kQtQ4_K) {
+            const __half dm = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -11 - byte(rng) % 5));
+            std::memcpy(&buf[blk * bb + 2], &dm, 2);
+        }
+    }
+    return buf;
+}
+
+// The grouped expert kernels against the per-expert ones, bitwise: T columns of 8 random experts out of 16 (columns
+// share experts), all of format `code`, a third of the pairs null. A null pair's outputs must keep what they held.
+template <int code>
+static void check_expert_group(const char* name, std::mt19937& rng) {
+    const int n_pool = 16;
+    const size_t g_sz = akd::qt_bytes(code, R::kD) * q4x::kFf, d_sz = akd::qt_bytes(code, q4x::kFf) * R::kD;
+    const size_t ou = (g_sz + 255) / 256 * 256, od = 2 * ou, stride = od + (d_sz + 255) / 256 * 256;
+    std::vector<uint8_t> pool(n_pool * stride);
+    for (int x = 0; x < n_pool; ++x) {
+        const std::vector<uint8_t> g = random_quant(code, q4x::kFf, R::kD, rng);
+        const std::vector<uint8_t> u = random_quant(code, q4x::kFf, R::kD, rng);
+        const std::vector<uint8_t> d = random_quant(code, R::kD, q4x::kFf, rng);
+        std::memcpy(&pool[x * stride], g.data(), g_sz);
+        std::memcpy(&pool[x * stride + ou], u.data(), g_sz);
+        std::memcpy(&pool[x * stride + od], d.data(), d_sz);
+    }
+    uint8_t* dpool = to_dev(pool);
+    std::vector<const uint8_t*> bases;
+    for (int x = 0; x < n_pool; ++x) bases.push_back(dpool + x * stride);
+    const uint8_t** dbases = to_dev(bases);
+    for (const int T : {1, 2, 7, 16}) {
+        const int P = T * R::kNUsed;
+        const std::vector<float> cur = randn(static_cast<size_t>(T) * R::kD, rng);
+        float *dcur = to_dev(cur), *dcd = dev_n<float>(cur.size() / 32);
+        int8_t* dcq = dev_n<int8_t>(cur.size());
+        q4x::k_quant<<<static_cast<unsigned>((cur.size() + 255) / 256), 256>>>(dcur, dcq, dcd, cur.size());
+
+        // Every column's 8 experts are distinct, as the router's are. Pair 0 is null and pair 1 is not.
+        std::vector<int> expert(P);
+        std::vector<const uint8_t*> ptrs(P);
+        for (int c = 0; c < T; ++c) {
+            std::vector<int> ids(n_pool);
+            for (int x = 0; x < n_pool; ++x) ids[x] = x;
+            std::shuffle(ids.begin(), ids.end(), rng);
+            for (int k = 0; k < R::kNUsed; ++k) {
+                const int p = c * R::kNUsed + k;
+                const bool null = p == 0 || (p != 1 && rng() % 3 == 0);
+                expert[p] = null ? -1 : ids[k];
+                ptrs[p] = null ? nullptr : bases[ids[k]];
+            }
+        }
+
+        // Per expert, as moe_block runs a prompt chunk. The intermediate columns are kept per pair as well.
+        const size_t nf = static_cast<size_t>(P) * q4x::kFf, ny = static_cast<size_t>(P) * R::kD;
+        std::vector<uint32_t> want_g(nf, 0xffffffffu), want_u(nf, 0xffffffffu), want_sd(nf / 32, 0xffffffffu);
+        std::vector<int8_t> want_sq(nf, -1);
+        float *dxgd = dev_n<float>(T * R::kD / 32), *deg = dev_n<float>(T * q4x::kFf),
+              *deu = dev_n<float>(T * q4x::kFf), *desd = dev_n<float>(T * q4x::kFf / 32),
+              *dedn = dev_n<float>(T * R::kD), *dwant = dev_n<float>(ny);
+        int8_t *dxgq = dev_n<int8_t>(T * R::kD), *desq = dev_n<int8_t>(T * q4x::kFf);
+        const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+        for (int x = 0; x < n_pool; ++x) {
+            std::vector<int> cols, slots;
+            for (int p = 0; p < P; ++p) {
+                if (expert[p] != x) continue;
+                cols.push_back(p / R::kNUsed);
+                slots.push_back(p);
+            }
+            const int n = static_cast<int>(cols.size());
+            if (n == 0) continue;
+            int *dcols = to_dev(cols), *dslots = to_dev(slots);
+            const dim3 ff_grid(q4x::kFf / per_block, (n + 3) / 4), d_grid(R::kD / per_block, (n + 3) / 4);
+            q4x::k_gather_q8<<<n, 256>>>(dcq, dcd, dcols, dxgq, dxgd, R::kD);
+            q4x::k_gemv_ll_ind<code, 4><<<ff_grid, 128>>>(dbases, x, 0, dxgq, dxgd, deg, q4x::kFf, q4x::kFf, R::kD, n);
+            q4x::k_gemv_ll_ind<code, 4><<<ff_grid, 128>>>(dbases, x, ou, dxgq, dxgd, deu, q4x::kFf, q4x::kFf, R::kD, n);
+            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
+            q4x::k_gemv_ll_ind<code, 4><<<d_grid, 128>>>(dbases, x, od, desq, desd, dedn, R::kD, R::kD, q4x::kFf, n);
+            q4x::k_scatter<<<n, 256>>>(dedn, dslots, dwant);
+            CK(cudaGetLastError());
+            const std::vector<float> g = to_host(deg, n * q4x::kFf), u = to_host(deu, n * q4x::kFf);
+            const std::vector<int8_t> sq = to_host(desq, n * q4x::kFf);
+            const std::vector<float> sd = to_host(desd, n * q4x::kFf / 32);
+            for (int i = 0; i < n; ++i) {
+                const size_t from = static_cast<size_t>(i) * q4x::kFf, to = static_cast<size_t>(slots[i]) * q4x::kFf;
+                std::memcpy(&want_g[to], &g[from], q4x::kFf * sizeof(float));
+                std::memcpy(&want_u[to], &u[from], q4x::kFf * sizeof(float));
+                std::memcpy(&want_sq[to], &sq[from], q4x::kFf);
+                std::memcpy(&want_sd[to / 32], &sd[from / 32], q4x::kFf / 32 * sizeof(float));
+            }
+            CK(cudaFree(dcols));
+            CK(cudaFree(dslots));
+        }
+
+        // Grouped.
+        const uint8_t** dptrs = to_dev(ptrs);
+        float *dgg = dev_n<float>(nf), *dgu = dev_n<float>(nf), *dg1 = dev_n<float>(nf), *dgsd = dev_n<float>(nf / 32),
+              *dgot = dev_n<float>(ny);
+        int8_t* dgsq = dev_n<int8_t>(nf);
+        q4x::k_expert_gemv_group<code, 2><<<q4x::expert_group_grid(code, 2, q4x::kFf, P), q4x::kExpertGroupThreads>>>(
+            dptrs, 0, ou, R::kNUsed, dcq, dcd, dgg, dgu, q4x::kFf, R::kD);
+        q4x::k_expert_gemv_group<code, 1><<<q4x::expert_group_grid(code, 1, q4x::kFf, P), q4x::kExpertGroupThreads>>>(
+            dptrs, 0, 0, R::kNUsed, dcq, dcd, dg1, nullptr, q4x::kFf, R::kD);
+        q4x::k_swiglu_expert_group<<<dim3(q4x::kFf / 256, P), 256>>>(dptrs, dgg, dgu, dgsq, dgsd);
+        q4x::k_expert_gemv_group<code, 1><<<q4x::expert_group_grid(code, 1, R::kD, P), q4x::kExpertGroupThreads>>>(
+            dptrs, od, 0, 1, dgsq, dgsd, dgot, nullptr, R::kD, q4x::kFf);
+        CK(cudaGetLastError());
+        const std::string what = std::string("expert group ") + name + " T " + std::to_string(T);
+        const auto bits = [](const float* d) { return reinterpret_cast<const uint32_t*>(d); };
+        expect_bits(what + " gate", to_host(bits(dgg), nf).data(), want_g.data(), nf);
+        expect_bits(what + " up", to_host(bits(dgu), nf).data(), want_u.data(), nf);
+        expect_bits(what + " gate alone", to_host(bits(dg1), nf).data(), want_g.data(), nf);
+        expect_bits(what + " activation values", to_host(dgsq, nf).data(), want_sq.data(), nf);
+        expect_bits(what + " activation scales", to_host(bits(dgsd), nf / 32).data(), want_sd.data(), nf / 32);
+        expect_bits(what + " ybuf", to_host(bits(dgot), ny).data(), to_host(bits(dwant), ny).data(), ny);
+        for (void* p : {static_cast<void*>(dcur), static_cast<void*>(dcd), static_cast<void*>(dcq),
+                        static_cast<void*>(dxgd), static_cast<void*>(deg), static_cast<void*>(deu),
+                        static_cast<void*>(desd), static_cast<void*>(dedn), static_cast<void*>(dwant),
+                        static_cast<void*>(dxgq), static_cast<void*>(desq), static_cast<void*>(dptrs),
+                        static_cast<void*>(dgg), static_cast<void*>(dgu), static_cast<void*>(dg1),
+                        static_cast<void*>(dgsd), static_cast<void*>(dgot), static_cast<void*>(dgsq)}) {
+            CK(cudaFree(p));
+        }
+    }
+    CK(cudaFree(dbases));
+    CK(cudaFree(dpool));
+}
+
+// ---- The fused kernels (qwen4exp_fused.cuh, qwen4exp_hybrid.cuh) against the kernels they replace, bitwise.
+
+// Device buffers of one check, freed together.
+struct Pool {
+    std::vector<void*> all;
+    ~Pool() {
+        for (void* p : all) CK(cudaFree(p));
+    }
+    template <typename T>
+    T* to(const std::vector<T>& h) {
+        T* p = to_dev(h);
+        all.push_back(p);
+        return p;
+    }
+    template <typename T>
+    T* n(size_t n) {
+        T* p = dev_n<T>(n);
+        all.push_back(p);
+        return p;
+    }
+};
+
+// Bit patterns, so that the filling of untouched values (a NaN) compares equal to itself.
+static void expect_same(const std::string& what, const float* got, const float* want, size_t n) {
+    expect_bits(what, to_host(reinterpret_cast<const uint32_t*>(got), n).data(),
+                to_host(reinterpret_cast<const uint32_t*>(want), n).data(), n);
+}
+
+static void expect_same(const std::string& what, const int8_t* got, const int8_t* want, size_t n) {
+    expect_bits(what, to_host(got, n).data(), to_host(want, n).data(), n);
+}
+
+// k_gemv_ll of a trunk matrix on one column.
+static void trunk_gemv(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int rows, int K) {
+    q4x::k_gemv_ll<q4x::kTrunkCode, 1><<<(rows + q4x::kTrunkRows - 1) / q4x::kTrunkRows, 128>>>(W, xq, xd, y, rows,
+                                                                                               rows, K, 1);
+}
+
+static void check_fused_hc(std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    const float* y = m.to(randn(kInjRows, rng, 6.f));
+    const float* xn = m.to(randn(kDH, rng));
+    const uint8_t* up = m.to(random_quant(kTrunkCode, kDH, kLow, rng));
+    struct Out {
+        float *cur, *cd, *inj;
+        int8_t* cq;
+    };
+    auto out = [&] { return Out{m.n<float>(kD), m.n<float>(kD / 32), m.n<float>(kHc), m.n<int8_t>(kD)}; };
+    for (const bool head : {false, true}) {
+        const Out a = out(), b = out();
+        int8_t* loq = m.n<int8_t>(kLow);
+        float *lod = m.n<float>(kLow / 32), *g = m.n<float>(kDH);
+        k_hc_lo<<<1, 256>>>(y, kInjRows, loq, lod, head ? nullptr : a.inj);
+        trunk_gemv(up, loq, lod, g, kDH, kLow);
+        if (head) {
+            k_hc_pre<false><<<kD / 256, 256>>>(xn, g, a.cur, a.cq, a.cd);
+            k_hc_up_pre<false><<<kD / 32, kHcUpThreads>>>(y, up, xn, b.cur, b.cq, b.cd, nullptr);
+        } else {
+            k_hc_pre<true><<<kD / 256, 256>>>(xn, g, a.cur, a.cq, a.cd);
+            k_hc_up_pre<true><<<kD / 32, kHcUpThreads>>>(y, up, xn, b.cur, b.cq, b.cd, b.inj);
+        }
+        CK(cudaGetLastError());
+        const std::string what = head ? "fused hc_up_pre (output head)" : "fused hc_up_pre (trunk)";
+        expect_same(what, b.cur, a.cur, kD);
+        expect_same(what + " q8_1 values", b.cq, a.cq, kD);
+        expect_same(what + " q8_1 scales", b.cd, a.cd, kD / 32);
+        expect_same(what + " inject", b.inj, a.inj, kHc);
+    }
+}
+
+// k_router_post and k_hand_finish: the kernels at both ends of a layer's handoff, here with a host that has already
+// answered (or, given_up, with a pass that was given up).
+static void check_fused_handoff(std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    Handoff* h[2];
+    for (Handoff*& x : h) {
+        CK(cudaHostAlloc(reinterpret_cast<void**>(&x), sizeof(Handoff), cudaHostAllocDefault));
+        std::memset(static_cast<void*>(x), 0, sizeof(Handoff));
+    }
+    const float* logits = m.to(randn(kNExp, rng, 3.f));
+    const float* cur = m.to(randn(kD, rng));
+    int8_t* cq = m.n<int8_t>(kD);
+    float* cd = m.n<float>(kD / 32);
+    k_quant<<<kD / 256, 256>>>(cur, cq, cd, kD);
+    int* ids[2] = {m.n<int>(kNUsed), m.n<int>(kNUsed)};
+    float* w[2] = {m.n<float>(kNUsed), m.n<float>(kNUsed)};
+    k_router<<<1, 32>>>(logits, ids[0], w[0]);
+    k_hand_post<<<1, 256>>>(ids[0], cq, cd, h[0], 1, 7);
+    k_router_post<<<1, 256>>>(logits, ids[1], w[1], cq, cd, h[1], 7);
+    CK(cudaDeviceSynchronize());
+    expect_bits("fused router_post: ids", to_host(ids[1], kNUsed).data(), to_host(ids[0], kNUsed).data(), kNUsed);
+    expect_same("fused router_post: weights", w[1], w[0], kNUsed);
+    expect_bits("fused router_post: posted ids", h[1]->ids, h[0]->ids, kMaxPairs);
+    expect_bits("fused router_post: posted q8_1 values", h[1]->xq, h[0]->xq, kMaxCols * kD);
+    expect_bits("fused router_post: posted q8_1 scales", h[1]->xd, h[0]->xd, kMaxCols * kD / 32);
+    expect_bits("fused router_post: posted", &h[1]->posted.value, &h[0]->posted.value, 1);
+
+    const float *y0 = m.to(randn(kNUsed * kD, rng)), *sh = m.to(randn(kD, rng)), *sg = m.to(randn(1, rng)),
+                *inj = m.to(randn(kHc, rng, 2.f));
+    const std::vector<float> out = randn(kNUsed * kD, rng), R0 = randn(kDH, rng, 3.f);
+    std::vector<const uint8_t*> ptrs(kNUsed);  // only null or not matters here
+    for (int k = 0; k < kNUsed; ++k) ptrs[k] = k % 3 != 1 ? reinterpret_cast<const uint8_t*>(y0) : nullptr;
+    const uint8_t** dptrs = m.to(ptrs);
+    for (const bool given_up : {false, true}) {
+        const unsigned long long layer = given_up ? 9 : 8, pass = given_up ? 9 : 8;
+        float *R[2], *ybuf = m.to(to_host(y0, kNUsed * kD)), *blk = m.n<float>(kD);
+        unsigned long long* idle = m.to(std::vector<unsigned long long>(2, 0));
+        for (int i = 0; i < 2; ++i) {
+            R[i] = m.to(R0);
+            std::copy(out.begin(), out.end(), h[i]->out);
+            (given_up ? h[i]->aborted : h[i]->outputs).value = given_up ? pass : layer;
+        }
+        k_hand_wait<<<1, 1>>>(h[0], layer, pass, idle);
+        k_hand_fetch<<<dim3(kD / 256, kNUsed), 256>>>(h[0], dptrs, ybuf);
+        k_moe_reduce<<<kD / 256, 256>>>(ybuf, w[0], sh, sg, blk);
+        k_hc_post<<<kDH / 256, 256>>>(R[0], blk, inj);
+        k_hand_finish<<<kD / 256, 256>>>(h[1], dptrs, y0, w[0], sh, sg, inj, R[1], layer, pass, idle);
+        CK(cudaDeviceSynchronize());
+        expect_same(given_up ? "fused hand_finish: R, pass given up" : "fused hand_finish: R", R[1], R[0], kDH);
+    }
+    for (Handoff* x : h) CK(cudaFreeHost(x));
+}
+
+// k_predict: the experts with the highest logits, likeliest first, for every target layer and however many are asked
+// for. Nothing depends on its last bits, so the reference is computed in double.
+static void check_prediction(std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    Prediction* p = nullptr;
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&p), sizeof(Prediction) * kMaxLookahead, cudaHostAllocDefault));
+    const std::vector<float> R0 = randn(kDH, rng, 3.f);
+    PredictionTargets targets{};
+    std::vector<int> want[kMaxLookahead];
+    for (int d = 0; d < kMaxLookahead; ++d) {
+        const std::vector<float> norm = randn(kDH, rng), router = randn(static_cast<size_t>(kNExp) * kD, rng);
+        targets.at[d] = {m.to(norm), m.to(router), p + d};
+        std::vector<double> x(kD), logits(kNExp);
+        for (int s = 0; s < kHc; ++s) {
+            double ss = 0;
+            for (int i = 0; i < kD; ++i) ss += static_cast<double>(R0[s * kD + i]) * R0[s * kD + i];
+            const double inv = 1 / std::sqrt(ss / kD + 1e-6);
+            for (int i = 0; i < kD; ++i) x[i] += inv * R0[s * kD + i] * norm[s * kD + i] / kHc;
+        }
+        for (int e = 0; e < kNExp; ++e) {
+            for (int i = 0; i < kD; ++i) logits[e] += x[i] * router[static_cast<size_t>(e) * kD + i];
+            want[d].push_back(e);
+        }
+        std::sort(want[d].begin(), want[d].end(), [&](int a, int b) { return logits[a] > logits[b]; });
+    }
+    float *R = m.to(R0), *logits = m.n<float>(kMaxLookahead * kNExp);
+    int* finished = m.to(std::vector<int>(kMaxLookahead, 0));
+    unsigned long long number = 6;
+    for (const int n : {kNUsed, kNUsed + kMaxLookaheadExtra}) {
+        std::memset(static_cast<void*>(p), 0xff, sizeof(Prediction) * kMaxLookahead);
+        ++number;
+        k_predict<<<dim3(kPredictBlocks, kMaxLookahead), 256>>>(R, targets, n, logits, finished, number);
+        CK(cudaDeviceSynchronize());
+        for (int d = 0; d < kMaxLookahead; ++d) {
+            expect_bits("prediction: ids", p[d].ids, want[d].data(), n);
+            const unsigned long long posted = p[d].posted.value;
+            expect_bits("prediction: posted", &posted, &number, 1);
+        }
+    }
+    CK(cudaFreeHost(p));
+}
+
+// The shared expert with 8 routed ones of format `code`, some of them null.
+template <int code>
+static void check_fused_experts(const char* name, std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    const float* cur = m.to(randn(kD, rng));
+    int8_t* cq = m.n<int8_t>(kD);
+    float* cd = m.n<float>(kD / 32);
+    k_quant<<<kD / 256, 256>>>(cur, cq, cd, kD);
+    const std::vector<float> inp = randn(kD, rng, 0.05f);
+    std::vector<uint8_t> inp_bytes(inp.size() * sizeof(float));
+    std::memcpy(inp_bytes.data(), inp.data(), inp_bytes.size());
+    const uint8_t* W_inp = m.to(inp_bytes);
+    const uint8_t* W_gate = m.to(random_quant(kTrunkCode, kFf, kD, rng));
+    const uint8_t* W_up = m.to(random_quant(kTrunkCode, kFf, kD, rng));
+    const uint8_t* W_down = m.to(random_quant(kTrunkCode, kD, kFf, rng));
+    const size_t up_at = (akd::qt_bytes(code, kD) * kFf + 255) / 256 * 256, down_at = 2 * up_at;
+    std::vector<const uint8_t*> ptrs(kNUsed);
+    for (int k = 0; k < kNUsed; ++k) {
+        std::vector<uint8_t> w(down_at + akd::qt_bytes(code, kFf) * kD);
+        const std::vector<uint8_t> g = random_quant(code, kFf, kD, rng), u = random_quant(code, kFf, kD, rng);
+        const std::vector<uint8_t> d = random_quant(code, kD, kFf, rng);
+        std::copy(g.begin(), g.end(), w.begin());
+        std::copy(u.begin(), u.end(), w.begin() + up_at);
+        std::copy(d.begin(), d.end(), w.begin() + down_at);
+        if (k % 3 != 1) ptrs[k] = m.to(w);
+    }
+    const uint8_t** dptrs = m.to(ptrs);
+    struct Out {
+        float *sg, *gs, *us, *swd, *sh, *eg, *eu, *esd, *y;
+        int8_t *swq, *esq;
+    } o[2];
+    for (Out& x : o) {
+        x = {m.n<float>(1),            m.n<float>(kFf),          m.n<float>(kFf),
+             m.n<float>(kFf / 32),     m.n<float>(kD),           m.n<float>(kNUsed * kFf),
+             m.n<float>(kNUsed * kFf), m.n<float>(kNUsed * kFf / 32), m.n<float>(kNUsed * kD),
+             m.n<int8_t>(kFf),         m.n<int8_t>(kNUsed * kFf)};
+    }
+    const Out &a = o[0], &b = o[1];
+    k_fgemv<akd::kQtF32, 1><<<1, 128>>>(W_inp, cur, a.sg, 1, 1, kD, 1);
+    trunk_gemv(W_gate, cq, cd, a.gs, kFf, kD);
+    trunk_gemv(W_up, cq, cd, a.us, kFf, kD);
+    k_swiglu<<<kFf / 256, 256>>>(a.gs, a.us, a.swq, a.swd, kFf);
+    trunk_gemv(W_down, a.swq, a.swd, a.sh, kD, kFf);
+    k_expert_gemv_group<code, 2><<<expert_group_grid(code, 2, kFf, kNUsed), kExpertGroupThreads>>>(
+        dptrs, 0, up_at, kNUsed, cq, cd, a.eg, a.eu, kFf, kD);
+    k_swiglu_expert_group<<<dim3(kFf / 256, kNUsed), 256>>>(dptrs, a.eg, a.eu, a.esq, a.esd);
+    k_expert_gemv_group<code, 1><<<expert_group_grid(code, 1, kD, kNUsed), kExpertGroupThreads>>>(
+        dptrs, down_at, 0, 1, a.esq, a.esd, a.y, nullptr, kD, kFf);
+
+    k_experts_in<code><<<kSharedInBlocks + routed_blocks(code, 2, kFf), kFusedThreads>>>(
+        cur, cq, cd, W_inp, W_gate, W_up, b.sg, b.gs, b.us, dptrs, up_at, b.eg, b.eu);
+    k_experts_act<<<dim3(kFf / 256, kNUsed + 1), 256>>>(b.gs, b.us, b.swq, b.swd, dptrs, b.eg, b.eu, b.esq, b.esd);
+    k_experts_down<code><<<kSharedDownBlocks + routed_blocks(code, 1, kD), kFusedThreads>>>(
+        W_down, b.swq, b.swd, b.sh, dptrs, down_at, b.esq, b.esd, b.y);
+    CK(cudaGetLastError());
+    const std::string what = std::string("fused experts ") + name;
+    expect_same(what + " shared gate logit", b.sg, a.sg, 1);
+    expect_same(what + " shared gate", b.gs, a.gs, kFf);
+    expect_same(what + " shared up", b.us, a.us, kFf);
+    expect_same(what + " shared activation values", b.swq, a.swq, kFf);
+    expect_same(what + " shared activation scales", b.swd, a.swd, kFf / 32);
+    expect_same(what + " shared output", b.sh, a.sh, kD);
+    expect_same(what + " gate", b.eg, a.eg, kNUsed * kFf);
+    expect_same(what + " up", b.eu, a.eu, kNUsed * kFf);
+    expect_same(what + " activation values", b.esq, a.esq, kNUsed * kFf);
+    expect_same(what + " activation scales", b.esd, a.esd, kNUsed * kFf / 32);
+    expect_same(what + " outputs", b.y, a.y, kNUsed * kD);
+}
+
 static void check_moe(std::mt19937& rng) {
     const int T = 5;
     // Router: random logits, plus a column with exact ties (lower expert wins) and one with a NaN.
@@ -629,28 +1116,13 @@ static void check_moe(std::mt19937& rng) {
         }
     }
     // End-to-end MoE layer (router F32 GEMV + k_router + grouped k_gather_q8 + k_gemv_ll_ind through GPU
-    // indirection table + k_swiglu + k_scatter + shared expert + k_moe_reduce) vs scalar CPU reference, bitwise.
+    // indirection table + k_swiglu_expert + k_scatter + shared expert + k_moe_reduce) vs scalar CPU reference, bitwise.
     {
         const int M = 3;
         const std::vector<float> cur = randn(static_cast<size_t>(M) * R::kD, rng, 1.f);
         const std::vector<float> router_w = randn(static_cast<size_t>(R::kNExp) * R::kD, rng, 0.05f);
         const std::vector<float> sh_gate_w = randn(R::kD, rng, 0.05f);
-        auto make_quant = [&](int code, int rows, int K) {
-            const size_t rb = akd::qt_bytes(code, static_cast<size_t>(K));
-            const size_t bb = akd::qt_block_bytes(code);
-            std::vector<uint8_t> buf(static_cast<size_t>(rows) * rb);
-            std::uniform_int_distribution<int> byte(0, 255);
-            for (auto& b : buf) b = static_cast<uint8_t>(byte(rng));
-            for (size_t blk = 0; blk < buf.size() / bb; ++blk) {
-                const __half d = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -9 - byte(rng) % 5));
-                std::memcpy(&buf[blk * bb], &d, 2);
-                if (code == akd::kQtQ5_K || code == akd::kQtQ4_K) {
-                    const __half dm = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -11 - byte(rng) % 5));
-                    std::memcpy(&buf[blk * bb + 2], &dm, 2);
-                }
-            }
-            return buf;
-        };
+        const auto make_quant = [&](int code, int rows, int K) { return random_quant(code, rows, K, rng); };
         // Shared expert (Q8_0) + 16 distinct experts (IQ4_XS gate/up, Q5_K down) backing all 256 ids mod 16.
         const std::vector<uint8_t> sh_g = make_quant(akd::kQtQ8_0, q4x::kFf, R::kD);
         const std::vector<uint8_t> sh_u = make_quant(akd::kQtQ8_0, q4x::kFf, R::kD);
@@ -724,7 +1196,7 @@ static void check_moe(std::mt19937& rng) {
                 dptrs, static_cast<int>(j), 0, dxgq, dxgd, deg, q4x::kFf, q4x::kFf, R::kD, n);
             q4x::k_gemv_ll_ind<akd::kQtIQ4_XS, 4><<<dim3(q4x::kFf / 8, 1), 128>>>(
                 dptrs, static_cast<int>(j), sg_sz, dxgq, dxgd, deu, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_swiglu<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
+            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
             q4x::k_gemv_ll_ind<akd::kQtQ5_K, 4><<<dim3(R::kD / 8, 1), 128>>>(
                 dptrs, static_cast<int>(j), 2 * sg_sz, desq, desd, dedn, R::kD, R::kD, q4x::kFf, n);
             q4x::k_scatter<<<n, 256>>>(dedn, didx + M * R::kNUsed + start[x], dybuf);
@@ -775,8 +1247,8 @@ static void check_moe(std::mt19937& rng) {
                         gs[r] = akd::ref::qgemv_ll_dot(akd::kQtIQ4_XS, ep + r * iq4_rb, cq.data(), cd.data(), R::kD);
                         us[r] = akd::ref::qgemv_ll_dot(akd::kQtIQ4_XS, ep + sg_sz + r * iq4_rb, cq.data(), cd.data(), R::kD);
                     }
-                    R::swiglu(gs.data(), us.data(), sw.data(), q4x::kFf, m);
-                    akd::ref::quantize_q8_1_ll(sw.data(), swq.data(), swd.data(), q4x::kFf, g_rcp.data());
+                    torsion::cpu::expert_swiglu_quant(torsion::cpu::Isa::Scalar, gs.data(), us.data(), swq.data(),
+                                                      swd.data(), q4x::kFf);
                     for (int r = 0; r < R::kD; ++r) {
                         ybuf[k * R::kD + r] = akd::ref::qgemv_ll_dot(akd::kQtQ5_K, ep + 2 * sg_sz + r * q5_rb, swq.data(),
                                                                     swd.data(), q4x::kFf);
@@ -1104,8 +1576,22 @@ int main() {
     check_gdn(rng);
     check_attn(rng);
     check_moe(rng);
+    check_expert_act(rng);
     check_ple(rng);
     check_qsa(rng);
+    check_expert_group<akd::kQtQ8_0>("Q8_0", rng);
+    check_expert_group<akd::kQtQ4_K>("Q4_K", rng);
+    check_expert_group<akd::kQtQ5_K>("Q5_K", rng);
+    check_expert_group<akd::kQtQ6_K>("Q6_K", rng);
+    check_expert_group<akd::kQtIQ4_XS>("IQ4_XS", rng);
+    check_fused_hc(rng);
+    check_fused_handoff(rng);
+    check_prediction(rng);
+    check_fused_experts<akd::kQtQ8_0>("Q8_0", rng);
+    check_fused_experts<akd::kQtQ4_K>("Q4_K", rng);
+    check_fused_experts<akd::kQtQ5_K>("Q5_K", rng);
+    check_fused_experts<akd::kQtQ6_K>("Q6_K", rng);
+    check_fused_experts<akd::kQtIQ4_XS>("IQ4_XS", rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

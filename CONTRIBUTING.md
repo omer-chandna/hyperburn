@@ -81,15 +81,17 @@ nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -o check_mmq6u native/tools/qgemm
 nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -I native/core/ref -o check_qgemv native/tools/qgemv_bitcheck/check_qgemv.cu native/core/ref/quant_ref.cpp && ./check_qgemv
 ```
 
-`native/tools/qwen4exp_check/check_ops.cu` checks every `qwen4exp` device op (`qwen4exp_ops.cuh`: hyper-connection mix/combine, GDN conv/delta/gated norm, gated attention, QSA indexer pool/q_prep/score/topk/sparse attention, MoE router/SwiGLU/reduce, PLE dequant/gate/dilated conv, `Q5_K`/`Q6_K` token embeddings, and argmax) against the scalar CPU reference in `native/core/ref/qwen4exp_ref.cpp`. Build it with `--use_fast_math` (matching `qwen4exp_cuda.cu`):
+`native/tools/qwen4exp_check/check_ops.cu` checks every `qwen4exp` device op (`qwen4exp_ops.cuh`: hyper-connection mix/combine, GDN conv/delta/gated norm, gated attention, QSA indexer pool/q_prep/score/topk/sparse attention, MoE router/SwiGLU/reduce, PLE dequant/gate/dilated conv, `Q5_K`/`Q6_K` token embeddings, and argmax) against the scalar CPU reference in `native/core/ref/qwen4exp_ref.cpp`. It also checks the routed experts' activation (`native/core/expert_act.h`) against its CPU version in `native/cpu/expert_act.cpp`, the grouped expert kernels against the per-expert ones, the lookahead kernel (`qwen4exp_lookahead.cuh`) against the same prediction computed on the CPU, and the fused decode kernels (`qwen4exp_fused.cuh`, and `k_router_post` and `k_hand_finish` in `qwen4exp_hybrid.cuh`) against the kernels they replace. Build it with `--use_fast_math` (matching `qwen4exp_cuda.cu`):
 
 ```
-nvcc -O3 -std=c++17 --use_fast_math -arch=sm_89 -I native/cuda -I native/core/ref -I native/engines/qwen4exp -o check_ops native/tools/qwen4exp_check/check_ops.cu native/core/ref/qwen4exp_ref.cpp native/core/ref/quant_ref.cpp && ./check_ops
+nvcc -O3 -std=c++17 --use_fast_math -arch=sm_89 -I native -I native/include -I native/core -I native/cuda -I native/core/ref -I native/engines/qwen4exp -o check_ops native/tools/qwen4exp_check/check_ops.cu native/core/ref/qwen4exp_ref.cpp native/core/ref/quant_ref.cpp native/cpu/expert_act.cpp && ./check_ops
 ```
 
-(`-arch` is your GPU's compute capability, at least `sm_80`; on Windows run from a shell with the MSVC environment loaded.)
+(`-arch` is your GPU's compute capability, at least `sm_80`; on Windows run from a shell with the MSVC environment loaded. With GCC or Clang as the host compiler add `-Xcompiler -ffp-contract=off` to the `check_ops` command: the CPU's bits are defined without contraction. The sources turn it off themselves for MSVC.)
 
 Prompt-reading speed: `cargo run --release --features cuda -p torsion-sys --example prompt_timing -- [--reps N] [--set name=value]...` prints Torsion's prefill times as JSON, and `python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin>` compares them with `llama-bench` in interleaved rounds.
+
+Decode speed: `torsion bench <model> --ctx 32768`, on an otherwise idle PC, and `python bench/llama_baseline.py --server --reps 2 --bin <llama.cpp build/bin> --path-add <CUDA bin> --model <gguf> -- --n-cpu-moe <N>` for llama.cpp on the same prompts. Try several `N`: which one is fastest depends on the free VRAM. What another program holds in VRAM or RAM is missing for the experts, so compare runs of the same day, in turn.
 
 ## Test hooks
 

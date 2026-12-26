@@ -11,12 +11,14 @@
 //   and prefill(start > 0) refuse what qwen35 refuses when that record no longer matches.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <vector>
 
 #include "error.h"
+#include "host_reads.h"
 
 namespace {
 
@@ -24,6 +26,8 @@ constexpr int32_t kVocab = 64;
 constexpr int32_t kMaxCols = 16;
 constexpr int32_t kSlots = 8;
 constexpr int32_t kProfileKinds = 3;  // first, chain, verify
+constexpr int32_t kRowBytes = 10;     // read per token through the host's queue
+constexpr std::chrono::seconds kReadLimit{2};
 
 }  // namespace
 
@@ -35,10 +39,24 @@ struct torsion_engine {
     // ABI v3 test hooks. Created with a placement and a host io, the engine reads 100 bytes at offset
     // 1120 (not sector aligned) of file 0 through io.read_at, and expert_stats reports: hits[0] = the
     // sum of those bytes, hits[1] = experts the placement starts in RAM, hits[2] = reads done,
-    // bytes_in[2] = bytes read, layer_hits = the placement's tier counts per layer.
+    // bytes_in[2] = bytes read, layer_hits = the placement's tier counts per layer, and the placement's
+    // two RAM sizes as allocated.
     bool has_io = false;
     uint64_t probe_sum = 0, reads = 0, read_bytes = 0, tier_ram = 0;
+    uint64_t ram_pinned = 0, ram_pageable = 0;
     std::vector<uint64_t> layer_tiers;  // [n_moe_layers * 3]
+    // Every pass "uses" expert (token + layer) % n_experts of each layer, once for each of its tokens; expert_stats
+    // reports the passes by expert.
+    int32_t n_experts = 0;
+    std::vector<uint64_t> uses;  // [n_moe_layers * n_experts]
+    // The host's read queue. A prefill or forward pass reads a row of 10 bytes at offset 97 * token + 1 of file 0 for
+    // each of its tokens, and leaves the read for the token it chose under way for the next pass. expert_stats reports
+    // bytes_in[0] = the sum of the bytes of these rows, bytes_in[1] = rows read.
+    std::vector<unsigned char> rows;
+    std::array<unsigned char, kRowBytes> ahead_row{};
+    int32_t ahead = -1;       // the token whose row is being read ahead
+    uint64_t row_sum = 0, rows_read = 0;
+    torsion::HostReads queue;  // after the buffers: destroyed, and its requests ended, before them
     int32_t max_seq_unused = 0;
 
     std::vector<int32_t> hist;  // committed tokens, positions [0, hist.size())
@@ -67,6 +85,46 @@ int32_t next_token(const std::vector<int32_t> &t) {
 int32_t mtp_token(const std::vector<int32_t> &t) {
     const int32_t v = next_token(t);
     return t.size() % 5 == 4 ? (v + 1) % kVocab : v;
+}
+
+torsion_status submit_row(torsion_engine *e, int32_t token, unsigned char *dst) {
+    return e->queue.submit(0, static_cast<uint64_t>(token) * 97 + 1, kRowBytes, dst, static_cast<uint64_t>(token));
+}
+
+torsion_status finish_rows(torsion_engine *e, const int32_t *tokens, int32_t n) {
+    for (int32_t i = 0; i < n; ++i)
+        if (torsion_status s = submit_row(e, tokens[i], e->rows.data() + static_cast<size_t>(i) * kRowBytes)) return s;
+    return e->queue.finish();
+}
+
+// Reads the rows of a pass's tokens. If that fails, no read is left under way.
+torsion_status read_rows(torsion_engine *e, const int32_t *tokens, int32_t n) {
+    if (!e->has_io) return TORSION_OK;
+    const int32_t have = e->ahead == tokens[0] ? 1 : 0;
+    if (!have) e->queue.cancel();
+    e->ahead = -1;
+    e->rows.resize(static_cast<size_t>(n) * kRowBytes);
+    if (torsion_status s = finish_rows(e, tokens + have, n - have)) {
+        e->queue.cancel();
+        return s;
+    }
+    for (int32_t i = 0; i < (n - have) * kRowBytes; ++i) e->row_sum += e->rows[static_cast<size_t>(i)];
+    if (have)
+        for (unsigned char b : e->ahead_row) e->row_sum += b;
+    e->rows_read += static_cast<uint64_t>(n);
+    return TORSION_OK;
+}
+
+// Starts reading the row of the token the next pass will probably take. If the host refuses, that pass reads it.
+void read_ahead(torsion_engine *e, int32_t token) {
+    if (e->has_io && submit_row(e, token, e->ahead_row.data()) == TORSION_OK) e->ahead = token;
+}
+
+void count_uses(torsion_engine *e, const int32_t *tokens, int32_t n) {
+    for (size_t i = 0; i < e->uses.size(); ++i) {
+        const int32_t layer = static_cast<int32_t>(i) / e->n_experts, x = static_cast<int32_t>(i) % e->n_experts;
+        if (std::any_of(tokens, tokens + n, [&](int32_t t) { return (t + layer) % e->n_experts == x; })) ++e->uses[i];
+    }
 }
 
 bool token_ok(int32_t t) { return t >= 0 && t < kVocab; }
@@ -99,7 +157,8 @@ torsion_status create_impl(bool greedy, int32_t max_seq, const torsion_placement
         e->max_seq = max_seq;
         e->greedy = greedy;
         if (placement != nullptr && io != nullptr) {
-            if (io->read_at == nullptr) return torsion_fail(TORSION_ERR_INVALID, "create: io.read_at is NULL");
+            if (io->read_at == nullptr || io->submit == nullptr || io->poll == nullptr || io->cancel == nullptr)
+                return torsion_fail(TORSION_ERR_INVALID, "create: a function of the host io is NULL");
             if (placement->n_files < 1 || placement->files == nullptr)
                 return torsion_fail(TORSION_ERR_INVALID, "create: the placement lists no files");
             unsigned char probe[100];
@@ -107,10 +166,15 @@ torsion_status create_impl(bool greedy, int32_t max_seq, const torsion_placement
                 return torsion_fail(s, "create: reading 100 bytes at 1120 of file 0 failed");
             for (unsigned char b : probe) e->probe_sum += b;
             e->has_io = true;
+            e->queue.open(*io, kReadLimit);
             e->reads = 1;
             e->read_bytes = sizeof probe;
+            e->ram_pinned = placement->ram_expert_bytes;
+            e->ram_pageable = placement->ram_pageable_bytes;
             if (placement->expert_tier != nullptr && placement->n_moe_layers > 0 && placement->n_experts > 0) {
                 e->layer_tiers.assign(static_cast<size_t>(placement->n_moe_layers) * 3, 0);
+                e->n_experts = placement->n_experts;
+                e->uses.assign(static_cast<size_t>(placement->n_moe_layers) * placement->n_experts, 0);
                 for (int32_t l = 0; l < placement->n_moe_layers; ++l)
                     for (int32_t x = 0; x < placement->n_experts; ++x) {
                         const uint8_t t = placement->expert_tier[static_cast<size_t>(l) * placement->n_experts + x];
@@ -172,6 +236,8 @@ torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, 
                 return torsion_fail(TORSION_ERR_INVALID, "prefill: snapshot pos %d (slot %d) is not after pos %d",
                                     snaps[i].pos, snaps[i].slot, snaps[i - 1].pos);
         }
+        if (torsion_status s = read_rows(e, tokens + start, n - start)) return s;
+        count_uses(e, tokens + start, n - start);
         e->hist.assign(tokens, tokens + n);
         e->kv.assign(tokens, tokens + n);
         e->pending = 0;
@@ -181,6 +247,7 @@ torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, 
             e->used[snaps[i].slot] = true;
         }
         const int32_t next = next_token(e->hist);
+        read_ahead(e, next);
         *first = next;
         if (last_logits != nullptr) {
             std::memset(last_logits, 0, sizeof(float) * kVocab);
@@ -202,12 +269,15 @@ torsion_status toy_forward(torsion_engine *e, const int32_t *tokens, int32_t n, 
         if (pos + n > e->max_seq) return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d + n %d exceeds max_seq %d", pos, n, e->max_seq);
         for (int32_t i = 0; i < n; ++i)
             if (!token_ok(tokens[i])) return torsion_fail(TORSION_ERR_INVALID, "forward: token %d outside the vocabulary", tokens[i]);
+        if (torsion_status s = read_rows(e, tokens, n)) return s;
+        count_uses(e, tokens, n);
         e->kv.resize(e->hist.size());
         for (int32_t i = 0; i < n; ++i) {
             e->hist.push_back(tokens[i]);
             e->kv.push_back(tokens[i]);
             argmax[i] = next_token(e->hist);
         }
+        read_ahead(e, argmax[n - 1]);
         e->restored = false;
         return TORSION_OK;
     });
@@ -365,17 +435,34 @@ torsion_status toy_expert_stats(torsion_engine *e, torsion_expert_stats *st) {
     st->hits[TORSION_TIER_VRAM] = e->probe_sum;
     st->hits[TORSION_TIER_RAM] = e->tier_ram;
     st->hits[TORSION_TIER_FILE] = e->reads;
+    st->bytes_in[TORSION_TIER_VRAM] = e->row_sum;
+    st->bytes_in[TORSION_TIER_RAM] = e->rows_read;
     st->bytes_in[TORSION_TIER_FILE] = e->read_bytes;
     st->stall_ms = 0.0;
+    st->cpu_ms = 0.0;
+    st->cpu_uses = 0;
+    st->promoted = 0;
+    st->lookahead_runs = 0;
+    st->predicted = 0;
+    st->predicted_used = 0;
+    st->direct_reads = 0;
+    st->file_waits = 0;
+    st->file_wait_ms = 0;
+    st->ram_pinned_bytes = e->ram_pinned;
+    st->ram_pageable_bytes = e->ram_pageable;
     const int32_t have = static_cast<int32_t>(e->layer_tiers.size() / 3);
     const int32_t cap = st->layer_hits != nullptr ? st->n_layers : 0;
     for (int32_t i = 0; i < std::min(cap, have) * 3; ++i) st->layer_hits[i] = e->layer_tiers[static_cast<size_t>(i)];
+    if (st->expert_uses != nullptr && st->n_experts == e->n_experts)
+        std::copy_n(e->uses.begin(), static_cast<size_t>(std::min(std::max(st->n_layers, 0), have)) * e->n_experts, st->expert_uses);
     st->n_layers = have;
+    st->n_experts = e->n_experts;
     return TORSION_OK;
 }
 
 const char *const kArchitectures[] = {"toy"};
 const char *const kGreedyArchitectures[] = {"toy-greedy"};
+const torsion_tunable kGreedyTunables[] = {{"cpu_threads", 0, 0, 16, 0, nullptr}};
 
 }  // namespace
 
@@ -390,11 +477,12 @@ const torsion_engine_desc &torsion_toy_engine_desc() {
     return desc;
 }
 
-// The toy engine as a greedy-only engine (has_mtp = 0, n_snapshot_slots = 0), for the runtime tests.
+// The toy engine as a greedy-only engine (has_mtp = 0, n_snapshot_slots = 0), for the runtime tests. It has a tunable
+// of the kind `torsion tune` measures, which does nothing, for the tests of how a stored result is found.
 const torsion_engine_desc &torsion_toy_greedy_engine_desc() {
     static const torsion_engine_desc desc = {
         "toy_greedy",    "cpu",       kGreedyArchitectures, 1,
-        0,               nullptr,     0,              toy_vram_bytes,
+        0,               kGreedyTunables, 1,          toy_vram_bytes,
         toy_greedy_create, toy_destroy, toy_prefill,  toy_forward,
         toy_round,       toy_commit,  toy_snapshot,   toy_restore,
         toy_drop_slot,   toy_profile, toy_expert_stats,

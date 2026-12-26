@@ -1,19 +1,23 @@
 //! Placement planner (design spec 6.4): from the hardware profile and a model's layout, how much
-//! VRAM the expert cache gets, how much pinned RAM the RAM tier gets, and the tier each routed
-//! expert starts in. The engine receives the result through ABI v3 (`torsion_placement`).
+//! VRAM the expert cache gets, how much RAM the RAM tier gets and how much of it is pinned, and the
+//! tier each routed expert starts in. The engine receives the result as `torsion_placement`.
 //!
 //! Rules applied (spec 6.4 rules 1-4 and 6, ruling M3-R5):
 //! 1. VRAM first goes to the engine's own need (dense weights, KV, state, scratch, as the engine
 //!    reports it) plus a reserve; what is left is the expert cache. The cache must hold at least
 //!    one layer's experts, else the model does not fit.
 //! 2. The RAM tier gets the RAM available at load minus a safety margin (`ram_safety`, 2 GB by
-//!    default, from `memory.ram_safety_gb`), or the `ram_budget` override. Without the override
-//!    it is also bounded by [`pinned_ram_cap`] (the tier is pinned memory, which the OS cannot page
-//!    out and drivers limit), less what the engine pins besides the tier
-//!    ([`ModelLayout::host_pinned_bytes`]). If the driver still refuses part of the tier, the
-//!    engine demotes those experts to the file tier.
-//! 3. Starting tiers (the reading of M3-R5 taken): in each layer the lowest expert ids go to RAM,
-//!    the rest to the file tier. The RAM budget is shared by the layers in proportion to their
+//!    default, from `memory.ram_safety_gb`) and what the engine takes besides the tier
+//!    ([`ModelLayout::host_pinned_bytes`] and [`HOST_RUNTIME_BYTES`]), or the `ram_budget`
+//!    override, which is for the tier alone. It is pinned memory, from which the GPU can copy, up
+//!    to [`pinned_ram_cap`] less what the engine pins besides the tier, and ordinary memory for
+//!    the rest. Among the experts that start in RAM (rule 3), those with the lowest ids of every
+//!    layer get the pinned memory, whatever their use. The engine reads the available RAM again
+//!    when it allocates the tier, after its own buffers: what then no longer fits beside the
+//!    margin, or is refused, starts in the file tier.
+//! 3. Starting tiers (the reading of M3-R5 taken): in each layer the most used experts go to RAM if
+//!    it is known how often each was used ([`PlanRequest::expert_uses`]), else those with the lowest
+//!    ids, and the rest to the file tier. The RAM budget is shared by the layers in proportion to their
 //!    expert bytes, not spent layer 0 first, because every token touches every layer: filling
 //!    the first layers would leave the last ones entirely on the file tier.
 //!    VRAM slots fill on demand at run time, so no expert starts in VRAM, unless the cache can
@@ -42,6 +46,10 @@ pub const DEFAULT_VRAM_RESERVE: u64 = 256 << 20;
 /// and the RAM tier: its small host buffers (embedding and n-gram rows, router ids, the expert
 /// pointer table). A round figure above qwen4exp's (about 20 MiB at `pf_cols` 2048).
 pub const HOST_BUFFER_BYTES: u64 = 64 << 20;
+/// Host memory a loaded engine takes besides what it pins and the RAM tier: the CUDA runtime's own, and
+/// the driver's per pinned chunk. No layout tells it; 70 to 190 MiB were measured with qwen4exp on
+/// Windows.
+pub const HOST_RUNTIME_BYTES: u64 = 256 << 20;
 /// File-tier staging buffers an engine pins, one expert each (qwen4exp's `kFileStage`).
 pub const FILE_STAGE_SLOTS: u64 = 16;
 
@@ -235,13 +243,16 @@ fn layer_of(name: &str) -> Option<u32> {
 pub struct PlanRequest {
     /// The context the user asked for.
     pub ctx: u32,
-    /// RAM for the RAM tier; `None` = available RAM minus `ram_safety`, bounded by
-    /// [`pinned_ram_cap`] less the engine's other pinned memory.
+    /// RAM for the RAM tier, pinned and ordinary memory together; `None` = available RAM minus
+    /// `ram_safety` and what the engine takes besides the tier.
     pub ram_budget: Option<u64>,
     /// RAM kept free of model data when `ram_budget` is `None` (`memory.ram_safety_gb`).
     pub ram_safety: u64,
     /// VRAM left unused on top of the engine's need.
     pub vram_reserve: u64,
+    /// `[n_moe_layers * n_experts]` how often each expert was used, from a tuning run: the most used ones of
+    /// each layer start in RAM. `None` = nothing is known, and the first ones do.
+    pub expert_uses: Option<Vec<u64>>,
 }
 
 impl PlanRequest {
@@ -251,6 +262,7 @@ impl PlanRequest {
             ram_budget: None,
             ram_safety: RAM_SAFETY_BYTES,
             vram_reserve: DEFAULT_VRAM_RESERVE,
+            expert_uses: None,
         }
     }
 }
@@ -259,13 +271,27 @@ impl PlanRequest {
 pub struct Plan {
     /// VRAM for the expert slot cache.
     pub vram_expert_bytes: u64,
-    /// Pinned RAM the RAM tier needs: the bytes of the experts that start in RAM.
+    /// Pinned RAM for the experts that start in RAM.
     pub ram_expert_bytes: u64,
+    /// Ordinary (pageable) RAM for the rest of them.
+    pub ram_pageable_bytes: u64,
     /// `[n_moe_layers * n_experts]` starting tiers (`TIER_*`).
     pub expert_tier: Vec<u8>,
     /// The context to create the engine with (may be below the request).
     pub ctx: u32,
     pub notes: Vec<String>,
+}
+
+impl Plan {
+    /// The whole RAM tier: the bytes of the experts that start in RAM.
+    pub fn ram_bytes(&self) -> u64 {
+        self.ram_expert_bytes + self.ram_pageable_bytes
+    }
+
+    /// Whether every expert is in VRAM, from the start and for good.
+    pub fn all_in_vram(&self) -> bool {
+        self.expert_tier.iter().all(|t| *t == TIER_VRAM)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -296,10 +322,13 @@ impl fmt::Display for Plan {
         let n = |t| self.expert_tier.iter().filter(|x| **x == t).count();
         write!(
             f,
-            "context {}, VRAM expert cache {} MiB, RAM tier {} MiB ({} experts in VRAM, {} in RAM, {} in files)",
+            "context {}, VRAM expert cache {} MiB, RAM tier {} MiB ({} MiB pinned, {} MiB ordinary memory), \
+             {} experts in VRAM, {} in RAM, {} in files",
             self.ctx,
             self.vram_expert_bytes >> 20,
+            self.ram_bytes() >> 20,
             self.ram_expert_bytes >> 20,
+            self.ram_pageable_bytes >> 20,
             n(TIER_VRAM),
             n(TIER_RAM),
             n(TIER_FILE)
@@ -337,6 +366,16 @@ pub fn plan(
             layout.n_moe_layers,
             layout.n_experts,
             layout.expert_bytes.len()
+        )));
+    }
+    if let Some(u) = &req.expert_uses
+        && u.len() != layout.expert_bytes.len() * layout.n_experts as usize
+    {
+        return Err(PlanError::BadRequest(format!(
+            "use counts of {} experts for {} layers of {}",
+            u.len(),
+            layout.n_moe_layers,
+            layout.n_experts
         )));
     }
     let min_cache = layout.expert_bytes.iter().copied().max().unwrap_or(0);
@@ -395,6 +434,7 @@ pub fn plan(
         return Ok(Plan {
             vram_expert_bytes: total,
             ram_expert_bytes: 0,
+            ram_pageable_bytes: 0,
             expert_tier: vec![TIER_VRAM; n_layers * n_experts],
             ctx,
             notes,
@@ -402,7 +442,6 @@ pub fn plan(
     }
 
     let available_ram = hw.ram.available_bytes;
-    let cap = pinned_ram_cap(hw);
     let budget = match req.ram_budget {
         Some(b) => {
             if b > available_ram {
@@ -410,30 +449,12 @@ pub fn plan(
                     "RAM budget {b} B is more than the {available_ram} B available now"
                 ));
             }
-            if b.saturating_add(layout.host_pinned_bytes) > cap {
-                notes.push(format!(
-                    "RAM budget {b} B plus {} B of other pinned memory is above the pinned-memory \
-                     limit of {cap} B; experts the driver refuses to pin are read from the files",
-                    layout.host_pinned_bytes
-                ));
-            }
             b
         }
-        None => {
-            let free = available_ram.saturating_sub(req.ram_safety);
-            let capped = cap.saturating_sub(layout.host_pinned_bytes);
-            if capped < free && capped < total {
-                notes.push(format!(
-                    "RAM tier limited to {} MiB: pinned memory is kept to {} MiB ({}% of physical RAM \
-                     on this OS), less {} MiB the engine pins for token_embd and staging",
-                    capped >> 20,
-                    cap >> 20,
-                    pinned_ram_percent(hw),
-                    layout.host_pinned_bytes >> 20
-                ));
-            }
-            free.min(capped)
-        }
+        // The engine's own memory comes out of the available RAM too.
+        None => available_ram
+            .saturating_sub(req.ram_safety)
+            .saturating_sub(layout.host_pinned_bytes + HOST_RUNTIME_BYTES),
     };
     let budget = budget.min(total);
 
@@ -458,7 +479,36 @@ pub fn plan(
     }
     let mut expert_tier = vec![TIER_FILE; n_layers * n_experts];
     for (l, kl) in k.iter().enumerate() {
-        expert_tier[l * n_experts..l * n_experts + kl].fill(TIER_RAM);
+        let mut order: Vec<usize> = (l * n_experts..(l + 1) * n_experts).collect();
+        if let Some(uses) = &req.expert_uses {
+            order.sort_by_key(|i| std::cmp::Reverse(uses[*i])); // stable: equals stay in their order
+        }
+        for i in &order[..*kl] {
+            expert_tier[*i] = TIER_RAM;
+        }
+    }
+    // Pinned memory first, in the engine's order: expert 0 of every layer, then expert 1, ... It ends
+    // before the first expert that does not fit, so that the two sizes hold the tier exactly.
+    let cap = pinned_ram_cap(hw);
+    let pin_cap = cap.saturating_sub(layout.host_pinned_bytes);
+    let mut pinned = 0u64;
+    for (x, l) in (0..n_experts).flat_map(|x| (0..n_layers).map(move |l| (x, l))) {
+        if expert_tier[l * n_experts + x] == TIER_RAM {
+            if pinned + layout.expert_size(l) > pin_cap {
+                break;
+            }
+            pinned += layout.expert_size(l);
+        }
+    }
+    if pinned < used {
+        notes.push(format!(
+            "{} MiB of the RAM tier are ordinary memory: pinned memory is kept to {} MiB ({}% of physical \
+             RAM on this OS), less {} MiB the engine pins for token_embd and staging",
+            (used - pinned) >> 20,
+            cap >> 20,
+            pinned_ram_percent(hw),
+            layout.host_pinned_bytes >> 20
+        ));
     }
     let n_file = expert_tier.iter().filter(|t| **t == TIER_FILE).count();
     if n_file > 0 {
@@ -470,7 +520,8 @@ pub fn plan(
     }
     Ok(Plan {
         vram_expert_bytes: cache,
-        ram_expert_bytes: used,
+        ram_expert_bytes: pinned,
+        ram_pageable_bytes: used - pinned,
         expert_tier,
         ctx,
         notes,

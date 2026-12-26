@@ -6,7 +6,7 @@ Status: approved by the author · 2026-12-13
 
 Torsion is an open source inference engine for running large language models on the hardware people already own.
 You download one binary, it measures your machine, recommends models that will run well on it (Q6 by default,
-with adjustable filters), downloads them, tunes its engines to your exact hardware, and serves an
+with adjustable filters), downloads them, tunes its engines to your exact hardware when asked to, and serves an
 OpenAI-compatible API that coding agents (OpenCode, Continue, Aider, ...) can use.
 
 It exists to take what was done by hand in `qwen-coder-kernel` (one model, one GPU, 46 → 100-350 tok/s,
@@ -25,9 +25,9 @@ the model or datacenter GPUs.
 2. **Hardware-aware recommendations**: detect GPU, VRAM, PCIe link, CPU features, RAM and disk read speed; list
    models and quants with fit class, estimated speed and usable context; default filter Q6_K; all filters adjustable
    and persisted.
-3. **Engines as plugins, autotuned per machine**: an engine implements one model family on one backend; Torsion
-   sweeps its declared tunables on first load and keeps the fastest configuration whose output is bit-identical to
-   the reference.
+3. **Engines as plugins, tuned per machine**: an engine implements one model family on one backend; `torsion tune`
+   sweeps those of its declared tunables that do not change the arithmetic, and keeps the fastest configuration whose
+   output is bit-identical to the reference. Never on load (6.10).
 4. **Tiered weight placement** across VRAM, RAM and SSD, with expert caching for mixture-of-experts (MoE) models.
 5. **2-layer predictive lookahead** that prefetches experts from SSD → RAM → VRAM without co-trained predictors.
 6. **GPU + CPU hybrid expert compute**: experts resident in VRAM run on the GPU, experts resident in RAM can run on
@@ -80,7 +80,8 @@ Back-of-envelope behind the 75 tok/s target (to be replaced by measurement): per
 non-expert weights (mostly Q8_0 in the Unsloth file; VRAM, ~10 ms) plus 8 routed experts × 40 layers × ~2 MB ≈
 0.65 GB of expert weights (20.7 GB of experts in total at `UD-Q4_K_M`, which keeps some experts above 4 bits), of
 which only ~3 GB (~15% of all experts) can be cached in VRAM. llama.cpp's best on this file is 31.5 tok/s
-(`docs/perf/2026-12-14-baselines.md`; 27.9 at Q6_K). Plain greedy is therefore expected to top out at
+(`docs/perf/2026-12-14-baselines.md`; 27.9 at Q6_K; measured again on 2026-12-26: 34.2 and 30.8,
+`docs/perf/2026-12-25-hybrid-experts.md`). Plain greedy is therefore expected to top out at
 ~35-50 tok/s; reaching 75 requires speculative decoding amortizing the non-expert read across verified columns and
 code-heavy prompts reusing experts across columns.
 
@@ -152,7 +153,7 @@ torsion recommend                  # default: --quant q6_k
 torsion recommend --min-quant q4_k_m --fit gpu+ram --min-speed 40 --family qwen4
 torsion pull qwen4-35b-a3b:q6_k    # download (resumable) + verify hash
 torsion models                     # downloaded + discovered local GGUFs
-torsion tune qwen4-35b-a3b:q6_k    # explicit autotune (otherwise runs on first load), --force to redo
+torsion tune qwen4-35b-a3b:q6_k    # measure the fastest settings, --quick or --force to redo
 torsion serve [--port 8090] [--ctx 262144] [--kv k8v4|kv8|fp16]
 torsion bench <model> [--suite coding]
 ```
@@ -283,17 +284,19 @@ Rules:
    follow-up turns, which touch nearly every expert.
 2. Non-expert weights (attention / DeltaNet, shared expert, routers, norms, lm_head) go to VRAM. The token embedding
    stays in pinned RAM (one row per token is copied), as in qwen-coder-kernel.
-3. Remaining VRAM becomes the **expert cache**: fixed-size slots, initially filled with the most frequently used
-   experts from the usage profile; managed at runtime (policy is a tunable: LFU with aging by default).
-4. Remaining RAM holds the next most-used experts (pinned, so copies are DMA). The rest stay on SSD.
+3. Remaining VRAM becomes the **expert cache**: fixed-size slots, empty at first and filled on demand with the experts
+   that are used (LFU with aging). If every expert fits, all are loaded at the start and stay.
+4. Remaining RAM holds experts from the start: the most used ones of each layer by the usage profile (5.), without one
+   those with the lowest numbers (pinned up to the OS's limit, so copies are DMA; ordinary memory beyond it). The rest
+   stay on SSD.
    **Tiers are exclusive** (my call): an expert cached in VRAM does not also occupy RAM. Promoting an expert to VRAM
    swaps the evicted one back into the freed RAM slot (a device→host copy, never an SSD write). On the author's
    machine this keeps all 20.7 GB of Q4 experts in VRAM + RAM once ~18 GB of RAM is free for them (about 15 GB was
    on 2026-12-14); Q6's 26.1 GB always leaves several GB on SSD.
    Risk for the builder to measure early: very large pinned allocations on Windows (WDDM); fall back to a pinned
    staging ring + pageable RAM tier if pinning 20 GB fails or slows the system.
-5. Usage profile: recorded during autotune by running a calibration set (the coding suite + a prose set) and
-   counting expert selections per layer; refreshed in the background from real use (counts only, kept locally).
+5. Usage profile: recorded by `torsion tune` on its calibration prompts (code and prose, none of them from the
+   benchmark's suite), as the number of passes that used each expert. It orders the RAM tier and nothing else.
 6. If nothing fits even with SSD streaming (e.g. VRAM cannot hold non-expert weights + minimum context), the fit
    class is `doesn't fit` and `recommend` hides it.
 7. Dense models (no experts) in v1 must fit their layers in VRAM; only their embedding tables go to RAM. Offloading
@@ -315,6 +318,11 @@ never below 32K, and say so.
 layer's experts as 3-D tensors (`ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`), so one expert is three
 contiguous slices; reads are expanded to 4 KiB alignment. No repacking in v1 (my call; a repacked expert-contiguous
 cache file is a later tunable if measurements show three reads per expert cost too much).
+
+**As built and measured** (`docs/specs/2026-12-25-hybrid-experts-design.md`, "File tier" and "Lookahead"): what helps most
+is keeping read experts in a RAM cache and reading all experts a layer lacks at once; prediction adds 1 to 2 % on the
+reference machine. By default it looks one layer ahead and reads the top 8; the previous token's experts are left out,
+because the cache still has them, and the fitted correction is not built. The paragraphs below are the original plan.
 
 **Lookahead predictor (training-free).** At MoE layer L, once the layer's input hidden state h_L is known, the
 predictor applies the routers of layers L+1 and L+2 (with their pre-norms) to h_L and takes their top-k. Rationale:
@@ -438,22 +446,33 @@ tools off). Loads a model on first request, unloads after 1 h idle. Bound to 127
 
 ### 6.10 Autotuner (`torsion-tune`)
 
-On first load of a (model file hash, quant, GPU, driver version, Torsion version) tuple, or on `torsion tune`:
+Only on `torsion tune`: `serve` and `bench` load a stored result, and without one they use the defaults and print how to
+tune. A first request that takes three minutes would look like a hang.
 
-1. Measure the reference: greedy logits on frozen tuning prompts with default tunables.
-2. Record the expert usage profile and lookahead training pairs (6.5).
-3. Sweep each tunable group independently (kernel tiles, thresholds, chunk sizes, expert cache policy, compute
-   location, CPU threads, lookahead widths), timing decode, verify and prefill shapes separately.
-4. Acceptance depends on how the engine declares the tunable (my call):
-   - *arithmetic-preserving* (tile shapes, thread counts, cache policy, prefetch widths, and compute location if
-     6.6's rule holds): logits must be bitwise identical to the reference.
-   - *arithmetic-changing* (prefill chunk size when it changes split-K, attention slice tiers): the candidate's
-     speculative output must equal its own greedy output, its greedy output must agree with llama.cpp at least as
-     long as the reference does on the tuning prompts, and its logits must correlate ≥ 0.9995 with the reference.
-   - KV precision is never chosen by the tuner: it is the default mode (6.8) or the user's `--kv` choice.
-5. Store the winner and measured speeds in the tuning cache (`~/.torsion/tune/…json`); `recommend` uses them.
+1. Record the reference: greedy tokens and the logits of every step on the calibration prompts with the default
+   tunables. This also records the expert usage profile (6.4). If the plan puts every expert in VRAM, the rest of the
+   sweep is skipped, because the tunables below are about the others: the defaults are timed and stored.
+2. Time the defaults again: how far their runs lie apart is the noise.
+3. Change one tunable at a time (CPU threads, lookahead, copy budget, compute location), the most promising values
+   first, timing decode only. Every run starts with the expert caches as they are after a load (`set_tunables` in
+   `engine.h` puts them back without loading the model again): once a prompt has been repeated, its experts are all in
+   RAM, and reading ahead looks useless.
+4. A candidate counts only if its tokens, and the logits after the prompt and at the end, are bitwise identical to the
+   reference. Tunables that change the arithmetic, KV precision among them, are not tuned.
+5. What was faster on the first prompt, by at least 1 % and by more than the noise, is put together and has to win
+   again by as much, on every prompt, in fresh runs taken in turn with the defaults. A last pass that is not timed
+   compares the logits of every step: what the last layer's experts compute shows only in those of the same step.
+   Otherwise the defaults stay: a sweep of many candidates always finds a lucky one.
+6. Store the settings that differ from the defaults, the profile and the speed in `tune/<sha256 of the key>.json` in
+   the data directory, by a rename and only at the end; `recommend` shows, filters and sorts by the speed in place of
+   its estimate. The key: a fingerprint of the model files (sizes, tensor list, 64 sampled blocks of each), the engine
+   with its tunables and their defaults, GPU, driver, CPU, RAM size and Torsion version. Not the context, the free
+   memory or the drive the files are on: no result can make the output wrong, only the choice may be out of date, and
+   `--force` measures again. A file that is damaged or does not fit the engine or model is ignored with a warning.
 
-Budget: ≤ 3 minutes by default, progress shown; `--quick` for ~30 s.
+Budget: 3 minutes by default, progress shown; `--quick` for about 30 s, with one prompt and the first candidate or two.
+What does not fit is not tried. Time to load the model again is set aside for a candidate that the engine cannot change
+to.
 
 ### 6.11 Engines in v1
 
@@ -539,8 +558,8 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
 | M1 | Hardware + catalog | `torsion hw`, `recommend` (with estimator), `pull`, local GGUF discovery, GGUF parser + tests |
 | M2 | Engine ABI + `qwen35/cuda` + server | port lands; numbers within 3% of qwen-coder-kernel; OpenCode works against `torsion serve` |
 | M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | logits within llama.cpp's own spread on the 6 prompts (§2); GPU-only expert streaming from pinned RAM |
-| M4 | SSD tier + 2-layer lookahead | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated |
-| M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location |
+| M4 | SSD tier + 2-layer lookahead (built after M5) | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated. Done 2026-12-26: `docs/perf/2026-12-25-hybrid-experts.md` |
+| M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location. Done 2026-12-26: same document |
 | M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8) on qwen4exp, then the performance push | every success criterion in §2 met; **v1.0 release** |
 
 M6's performance push pulls in work until the bar is met. Candidates, each adopted only if measured faster

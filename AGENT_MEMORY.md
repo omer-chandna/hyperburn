@@ -12,7 +12,7 @@
 - **Specs:**
   - Main engine design: `docs/specs/2026-12-12-torsion-design.md`
   - Agent connect design: `docs/specs/2026-12-16-agent-connect-design.md`
-  - Qwen4Exp model facts (on `feat/m3-qwen4exp-engine-v2`): `docs/specs/2026-12-18-qwen4exp-facts.md`
+  - Qwen4Exp model facts: `docs/specs/2026-12-18-qwen4exp-facts.md`
 - **Workflow (`CONTRIBUTING.md`):**
   - Branch from `main` with prefix `feat/`, `fix/`, `docs/`, or `perf/`.
   - Conventional commits, one concern per commit, **no AI co-author trailers**.
@@ -27,17 +27,15 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-25)
+## 2. Current Status Snapshot (2026-12-26)
 
-- **State:** M3 is built, reviewed and GPU-tested on the author's RTX 4060 PC on `feat/m3-qwen4exp-engine-v2`, with `main`
-  merged in. Its gate is met as changed on 2026-12-25 (see Track B). Waiting for the author: review and merge of PR #13.
-  The Agent Connect live gates (C1–C4) are still open.
-- **Open PRs:** #13, M3 (`feat/m3-qwen4exp-engine-v2` into `main`): waiting for the author's review and merge.
-- **Active unmerged branches on `origin`:**
-  - `feat/m3-qwen4exp-engine-v2` — **the M3 to continue from.** Tasks 1–10, review fixes, `main` merged in.
-  - `feat/m3-qwen4exp-engine` (HEAD `15f4b57`) — the earlier cloud build of Tasks 6–9, superseded by `-v2`. On the
-    author's PC its default placement runs out of pinned memory; its arithmetic is no closer to llama.cpp in any
-    systematic way (`docs/perf/2026-12-18-qwen4exp.md`, "Distance from llama.cpp in logits"). Do not build on it.
+- **State:** M3 is merged into `main` (PR #13, 2026-12-25). M5 and M4 are built and reviewed on
+  `feat/m5-qwen4exp-decode-speed`: design `docs/specs/2026-12-25-hybrid-experts-design.md`, plan
+  `docs/plans/2026-12-25-m5-m4-hybrid-experts.md`, results `docs/perf/2026-12-25-hybrid-experts.md`. Next is M6. The Agent
+  Connect live gates (C1–C4) are still open.
+- **Open PRs:** the one of `feat/m5-qwen4exp-decode-speed` (M5 and M4) into `main`; the author merges.
+- **Superseded branch on `origin`:** `feat/m3-qwen4exp-engine` (HEAD `15f4b57`), an earlier cloud build of M3's Tasks
+  6–9. Do not build on it.
 
 ---
 
@@ -96,10 +94,10 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M0** | Cargo workspace + CMake native lib + 3-OS CI | Done | PR #1 (`main`) |
 | **M1** | Hardware detection, catalog, recommend, pull, GGUF parser + hardening | Done | PR #1, PR #2 (`main`) |
 | **M2** | Engine ABI, `qwen35/cuda` port, `torsion-server` OpenAI API | Done | PR #2 (`main`) |
-| **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done (unmerged) | `feat/m3-qwen4exp-engine-v2` |
-| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed (unmerged)** | PR #13 (`feat/m3-qwen4exp-engine-v2`) |
-| **M4** | SSD tier + 2-layer lookahead | Not started | — |
-| **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Not started | — |
+| **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done | PR #13 (`main`) |
+| **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
+| **M4** | SSD tier + 2-layer lookahead (after M5) | Done, PR open | `feat/m5-qwen4exp-decode-speed` |
+| **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done, PR open | `feat/m5-qwen4exp-decode-speed` |
 | **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | Not started | — |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
@@ -108,22 +106,39 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 - **Done:** Tasks 1–10, a whole-branch review and its fixes. Results and measurements:
   `docs/perf/2026-12-18-qwen4exp.md`. GPU suites: `qwen4exp_gpu` and `qwen35_gpu` (commands in `CONTRIBUTING.md`).
 - **Gate (changed 2026-12-25, author's decision):** Torsion's logits are no farther from the llama.cpp reference than
-  llama.cpp's two farthest configurations are from each other. Torsion is at 0.370, the bound is 0.389
-  (`bench/data/qwen4_35b_logits.json`, test `qwen4exp_logits_are_within_llama_cpp_spread`). The same rule replaces the
+  llama.cpp's two farthest configurations are from each other. Torsion was at 0.370 at M3 and is at 0.366 since M5; the
+  bound is 0.389 (`bench/data/qwen4_35b_logits.json`, test `qwen4exp_logits_are_within_llama_cpp_spread`). The same rule replaces the
   64-token match in the v1.0 criteria, for `qwen4exp` only (spec §2).
-- **What the gate does not show:** the original gate, 64 equal greedy tokens, holds on 0 of 6 prompts (2, 18, 17, 37, 29
+- **What the gate does not show:** the original gate, 64 equal greedy tokens, held on 0 of 6 prompts at M3 (2, 18, 17, 37, 29
   and 35 tokens). The bound was picked after measuring; the stricter one set before it (0.346, llama.cpp's farthest
   batched configuration) is missed. An offset of about 0.15 RMS from llama.cpp is unexplained.
 - **Open issue, seen once (2026-12-25), cause unknown:** in `qwen4exp_placement_does_not_change_bits`, a prefill returned
   `CUDA: out of memory` with the RAM tier pinned up to the driver's refusal (14,651 MiB; the planner's default stops at
   13,906). The panic then unloaded the plugin, and `cuLibraryUnload` spun inside the NVIDIA driver until the process was
   killed. Two reruns and 15 more engine starts, 10 of them pinned to the refusal, did not reproduce it.
-- **Speed:** 10.7 tok/s decode at `--ctx 32768` with the default placement (llama.cpp's best is 31.5, the v1.0 target 75).
+- **Speed at M3** (M5 and M4 have changed it, see below): 10.7 tok/s decode at `--ctx 32768` with the default placement.
   About 56% of the time is spent waiting for experts. The GPU link on this PC runs at PCIe 3.0 x4 (3.3 GB/s); the design
   spec assumed 4.0 x8.
 - **Lowered context:** the planner may load a smaller context than `--ctx` to fit VRAM. Agent requests (Messages,
   Responses) are then cut to the loaded context, and a prompt that is too long for it gets the "prompt is too long"
   error agents compact on.
+
+### M5 and M4 Detailed Progress (`feat/m5-qwen4exp-decode-speed`)
+
+- **Speed (2026-12-26, geomean at `--ctx 32768`):** 42.7 and 42.9 tok/s on `UD-Q4_K_M`, 38.8 on `UD-Q6_K`. llama.cpp's best
+  setup on the same day: 34.2 and 30.8. The v1.0 target is 75.
+- **How it works:** the GPU gets a whole token's work ahead and waits for the host through flags in mapped memory; experts
+  missing in VRAM are computed on the CPU with the GPU's exact bits (`native/cpu/`). The RAM tier is a cache for experts
+  read from the files. A second thread (`native/cpu/stand_in.h`) serves the layers while the CUDA driver holds the first.
+- **Rules that must stay true:** where an expert is computed never changes a bit; the compute stream never waits for the copy
+  stream in a hybrid pass; the thread that serves the layers gives up its turn (`Away`) around every driver call; a GPU
+  wait gives up after 1 s.
+- **`torsion tune`** stores settings and an expert-use profile per model file and machine. On the author's PC nothing beats
+  the defaults.
+- **Open points:** the list in the pull request. The largest are: short prompts (96 tokens measured) are read slower than by
+  llama.cpp; decoding fails on a drive that needs more than 1 s for a layer's experts (the model stays loaded); decoding
+  pauses for seconds while other programs take video memory; the NVIDIA driver can crash when Windows' commit limit is used
+  up after loading.
 
 ---
 
@@ -154,3 +169,10 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     test and updated the spec, plan and perf log. The gate passes at 0.3698.
   - `qwen4exp_gpu`: 12 of 13 passed first time; `qwen4exp_placement_does_not_change_bits` failed once, then passed twice
     (see the open issue in Track B).
+- **2026-12-25 / 26:**
+  - Merged PR #13 (M3). Planned and built M5 and M4 in 10 tasks, each reviewed, then a review of the whole branch with one
+    round of fixes. `qwen4exp_gpu` 35/35, `check_ops` 0 failures, CI green on all four jobs.
+  - Found why decoding failed with "the GPU gave up waiting for experts": other programs changing their use of video memory,
+    not a busy CPU. Fixed with the stand-in thread and a second look at the flag
+    before a wait gives up.
+  - Benchmarked the finished branch against llama.cpp on the same day.

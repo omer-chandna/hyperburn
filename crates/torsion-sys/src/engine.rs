@@ -12,10 +12,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use libloading::Library;
 
-use crate::io::{HostIo, Placement};
+use crate::io::{HostIo, Placement, Request};
 
 /// Most columns in one round (`target[16]` / `draft[16]`).
 pub const MAX_ROUND_COLS: usize = 16;
@@ -79,12 +80,22 @@ struct RawRoundOut {
 struct RawHostIo {
     ctx: *mut c_void,
     read_at: unsafe extern "C" fn(*mut c_void, i32, u64, u64, *mut c_void) -> RawStatus,
+    submit: unsafe extern "C" fn(*mut c_void, i32, u64, u64, *mut c_void, u64) -> RawStatus,
+    poll: unsafe extern "C" fn(*mut c_void, i32, *mut RawReadDone, i32, *mut i32) -> RawStatus,
+    cancel: unsafe extern "C" fn(*mut c_void),
+}
+
+#[repr(C)]
+struct RawReadDone {
+    tag: u64,
+    status: RawStatus,
 }
 
 #[repr(C)]
 struct RawPlacement {
     vram_expert_bytes: u64,
     ram_expert_bytes: u64,
+    ram_pageable_bytes: u64,
     expert_tier: *const u8,
     n_moe_layers: i32,
     n_experts: i32,
@@ -97,8 +108,21 @@ struct RawExpertStats {
     hits: [u64; 3],
     bytes_in: [u64; 3],
     stall_ms: f64,
+    cpu_ms: f64,
+    cpu_uses: u64,
+    promoted: u64,
+    lookahead_runs: u64,
+    predicted: u64,
+    predicted_used: u64,
+    direct_reads: u64,
+    file_waits: u64,
+    file_wait_ms: f64,
+    ram_pinned_bytes: u64,
+    ram_pageable_bytes: u64,
     n_layers: i32,
+    n_experts: i32,
     layer_hits: *mut u64,
+    expert_uses: *mut u64,
 }
 
 #[repr(C)]
@@ -153,6 +177,8 @@ struct RawDesc {
     profile: unsafe extern "C" fn(*mut RawEngine, *mut f32, *mut i32, i32) -> RawStatus,
     /// NULL: the engine has no expert statistics (`Status::Unsupported`).
     expert_stats: Option<unsafe extern "C" fn(*mut RawEngine, *mut RawExpertStats) -> RawStatus>,
+    /// NULL: tunables are for create only (`Status::Unsupported`).
+    set_tunables: Option<unsafe extern "C" fn(*mut RawEngine, *const i32) -> RawStatus>,
 }
 
 type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
@@ -179,7 +205,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn from_raw(raw: i32) -> Self {
+    pub(crate) fn from_raw(raw: i32) -> Self {
         match raw {
             1 => Self::Invalid,
             2 => Self::Oom,
@@ -304,14 +330,76 @@ pub enum TunableKind {
 
 /// Expert traffic since create (`torsion_expert_stats`); index `i` of an array is tier `i`
 /// (`TIER_VRAM`, `TIER_RAM`, `TIER_FILE`).
+///
+/// A prefill may read its prompt a second time if experts took too long to come. The counts of uses
+/// (`hits`, `layer_hits`, `cpu_uses`, `expert_uses`) are then those of the second time alone; all
+/// others are of what was really done.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExpertStats {
+    /// Uses (one per column and chosen expert) by the tier the expert was found in, wherever it was
+    /// then computed.
     pub hits: [u64; 3],
+    /// Bytes copied from RAM to VRAM, and bytes read from the files.
     pub bytes_in: [u64; 3],
-    /// Time waiting for RAM->VRAM copies and file reads.
+    /// Time the GPU's compute stream stood still for experts: waiting for their copies, for the
+    /// host to find, read or schedule them, or for the CPU to compute them.
     pub stall_ms: f64,
+    /// Time the CPU spent computing experts, file reads excluded.
+    pub cpu_ms: f64,
+    /// Uses computed on the CPU, a part of the sum of `hits`.
+    pub cpu_uses: u64,
+    /// Experts copied to VRAM in the background, for later tokens.
+    pub promoted: u64,
+    /// Layers in which the GPU predicted the experts of later ones.
+    pub lookahead_runs: u64,
+    /// Experts read from the files because they were predicted for a layer.
+    pub predicted: u64,
+    /// Of those, chosen by that layer.
+    pub predicted_used: u64,
+    /// Experts read from the files because a layer had chosen them.
+    pub direct_reads: u64,
+    /// Experts the host still waited for after it had computed all others of their layer.
+    pub file_waits: u64,
+    /// The time it waited for them.
+    pub file_wait_ms: f64,
+    /// Pinned memory the RAM tier got, at most [`Placement::ram_expert_bytes`].
+    pub ram_pinned_bytes: u64,
+    /// Ordinary memory the RAM tier got, at most [`Placement::ram_pageable_bytes`].
+    pub ram_pageable_bytes: u64,
     /// Hits per layer and tier.
     pub layer_hits: Vec<[u64; 3]>,
+    /// Experts per layer, the row length of `expert_uses`.
+    pub n_experts: usize,
+    /// `[layer * n_experts + expert]`: how many passes used the expert, each counted once however many
+    /// of its columns chose it.
+    pub expert_uses: Vec<u64>,
+}
+
+impl ExpertStats {
+    /// One line about the RAM tier as allocated.
+    pub fn ram_tier(&self) -> String {
+        format!(
+            "RAM tier allocated: {} MiB pinned, {} MiB ordinary memory",
+            self.ram_pinned_bytes >> 20,
+            self.ram_pageable_bytes >> 20
+        )
+    }
+
+    /// One line about the experts read from the files while decoding, and how well they were
+    /// predicted.
+    pub fn file_reads(&self) -> String {
+        let percent = |part: u64, of: u64| 100.0 * part as f64 / of.max(1) as f64;
+        let needed = self.predicted_used + self.direct_reads;
+        format!(
+            "file reads: {needed} experts needed, {:.1}% of them predicted; {} read ahead, {:.1}% of them used; \
+             waited for {} experts, {:.1} ms",
+            percent(self.predicted_used, needed),
+            self.predicted,
+            percent(self.predicted_used, self.predicted),
+            self.file_waits,
+            self.file_wait_ms
+        )
+    }
 }
 
 /// A knob the engine exposes (`torsion_tunable`).
@@ -359,6 +447,18 @@ pub trait Engine {
         Err(EngineError::host(
             Status::Unsupported,
             "this engine has no expert statistics",
+        ))
+    }
+    /// Makes of this engine what `create` would have made with these tunables (one value per tunable, or
+    /// none for the defaults), without loading the model again: it holds no sequence and its expert
+    /// caches are as they were after `create`. `Status::Invalid` for a value out of range and
+    /// `Status::Unsupported` if only `create` can set one of those that differ: nothing has changed then,
+    /// and it keeps its sequence. After any other error it holds no sequence, runs with the old tunables
+    /// or the new ones, and may lack experts in its caches: slower, but not wrong.
+    fn set_tunables(&mut self, _values: &[i32]) -> Result<(), EngineError> {
+        Err(EngineError::host(
+            Status::Unsupported,
+            "this engine takes tunables only when it is created",
         ))
     }
 }
@@ -551,7 +651,8 @@ impl EngineDesc {
 
     /// [`EngineDesc::create`] for engines with experts: `placement` says how much VRAM and RAM the
     /// experts get and where each starts, `io` reads what stays in the files. The engine keeps `io`
-    /// (and the placement's backing arrays) alive until it is dropped.
+    /// (and the placement's backing arrays) alive until it is dropped. Do not give an `io` to two
+    /// engines that live at the same time: they would take each other's completions.
     pub fn create_with(
         &self,
         gguf: &Path,
@@ -568,6 +669,9 @@ impl EngineDesc {
         let raw_io = io_ctx.as_ref().map(|c| RawHostIo {
             ctx: c.as_ptr(),
             read_at: read_at_trampoline,
+            submit: submit_trampoline,
+            poll: poll_trampoline,
+            cancel: cancel_trampoline,
         });
         let mut raw: *mut RawEngine = ptr::null_mut();
         let mut info = RawModelInfo::default();
@@ -669,13 +773,105 @@ unsafe extern "C" fn read_at_trampoline(
                 std::slice::from_raw_parts_mut(dst.cast::<u8>(), len),
             )
         };
-        match ctx.io.read_at(file, offset, dst) {
-            Ok(()) => 0,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => 1,
-            Err(_) => 4,
-        }
+        read_status(&ctx.io.read_at(file, offset, dst))
     };
     catch_unwind(AssertUnwindSafe(run)).unwrap_or(4)
+}
+
+/// The `torsion_status` of a read.
+fn read_status(r: &std::io::Result<()>) -> RawStatus {
+    match r {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => 1,
+        Err(_) => 4,
+    }
+}
+
+/// `torsion_host_io.submit`. A panic is a refusal with `TORSION_ERR_IO`.
+unsafe extern "C" fn submit_trampoline(
+    ctx: *mut c_void,
+    file: i32,
+    offset: u64,
+    len: u64,
+    dst: *mut c_void,
+    tag: u64,
+) -> RawStatus {
+    let run = || -> RawStatus {
+        if ctx.is_null() || (dst.is_null() && len != 0) {
+            return 1;
+        }
+        let (Ok(file), Ok(len)) = (usize::try_from(file), usize::try_from(len)) else {
+            return 1;
+        };
+        // No object is larger than an isize.
+        if len > isize::MAX as usize {
+            return 1;
+        }
+        let request = Request {
+            file,
+            offset,
+            len,
+            dst: dst.cast(),
+            tag,
+        };
+        // SAFETY: `ctx` as in `read_at_trampoline`; the engine leaves `dst` alone for as long as
+        // `HostIo::submit` asks, by the `submit` contract in `engine.h`.
+        read_status(&unsafe { (*ctx.cast::<IoCtx>()).io.submit(request) })
+    };
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or(4)
+}
+
+/// `torsion_host_io.poll`. A panic is a `TORSION_ERR_IO`.
+unsafe extern "C" fn poll_trampoline(
+    ctx: *mut c_void,
+    wait_ms: i32,
+    done: *mut RawReadDone,
+    cap: i32,
+    n: *mut i32,
+) -> RawStatus {
+    if n.is_null() {
+        return 1;
+    }
+    // SAFETY: `n` is a valid out-parameter by the `poll` contract.
+    unsafe { *n = 0 };
+    let run = || -> RawStatus {
+        let (Ok(max), Ok(wait_ms)) = (usize::try_from(cap), u64::try_from(wait_ms)) else {
+            return 1;
+        };
+        if ctx.is_null() || (done.is_null() && max != 0) {
+            return 1;
+        }
+        let mut out = Vec::new();
+        // SAFETY: `ctx` as in `read_at_trampoline`.
+        let io = unsafe { &(*ctx.cast::<IoCtx>()).io };
+        io.poll(&mut out, max, Duration::from_millis(wait_ms));
+        assert!(out.len() <= max, "the host returned too many completions");
+        for (i, c) in out.iter().enumerate() {
+            let raw = RawReadDone {
+                tag: c.tag,
+                status: if c.result.is_ok() { 0 } else { 4 },
+            };
+            // SAFETY: `done` has room for `cap` entries by the `poll` contract, and `i < cap`.
+            unsafe { done.add(i).write(raw) };
+        }
+        // SAFETY: as above. The length is at most `cap`.
+        unsafe { *n = out.len() as i32 };
+        0
+    };
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or(4)
+}
+
+/// `torsion_host_io.cancel`. A panic aborts the process: the engine takes the return as the promise
+/// that its buffers are no longer written to.
+unsafe extern "C" fn cancel_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` as in `read_at_trampoline`.
+    let io = unsafe { &(*ctx.cast::<IoCtx>()).io };
+    if catch_unwind(AssertUnwindSafe(|| io.cancel())).is_err() {
+        std::process::abort();
+    }
 }
 
 /// A placement in C layout plus the arrays it points into.
@@ -700,6 +896,7 @@ impl RawPlacementBacking {
         let raw = RawPlacement {
             vram_expert_bytes: p.vram_expert_bytes,
             ram_expert_bytes: p.ram_expert_bytes,
+            ram_pageable_bytes: p.ram_pageable_bytes,
             expert_tier: if tier.is_empty() {
                 ptr::null()
             } else {
@@ -1007,17 +1204,34 @@ impl Engine for NativeEngine {
             hits: [0; 3],
             bytes_in: [0; 3],
             stall_ms: 0.0,
+            cpu_ms: 0.0,
+            cpu_uses: 0,
+            promoted: 0,
+            lookahead_runs: 0,
+            predicted: 0,
+            predicted_used: 0,
+            direct_reads: 0,
+            file_waits: 0,
+            file_wait_ms: 0.0,
+            ram_pinned_bytes: 0,
+            ram_pageable_bytes: 0,
             n_layers: 0,
+            n_experts: 0,
             layer_hits: ptr::null_mut(),
+            expert_uses: ptr::null_mut(),
         };
-        // SAFETY: `raw` is valid; with no layer buffer the engine only reports the layer count.
+        // SAFETY: `raw` is valid; with no buffers the engine only reports the counts.
         let st = unsafe { f(self.raw, &mut raw) };
         self.desc.check(st)?;
         let n = usize::try_from(raw.n_layers).unwrap_or(0);
+        let n_experts = usize::try_from(raw.n_experts).unwrap_or(0);
         let mut flat = vec![0u64; n * 3];
+        let mut expert_uses = vec![0u64; n * n_experts];
         if n > 0 {
             raw.layer_hits = flat.as_mut_ptr();
-            // SAFETY: `flat` holds `n_layers` x 3 counters, the capacity declared in `n_layers`.
+            raw.expert_uses = expert_uses.as_mut_ptr();
+            // SAFETY: `flat` holds `n_layers` x 3 counters and `expert_uses` `n_layers` x `n_experts`,
+            // the capacities declared in `raw`.
             let st = unsafe { f(self.raw, &mut raw) };
             self.desc.check(st)?;
         }
@@ -1026,9 +1240,149 @@ impl Engine for NativeEngine {
             hits: raw.hits,
             bytes_in: raw.bytes_in,
             stall_ms: raw.stall_ms,
+            cpu_ms: raw.cpu_ms,
+            cpu_uses: raw.cpu_uses,
+            promoted: raw.promoted,
+            lookahead_runs: raw.lookahead_runs,
+            predicted: raw.predicted,
+            predicted_used: raw.predicted_used,
+            direct_reads: raw.direct_reads,
+            file_waits: raw.file_waits,
+            file_wait_ms: raw.file_wait_ms,
+            ram_pinned_bytes: raw.ram_pinned_bytes,
+            ram_pageable_bytes: raw.ram_pageable_bytes,
             layer_hits: (0..have)
                 .map(|l| [flat[l * 3], flat[l * 3 + 1], flat[l * 3 + 2]])
                 .collect(),
+            n_experts,
+            expert_uses,
         })
+    }
+
+    fn set_tunables(&mut self, values: &[i32]) -> Result<(), EngineError> {
+        let Some(f) = self.desc.d().set_tunables else {
+            return Err(EngineError::host(
+                Status::Unsupported,
+                format!(
+                    "engine {} takes tunables only when it is created",
+                    self.desc.name()
+                ),
+            ));
+        };
+        let values = self.desc.tunables_ptr(values)?;
+        // SAFETY: a live engine; `values` is NULL or holds one value per tunable (`tunables_ptr`).
+        let st = unsafe { f(self.raw, values) };
+        self.desc.check(st)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{Completion, ShardIo};
+
+    #[test]
+    fn file_reads_line_tells_both_rates_of_the_predictor() {
+        let mut st = ExpertStats {
+            predicted: 60,
+            predicted_used: 30,
+            direct_reads: 10,
+            file_waits: 12,
+            file_wait_ms: 3.25,
+            ..Default::default()
+        };
+        assert_eq!(
+            st.file_reads(),
+            "file reads: 40 experts needed, 75.0% of them predicted; 60 read ahead, 50.0% of them used; \
+             waited for 12 experts, 3.2 ms"
+        );
+        st.predicted = 0;
+        st.predicted_used = 0;
+        assert!(st.file_reads().contains("0 read ahead, 0.0% of them used"));
+    }
+
+    /// What an engine must never do comes back as `TORSION_ERR_INVALID`, and nothing is accepted.
+    #[test]
+    fn the_queue_refuses_bad_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.bin");
+        std::fs::write(&path, [7u8; 100]).unwrap();
+        let ctx = IoCtxOwner::new(Arc::new(ShardIo::open(&[path]).unwrap()));
+        let ctx = ctx.as_ptr();
+        let mut buf = [0u8; 10];
+        let dst: *mut c_void = buf.as_mut_ptr().cast();
+        let mut done = [const { RawReadDone { tag: 0, status: 0 } }; 2];
+        let done = done.as_mut_ptr();
+        let mut n = 5;
+        // SAFETY: `ctx` lives to the end of the test, `buf` and `done` have the sizes given, and
+        // every accepted request is polled.
+        unsafe {
+            for (ctx, file, len, dst) in [
+                (ptr::null_mut(), 0, 10, dst),
+                (ctx, -1, 10, dst),
+                (ctx, 1, 10, dst),
+                (ctx, 0, 10, ptr::null_mut()),
+                (ctx, 0, u64::MAX, dst),
+            ] {
+                assert_eq!(submit_trampoline(ctx, file, 0, len, dst, 1), 1);
+            }
+            assert_eq!(poll_trampoline(ctx, 60_000, done, 2, &mut n), 0);
+            assert_eq!(n, 0);
+            for (ctx, wait, done, cap) in [
+                (ptr::null_mut(), 0, done, 2),
+                (ctx, -1, done, 2),
+                (ctx, 0, done, -1),
+                (ctx, 0, ptr::null_mut(), 2),
+            ] {
+                n = 5;
+                assert_eq!(poll_trampoline(ctx, wait, done, cap, &mut n), 1);
+                assert_eq!(n, 0);
+            }
+            assert_eq!(poll_trampoline(ctx, 0, done, 2, ptr::null_mut()), 1);
+            cancel_trampoline(ptr::null_mut());
+
+            // More completions than room for them: the rest comes with the next poll.
+            for tag in 0..3 {
+                assert_eq!(submit_trampoline(ctx, 0, 95, 10, dst, tag), 0);
+            }
+            assert_eq!(poll_trampoline(ctx, 60_000, done, 2, &mut n), 0);
+            assert_eq!((n, (*done).status), (2, 4), "past the end");
+            assert_eq!(poll_trampoline(ctx, 60_000, done, 2, &mut n), 0);
+            assert_eq!((n, (*done).tag), (1, 2));
+        }
+    }
+
+    /// Whatever kind of error a queued read ends with, the engine sees a failed read. (Windows' "invalid
+    /// parameter" from a drive has the kind of a bad argument.)
+    #[test]
+    fn a_failed_completion_is_an_io_error() {
+        struct Fails;
+        impl HostIo for Fails {
+            fn read_at(&self, _: i32, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            unsafe fn submit(&self, _: Request) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn poll(&self, out: &mut Vec<Completion>, _: usize, _: Duration) -> usize {
+                let kinds = [
+                    std::io::ErrorKind::InvalidInput,
+                    std::io::ErrorKind::Interrupted,
+                ];
+                out.extend(kinds.map(|k| Completion {
+                    tag: 0,
+                    result: Err(k.into()),
+                }));
+                2
+            }
+            fn cancel(&self) {}
+        }
+        let ctx = IoCtxOwner::new(Arc::new(Fails));
+        let mut done = [const { RawReadDone { tag: 0, status: 0 } }; 2];
+        let mut n = 0;
+        // SAFETY: `ctx` lives to the end of the test and `done` has room for 2.
+        let st = unsafe { poll_trampoline(ctx.as_ptr(), 0, done.as_mut_ptr(), 2, &mut n) };
+        assert_eq!((st, n), (0, 2));
+        assert_eq!(done.map(|d| d.status), [4, 4]);
     }
 }

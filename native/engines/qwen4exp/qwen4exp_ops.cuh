@@ -14,7 +14,8 @@
 // product into an FMA or rounds it (read from the PTX of those kernels under -use_fast_math), the kernels say so
 // with __fmaf_rn / __fmul_rn / __fadd_rn, which no compiler setting can contract differently. Reductions (sums of
 // squares, softmax, attention, the delta rule) keep their own order (ruling PF5); the router's warp reductions are
-// topk-moe.cu's, lane for lane.
+// topk-moe.cu's, lane for lane. The routed experts' activation differs from llama.cpp's in the last bits,
+// because it must give the same bits on the CPU (core/expert_act.h).
 //
 // CPU reference: native/core/ref/qwen4exp_ref.cpp. Harness: native/tools/qwen4exp_check.
 // Kernels live in an anonymous namespace: their host stubs must not merge with any other TU's (qwen35's TU includes
@@ -24,6 +25,7 @@
 #include <cstdint>
 
 #include "dequant.cuh"
+#include "expert_act.h"
 #include "qgemv.cuh"
 #include "qtypes.h"
 
@@ -148,20 +150,42 @@ __global__ void __launch_bounds__(256) k_hc_norm(const float* R, const float* ga
 }
 
 // lo = silu(y[0:256] * 1/4) -> q8_1 for the up GEMV; inj = y[256:260] * 1/4 (ggml_scale before the split, scale.cu's
-// `scale * x + 0`, an exact product). y columns ystride apart; inj may be null (the output head has no inject).
-// grid T, 256 threads (warp w: block w of lo).
+// `scale * x + 0`, an exact product). One column, threads 0..255 (warp w: block w of lo).
+__device__ __forceinline__ void hc_lo_block(const float* y, int8_t* loq, float* lod) {
+    const int warp = threadIdx.x >> 5;
+    const float v = __fmul_rn(0.25f, y[threadIdx.x]);
+    akd::q8_1_ll_lane(g_silu(v), loq + 32 * warp, lod + warp, threadIdx.x & 31);
+}
+
+__device__ __forceinline__ float hc_inject(const float* y, int s) { return __fmul_rn(0.25f, y[kLow + s]); }
+
+// y columns ystride apart; inj may be null (the output head has no inject). grid T, 256 threads.
 __global__ void __launch_bounds__(256) k_hc_lo(const float* y, int ystride, int8_t* loq, float* lod, float* inj) {
     const size_t c = blockIdx.x;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const float v = __fmul_rn(0.25f, y[c * ystride + 32 * warp + lane]);
-    akd::q8_1_ll_lane(g_silu(v), loq + c * kLow + 32 * warp, lod + c * (kLow / 32) + warp, lane);
-    if (inj && threadIdx.x < kHc) inj[c * kHc + threadIdx.x] = __fmul_rn(0.25f, y[c * ystride + kLow + threadIdx.x]);
+    const float* yc = y + c * ystride;
+    hc_lo_block(yc, loq + c * kLow, lod + c * (kLow / 32));
+    if (inj && threadIdx.x < kHc) inj[c * kHc + threadIdx.x] = hc_inject(yc, threadIdx.x);
 }
 
 // cur = (1/hc) sum_s xn_s * sigmoid(g_s), f32 and q8_1. FUSED (trunk layers, ggml_dsv4_hc_pre_gated, dsv4-hc.cu:
 // `sum += x * w` compiles to an FMA chain from 0, then `scale * sum`); otherwise the output head's unfused graph
 // (qwen4exp.cpp:414-423: ggml_mul(xn, sigmoid(g)) rounded per stream, ggml_add in stream order, ggml_scale).
+// One value; x and g: that of every stream.
+template <bool FUSED>
+__device__ __forceinline__ float hc_mean(const float (&x)[kHc], const float (&g)[kHc]) {
+    float sum;
+    if constexpr (FUSED) {
+        sum = 0.f;
+#pragma unroll
+        for (int s = 0; s < kHc; ++s) sum = __fmaf_rn(x[s], g_sigmoid(g[s]), sum);
+    } else {
+        sum = __fmul_rn(g_sigmoid(g[0]), x[0]);
+#pragma unroll
+        for (int s = 1; s < kHc; ++s) sum = __fadd_rn(sum, __fmul_rn(g_sigmoid(g[s]), x[s]));
+    }
+    return __fmul_rn(0.25f, sum);
+}
+
 // grid (d / 256, T), 256 threads.
 template <bool FUSED>
 __global__ void __launch_bounds__(256) k_hc_pre(const float* xn, const float* g, float* cur, int8_t* cq, float* cd) {
@@ -169,18 +193,13 @@ __global__ void __launch_bounds__(256) k_hc_pre(const float* xn, const float* g,
     const size_t c = blockIdx.y;
     const float* xc = xn + c * kDH;
     const float* gc = g + c * kDH;
-    float r;
-    if constexpr (FUSED) {
-        float sum = 0.f;
+    float x[kHc], gate[kHc];
 #pragma unroll
-        for (int s = 0; s < kHc; ++s) sum = __fmaf_rn(xc[s * kD + i], g_sigmoid(gc[s * kD + i]), sum);
-        r = __fmul_rn(0.25f, sum);
-    } else {
-        float sum = __fmul_rn(g_sigmoid(gc[i]), xc[i]);
-#pragma unroll
-        for (int s = 1; s < kHc; ++s) sum = __fadd_rn(sum, __fmul_rn(g_sigmoid(gc[s * kD + i]), xc[s * kD + i]));
-        r = __fmul_rn(0.25f, sum);
+    for (int s = 0; s < kHc; ++s) {
+        x[s] = xc[s * kD + i];
+        gate[s] = gc[s * kD + i];
     }
+    const float r = hc_mean<FUSED>(x, gate);
     cur[c * kD + i] = r;
     const int lane = threadIdx.x & 31;
     const int b0 = blockIdx.x * 256 + 32 * (threadIdx.x >> 5);
@@ -189,14 +208,18 @@ __global__ void __launch_bounds__(256) k_hc_pre(const float* xn, const float* g,
 
 // ---- Hyper-connection combine (facts §3.3, qwen4exp.cpp:435-463): R[:, s] += o * 2 sigmoid(inj[s]), as the fused
 // dsv4_hc_post computes it (dsv4-hc.cu: p = gate_scale_out * sigmoid(p); sum = x * p; sum += residual -> one FMA).
+// One value: r of stream s, inj_s its inject.
+__device__ __forceinline__ float hc_combine(float r, float o, float inj_s) {
+    return __fmaf_rn(o, __fmul_rn(g_sigmoid(inj_s), 2.0f), r);
+}
+
 // grid (D / 256, T), 256 threads.
 __global__ void __launch_bounds__(256) k_hc_post(float* R, const float* o, const float* inj) {
     const int idx = blockIdx.x * 256 + threadIdx.x;
     const size_t c = blockIdx.y;
     const int s = idx / kD;
     const int i = idx - s * kD;
-    const float p = __fmul_rn(g_sigmoid(inj[c * kHc + s]), 2.0f);
-    R[c * kDH + idx] = __fmaf_rn(o[c * kD + i], p, R[c * kDH + idx]);
+    R[c * kDH + idx] = hc_combine(R[c * kDH + idx], o[c * kD + i], inj[c * kHc + s]);
 }
 
 // ---- Gated DeltaNet (facts §3.7).
@@ -820,13 +843,44 @@ __global__ void __launch_bounds__(256) k_attn_sparse(const float* q, const __hal
 }
 
 // ---- MoE (facts §3.9).
+// The highest of the warp's 256 values, v[i] of lane l being number l + 32 i, and its number; ties go to the lower one.
+// The value is replaced by -infinity.
+__device__ __forceinline__ int take_highest(float* v, float* value) {
+    const int lane = threadIdx.x & 31;
+    float mv = v[0];
+    int me = lane;
+#pragma unroll
+    for (int i = 1; i < 8; ++i) {
+        if (v[i] > mv) {
+            mv = v[i];
+            me = lane + 32 * i;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float val = __shfl_xor_sync(0xffffffff, mv, o);
+        const int ex = __shfl_xor_sync(0xffffffff, me, o);
+        if (val > mv || (val == mv && ex < me)) {
+            mv = val;
+            me = ex;
+        }
+    }
+    if ((me & 31) == lane) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i == me / 32) v[i] = -INFINITY;
+        }
+    }
+    *value = mv;
+    return me;
+}
+
 // Router, one warp per column, topk-moe.cu's topk_moe_cuda for 256 experts (8 per lane, lane l holds experts
 // l + 32 i): softmax_warp_inplace (max, expf(x - max), sum, * 1/sum, xor-butterfly warp reductions), NaN -> -FLT_MAX,
 // eight rounds of argmax with ties to the lower expert (the selected weight's lane accumulates it), then
-// weights * 1 / (max(sum, clamp) + 0). logits [T][256] (the F32 router GEMV); ids, w [T][8]. grid T, 32 threads.
-__global__ void __launch_bounds__(32) k_router(const float* logits, int* ids, float* wts) {
-    const size_t c = blockIdx.x;
-    const int lane = threadIdx.x;
+// weights * 1 / (max(sum, clamp) + 0). logits [T][256] (the F32 router GEMV); ids, w [T][8]. Column c, one warp.
+__device__ __forceinline__ void route_column(const float* logits, int* ids, float* wts, size_t c) {
+    const int lane = threadIdx.x & 31;
     float wt[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) wt[i] = logits[c * kNExp + lane + 32 * i];
@@ -852,29 +906,9 @@ __global__ void __launch_bounds__(32) k_router(const float* logits, int* ids, fl
     }
     float wsum = 0.f, outw = 0.f;
     for (int k = 0; k < kNUsed; ++k) {
-        float mv = wt[0];
-        int me = lane;
-#pragma unroll
-        for (int i = 1; i < 8; ++i) {
-            if (wt[i] > mv) {
-                mv = wt[i];
-                me = lane + 32 * i;
-            }
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float val = __shfl_xor_sync(0xffffffff, mv, o);
-            const int ex = __shfl_xor_sync(0xffffffff, me, o);
-            if (val > mv || (val == mv && ex < me)) {
-                mv = val;
-                me = ex;
-            }
-        }
+        float mv;
+        const int me = take_highest(wt, &mv);
         if ((me & 31) == lane) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i == me / 32) wt[i] = -INFINITY;
-            }
             ids[c * kNUsed + k] = me;
             wsum = __fadd_rn(wsum, mv);
         }
@@ -886,29 +920,62 @@ __global__ void __launch_bounds__(32) k_router(const float* logits, int* ids, fl
     if (lane < kNUsed) wts[c * kNUsed + lane] = __fmul_rn(__fmul_rn(outw, inv_sum), 1.0f);
 }
 
-// y = up * silu(gate) (MMVQ's fused SwiGLU, mmvq.cu: result *= silu(gate)) -> q8_1 for the down GEMV. gate and up
-// columns n apart, n a multiple of 256. grid (n / 256, ncols), 256 threads.
+// grid T, 32 threads.
+__global__ void __launch_bounds__(32) k_router(const float* logits, int* ids, float* wts) {
+    route_column(logits, ids, wts, blockIdx.x);
+}
+
+// The shared expert's y = up * silu(gate) (MMVQ's fused SwiGLU, mmvq.cu: result *= silu(gate)) -> q8_1 for the down
+// GEMV: 256 values, a warp per block of 32.
+__device__ __forceinline__ void swiglu_block(const float* gate, const float* up, int8_t* yq, float* yd) {
+    const int i = threadIdx.x;
+    const float v = __fmul_rn(up[i], g_silu(gate[i]));
+    akd::q8_1_ll_lane(v, yq + 32 * (i >> 5), yd + (i >> 5), i & 31);
+}
+
+// gate and up columns n apart, n a multiple of 256. grid (n / 256, ncols), 256 threads.
 __global__ void __launch_bounds__(256) k_swiglu(const float* gate, const float* up, int8_t* yq, float* yd, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const size_t c = blockIdx.y;
-    const float v = __fmul_rn(up[c * n + i], g_silu(gate[c * n + i]));
-    const size_t b0 = c * n + blockIdx.x * 256 + 32 * (threadIdx.x >> 5);
-    akd::q8_1_ll_lane(v, yq + b0, yd + b0 / 32, threadIdx.x & 31);
+    const size_t b0 = static_cast<size_t>(blockIdx.y) * n + blockIdx.x * 256;
+    swiglu_block(gate + b0, up + b0, yq + b0, yd + b0 / 32);
+}
+
+// One block of k_swiglu for the routed experts, which may also run on the CPU: the arithmetic of core/expert_act.h,
+// equal bit for bit to torsion::cpu::expert_swiglu_quant (native/cpu). Warp w takes values [32 w, 32 w + 32).
+__device__ __forceinline__ void swiglu_expert_block(const float* gate, const float* up, int8_t* yq, float* yd) {
+    const int i = threadIdx.x;
+    const float v = torsion::expert::expert_swiglu(gate[i], up[i]);
+    const float d = torsion::expert::expert_quant_scale(akd::qg_warp_max(fabsf(v)));
+    yq[i] = torsion::expert::expert_quantize(v, d);
+    if ((i & 31) == 0) yd[i >> 5] = torsion::expert::expert_round_fp16(d);
+}
+
+// Same arguments and grid as k_swiglu.
+__global__ void __launch_bounds__(256)
+    k_swiglu_expert(const float* gate, const float* up, int8_t* yq, float* yd, int n) {
+    const size_t b0 = static_cast<size_t>(blockIdx.y) * n + blockIdx.x * 256;
+    swiglu_expert_block(gate + b0, up + b0, yq + b0, yd + b0 / 32);
 }
 
 // Expert sum and shared expert (moe-weighted-reduction.cu: sum = y_0 w_0, then sum += y_k w_k -> FMA, in selection
 // order; then ggml_add(moe, ggml_mul(sh, sigmoid(sg))), two roundings). ybuf [T][8][d]; w [T][8]; sh [T][d]; sg [T]
-// (the shared gate logit). grid (d / 256, T), 256 threads.
+// (the shared gate logit). One value of a column: y and w by selection order.
+__device__ __forceinline__ float moe_sum(const float (&y)[kNUsed], const float* w, float sh, float sg) {
+    float sum = __fmul_rn(y[0], w[0]);
+#pragma unroll
+    for (int k = 1; k < kNUsed; ++k) sum = __fmaf_rn(y[k], w[k], sum);
+    return __fadd_rn(sum, __fmul_rn(sh, g_sigmoid(sg)));
+}
+
+// grid (d / 256, T), 256 threads.
 __global__ void __launch_bounds__(256) k_moe_reduce(const float* ybuf, const float* w, const float* sh,
                                                     const float* sg, float* out) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     const size_t c = blockIdx.y;
     const float* yc = ybuf + c * kNUsed * kD;
-    const float* wc = w + c * kNUsed;
-    float sum = __fmul_rn(yc[i], wc[0]);
+    float y[kNUsed];
 #pragma unroll
-    for (int k = 1; k < kNUsed; ++k) sum = __fmaf_rn(yc[k * kD + i], wc[k], sum);
-    out[c * kD + i] = __fadd_rn(sum, __fmul_rn(sh[c * kD + i], g_sigmoid(sg[c])));
+    for (int k = 0; k < kNUsed; ++k) y[k] = yc[k * kD + i];
+    out[c * kD + i] = moe_sum(y, w + c * kNUsed, sh[c * kD + i], sg[c]);
 }
 
 // Gathers the q8_1 activation columns cols[0..n) of K values (xd: K / 32 per column) into consecutive columns.
@@ -1090,6 +1157,61 @@ __global__ void __launch_bounds__(128) k_gemv_ll_ind(const uint8_t* const* ptrs,
                                     xq + static_cast<size_t>(c0) * K, xd + static_cast<size_t>(c0) * (K >> 5),
                                     y + static_cast<size_t>(c0) * ystride + row0, ystride, min(per_block, rows - row0),
                                     K, min(NC, ncols - c0));
+}
+
+// ---- Grouped expert kernels: one launch for all pairs of a layer, in passes of few columns. Pair p = column * 8 + k
+// is the k-th expert of a column. ptrs[p] is that expert's weights, read when the kernel runs: the table may be filled
+// after the launches are queued, but must stay as it is until the last of them has finished. Null skips the pair: its
+// outputs keep what they held.
+constexpr int kExpertGroupThreads = 128;
+
+// Rows of one block. Rows of the down matrix are a quarter as long as those of gate and up: two passes of the warps
+// are faster than one there (9 to 17% at 16 columns on an RTX 4060, equal at one).
+__host__ __device__ constexpr int expert_group_rows(int code, int n_mats) {
+    return (n_mats == 1 ? 2 : 1) * (kExpertGroupThreads / 32) * akd::qgemv_ll_rows_per_warp(code);
+}
+
+__host__ inline dim3 expert_group_grid(int code, int n_mats, int rows, int pairs) {
+    const int per_block = expert_group_rows(code, n_mats);
+    return dim3(n_mats * ((rows + per_block - 1) / per_block), pairs);
+}
+
+// Block bx of the N * ceil(rows / expert_group_rows) blocks that compute N matrices of one expert (at its weights, null
+// = nothing to do) times one q8_1 column: matrix m, at expert + off_m, gives y_m[0..rows).
+template <int code, int N>
+__device__ __forceinline__ void expert_group_block(const uint8_t* expert, int bx, size_t off0, size_t off1,
+                                                   const int8_t* xq, const float* xd, float* y0, float* y1, int rows,
+                                                   int K) {
+    static_assert(N == 1 || N == 2, "gate + up, or one matrix");
+    if (!expert) return;
+    constexpr int per_block = expert_group_rows(code, N);
+    const int blocks = (rows + per_block - 1) / per_block;
+    const bool second = N == 2 && bx >= blocks;
+    const int row0 = (second ? bx - blocks : bx) * per_block;
+    akd::qgemv_ll_rows_mc<code, 1>(
+        expert + (second ? off1 : off0) + static_cast<size_t>(row0) * akd::qt_bytes(code, static_cast<size_t>(K)), xq,
+        xd, (second ? y1 : y0) + row0, 0, min(per_block, rows - row0), K, 1);
+}
+
+// N matrices of every pair's expert, matrix m at ptrs[p] + off_m, each times the q8_1 column p / pairs_per_x of xq, xd
+// (8: the pair's token column; 1: a column of its own). Writes y_m[p * rows + row], with the row arithmetic of
+// k_gemv_ll_ind. off1 and y1 are unused if N is 1. grid expert_group_grid(code, N, rows, pairs).
+template <int code, int N>
+__global__ void __launch_bounds__(kExpertGroupThreads)
+    k_expert_gemv_group(const uint8_t* const* ptrs, size_t off0, size_t off1, int pairs_per_x, const int8_t* xq,
+                        const float* xd, float* y0, float* y1, int rows, int K) {
+    const size_t p = blockIdx.y;
+    const size_t c = p / pairs_per_x;
+    expert_group_block<code, N>(ptrs[p], blockIdx.x, off0, off1, xq + c * K, xd + c * (K >> 5), y0 + p * rows,
+                                N == 2 ? y1 + p * rows : nullptr, rows, K);
+}
+
+// k_swiglu_expert of every pair: columns of kFf values. grid (kFf / 256, pairs), 256 threads.
+__global__ void __launch_bounds__(256)
+    k_swiglu_expert_group(const uint8_t* const* ptrs, const float* gate, const float* up, int8_t* yq, float* yd) {
+    if (!ptrs[blockIdx.y]) return;
+    const size_t b0 = static_cast<size_t>(blockIdx.y) * kFf + blockIdx.x * 256;
+    swiglu_expert_block(gate + b0, up + b0, yq + b0, yd + b0 / 32);
 }
 
 template <int code, int NC>
