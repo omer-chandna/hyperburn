@@ -11,9 +11,10 @@
 //!    ([`ModelLayout::host_pinned_bytes`] and [`HOST_RUNTIME_BYTES`]), or the `ram_budget`
 //!    override, which is for the tier alone. It is pinned memory, from which the GPU can copy, up
 //!    to [`pinned_ram_cap`] less what the engine pins besides the tier, and ordinary memory for
-//!    the rest. Pinned memory goes first to the experts that get RAM first (rule 3). The engine reads the available RAM again when it
-//!    allocates the tier, after its own buffers: what then no longer fits beside the margin, or is
-//!    refused, starts in the file tier.
+//!    the rest. Among the experts that start in RAM (rule 3), those with the lowest ids of every
+//!    layer get the pinned memory, whatever their use. The engine reads the available RAM again
+//!    when it allocates the tier, after its own buffers: what then no longer fits beside the
+//!    margin, or is refused, starts in the file tier.
 //! 3. Starting tiers (the reading of M3-R5 taken): in each layer the most used experts go to RAM if
 //!    it is known how often each was used ([`PlanRequest::expert_uses`]), else those with the lowest
 //!    ids, and the rest to the file tier. The RAM budget is shared by the layers in proportion to their
