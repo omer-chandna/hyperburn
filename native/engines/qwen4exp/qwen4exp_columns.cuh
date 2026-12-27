@@ -245,8 +245,8 @@ __global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __ha
 #pragma unroll
             for (int w = 0; w < 8; ++w) {
                 const float e = sm_l[w][r0 + r] > 0.f ? g_exp(sm_m[w][r0 + r] - M) : 0.f;
-                L += sm_l[w][r0 + r] * e;
-                o += sm_o[w][r][d] * e;
+                L = __fmaf_rn(sm_l[w][r0 + r], e, L);
+                o = __fmaf_rn(sm_o[w][r][d], e, o);
             }
             const int h = g * H + r0 + r;
             const float val = o / L;

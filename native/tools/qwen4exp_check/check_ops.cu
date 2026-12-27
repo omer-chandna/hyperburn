@@ -1848,6 +1848,8 @@ static void check_gemms(std::mt19937& rng) {
     const auto scale = [&] {
         return std::ldexp(1.f + static_cast<float>(rng() % 1024) / 1024.f, -8 + static_cast<int>(rng() % 6));
     };
+    // Scales are fp16 values: zero, subnormal ones and the largest.
+    const float edges[] = {0.f, std::ldexp(1.f, -24), std::ldexp(3.f, -24), std::ldexp(1023.f, -24), 65504.f};
     for (size_t i = 0; i < n; i += 32) {
         // A block of zeros has the scale 0. Extremes: blocks of one sign, and blocks of both.
         const bool zero = rng() % 16 == 0;
@@ -1857,7 +1859,7 @@ static void check_gemms(std::mt19937& rng) {
             qe[j] = kind == 0 ? 127 : kind == 1 ? -127 : rng() % 2 ? 127 : -127;
         }
         d[i / 32] = zero ? 0.f : scale();
-        de[i / 32] = scale();
+        de[i / 32] = rng() % 2 ? edges[rng() % 5] : scale();
     }
     const size_t ny = static_cast<size_t>(kGemmMaxCols + 1) * 256;
     unsigned* count = to_dev(std::vector<unsigned>{0});

@@ -59,6 +59,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -291,6 +292,7 @@ void ll_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, in
 template <int code, int R, int C, int K>
 void ll_tile_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int ystride, int rows, int,
                     int ncols, cudaStream_t s) {
+    assert(akd::qgemm_ll_fits(R, C, rows, ncols));
     akd::k_qgemm_ll<code, R, C, K><<<akd::qgemm_ll_grid(C, rows, K, ncols), akd::qgemm_ll_threads(R), 0, s>>>(
         W, xq, xd, y, ystride, rows, ncols);
 }
@@ -313,6 +315,7 @@ void f_launch(const uint8_t* W, const float* x, float* y, int ystride, int rows,
 template <int code, int R, int C, int K>
 void f_tile_launch(const uint8_t* W, const float* x, float* y, int ystride, int rows, int, int ncols,
                    cudaStream_t s) {
+    assert(akd::qgemm_ll_fits(R, C, rows, ncols));
     akd::k_fgemm<code, R, C, K><<<akd::qgemm_ll_grid(C, rows, K, ncols), akd::qgemm_ll_threads(R), 0, s>>>(
         W, x, y, ystride, rows, ncols);
 }
@@ -350,34 +353,36 @@ struct FTable {
     }
 };
 
-// The row lengths of the model's matrices. nullptr: no kernels for this one.
-template <class Table, int code>
-const TileFns<typename Table::Fn>* fns_of(int K) {
+// The row lengths of the model's quantized matrices. nullptr: no kernels for this one.
+template <int code>
+const TileFns<LlFn>* ll_fns_of(int K) {
     switch (K) {
-        case 256: return Table::template of<code, 256>();
-        case 512: return Table::template of<code, 512>();
-        case 2048: return Table::template of<code, 2048>();
-        case 4096: return Table::template of<code, 4096>();
-        case 8192: return Table::template of<code, 8192>();
+        case 256: return LlTable::of<code, 256>();
+        case 512: return LlTable::of<code, 512>();
+        case 2048: return LlTable::of<code, 2048>();
+        case 4096: return LlTable::of<code, 4096>();
+        case 8192: return LlTable::of<code, 8192>();
         default: return nullptr;
     }
 }
 
 const TileFns<LlFn>* ll_fns(int code, int K) {
     switch (code) {
-        case akd::kQtQ8_0: return fns_of<LlTable, akd::kQtQ8_0>(K);
-        case akd::kQtQ4_K: return fns_of<LlTable, akd::kQtQ4_K>(K);
-        case akd::kQtQ5_K: return fns_of<LlTable, akd::kQtQ5_K>(K);
-        case akd::kQtQ6_K: return fns_of<LlTable, akd::kQtQ6_K>(K);
-        case akd::kQtIQ4_XS: return fns_of<LlTable, akd::kQtIQ4_XS>(K);
+        case akd::kQtQ8_0: return ll_fns_of<akd::kQtQ8_0>(K);
+        case akd::kQtQ4_K: return ll_fns_of<akd::kQtQ4_K>(K);
+        case akd::kQtQ5_K: return ll_fns_of<akd::kQtQ5_K>(K);
+        case akd::kQtQ6_K: return ll_fns_of<akd::kQtQ6_K>(K);
+        case akd::kQtIQ4_XS: return ll_fns_of<akd::kQtIQ4_XS>(K);
         default: return nullptr;
     }
 }
 
+// Only rows of kD values occur. Other F32 tensors (the norms) are no products, and load_kernels asks for every tensor.
 const TileFns<FFn>* f_fns(int code, int K) {
+    if (K != kD) return nullptr;
     switch (code) {
-        case akd::kQtF32: return fns_of<FTable, akd::kQtF32>(K);
-        case akd::kQtBF16: return fns_of<FTable, akd::kQtBF16>(K);
+        case akd::kQtF32: return FTable::of<akd::kQtF32, kD>();
+        case akd::kQtBF16: return FTable::of<akd::kQtBF16, kD>();
         default: return nullptr;
     }
 }

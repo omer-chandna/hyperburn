@@ -453,7 +453,8 @@ __global__ void __launch_bounds__(256) k_attn_prep(const float* qg, const float*
 // Dense causal attention, one block per (group of kAttnNr query heads, column): the column sees keys
 // [0, pos0 + c]; query head h reads KV head h / 8. Eight warps take keys in turn with an online softmax (scores
 // q k / 16, expf), merged in shared memory; then y = sigmoid(gate) * o (the fused sigmoid-multiply), f32
-// [c][Hq * 256]. Lanes hold 8 contiguous dims (one 16-byte fp16 load per key). grid (Hq / kAttnNr, T), 256 threads.
+// [c][Hq * 256]. Lanes hold 8 contiguous dims (one 16-byte fp16 load per key). What is fused is written out, as in
+// k_attn_columns, which must give the same bits. grid (Hq / kAttnNr, T), 256 threads.
 constexpr int kAttnNr = 4;
 __global__ void __launch_bounds__(256) k_attn(const float* q, const __half* kc, const __half* vc, const float* qg,
                                               float* y, int pos0) {
@@ -499,7 +500,7 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const __half* kc, 
         for (int r = 0; r < kAttnNr; ++r) {
             float dot = 0.f;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) dot += qr[r][j] * kf[j];
+            for (int j = 0; j < 8; ++j) dot = __fmaf_rn(qr[r][j], kf[j], dot);
             dots[r] = dot;
         }
 #pragma unroll
@@ -512,9 +513,9 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const __half* kc, 
             const float mn = fmaxf(m[r], dots[r]);
             const float corr = g_exp(m[r] - mn);
             const float p = g_exp(dots[r] - mn);
-            l[r] = l[r] * corr + p;
+            l[r] = __fmaf_rn(corr, l[r], p);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) acc[r][j] = acc[r][j] * corr + p * vf[j];
+            for (int j = 0; j < 8; ++j) acc[r][j] = __fmaf_rn(corr, acc[r][j], __fmul_rn(p, vf[j]));
             m[r] = mn;
         }
     }
@@ -536,8 +537,8 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const __half* kc, 
         float L = 0.f, o = 0.f;
         for (int w = 0; w < 8; ++w) {
             const float e = sm_l[w][r] > 0.f ? g_exp(sm_m[w][r] - M) : 0.f;
-            L += sm_l[w][r] * e;
-            o += sm_o[w][r][dd] * e;
+            L = __fmaf_rn(sm_l[w][r], e, L);
+            o = __fmaf_rn(sm_o[w][r][dd], e, o);
         }
         const int h = h0 + r;
         const float val = o / L;
