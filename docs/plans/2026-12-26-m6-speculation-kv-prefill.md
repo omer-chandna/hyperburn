@@ -96,6 +96,29 @@ Model facts: `docs/specs/2026-12-18-qwen4exp-facts.md`.
 - [ ] Measure 96, 150, 750, 2,048 and 6,144 tokens; choose the defaults; try copy-ahead for the next layer.
 - [ ] Commit `perf(qwen4exp): read a prompt in one walk over the experts`.
 
+### Task 16: Faster math on the GPU (built right after Task 3)
+
+**Files:** Modify `native/engines/qwen4exp/qwen4exp_ops.cuh`, `qwen4exp_fused.cuh`, `qwen4exp_cuda.cu`, `qwen4exp_wide.cuh`,
+`native/cuda/qgemm_ll.cuh`; create a header for new wide kernels if `qwen4exp_ops.cuh` would grow by more than 200 lines. Test:
+`native/tools/qwen4exp_check/check_ops.cu`, `qwen4exp_gpu.rs`.
+
+**Interfaces — consumes:** Task 3's block loop. **Produces:** the same results as the kernels it replaces, bit for bit. Task 4
+adds save / replay forms to `k_gdn_conv`, `k_gdn` and `k_ple_conv_add`: keep the recurrent state's reads and writes in one
+place per kernel.
+
+- [ ] Time every part of a 6,144-token prompt and of a one-column pass, products apart from the rest, best of 2; write the table
+  into the report. Work on the parts in the order of what they can give.
+- [ ] For each new kernel, first a failing `check_ops` case that compares it bit by bit with the kernels it replaces: 1, 2, 7,
+  16, 1,000 and 1,024 columns, and for attention positions on both sides of the switch to sparse.
+- [ ] Design §4.11 A: hyper-connection mix, attention, experts' products, GDN. Keep a change if it gains 2 % or more of the
+  6,144-token prompt or of a one-column pass and makes neither slower; list the rejected ones with numbers.
+- [ ] Goal (an estimate, not a bound): the GPU's work for 6,144 tokens from 6.9 s to 5.7 s or less.
+- [ ] `qwen4exp_gpu` passes with the pinned hashes; report 150, 750, 2,048 and 6,144 tokens and decoding, before and after, back
+  to back.
+- [ ] Design §4.11 B, as an experiment outside the committed code: T multiply-adds per second of both tensor-core forms on the
+  trunk's Q8_0 shapes, and the logit distance with 32-value sums. Report what it would give; change no committed bit.
+- [ ] Commit each gain on its own as `perf(qwen4exp): ...`.
+
 ### Task 4: Rounds that can be taken back
 
 **Files:** Create `native/engines/qwen4exp/qwen4exp_state.cuh`. Modify `qwen4exp_ops.cuh` (`k_gdn_conv`, `k_gdn`,

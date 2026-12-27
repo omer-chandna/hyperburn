@@ -179,6 +179,30 @@ trained for this model is published.
 A workflow that builds Windows and Linux binaries with the CUDA plugin when a `v*` tag is pushed, and a dry run on demand.
 Tagging and publishing v1.0 stay with the author, as do the live gates of Agent Connect.
 
+### 4.11 Faster math on the GPU
+
+After §4.3 the GPU's own work is what limits a long prompt: about 6.9 s of the 7.5 s that 6,144 tokens take. By part, in ms:
+experts' gate and up products 1,422, attention 1,040, GDN input products 955, hyper-connection mix 923, experts' down
+products 722, moving the CPU's outputs 396, delta rule 328, rest of the GDN 317, all others about 600.
+
+What the numbers say, before any change:
+- **Products** run at about 4.9 T multiply-adds per second for the GDN's input, 2.9 T for the experts and 2.3 T for the
+  hyper-connections (their norm and mean included). So there is room in the last two.
+- **Hyper-connections** move about 190 KB per column and mix, because the normalized residual and the gates go through VRAM
+  between kernels. That is 92 GB for 6,144 columns, a third of a second at the card's 272 GB/s.
+- **Attention** loads each key and value once per group of 4 heads and column, although 8 heads share them.
+
+**(my call)** Two steps:
+- *A. Same bits.* The hyper-connection's up product, gates and mean in one kernel for many columns, as `k_hc_up_pre` does for
+  one; loads of keys and values shared by more heads or by neighboring columns; cheaper decoding of the experts' formats;
+  the GDN's convolution, rule and gated norm with fewer trips through VRAM.
+- *B. Tensor cores, as an experiment.* The card has them for 8-bit integers (compute capability 8.9), and a kernel reaches them
+  through inline PTX (`mma.sync`, m16n8k32). Their sums cover 32 values where today's cover 8, so the last bits of the logits change,
+  unless the sums are split with zeros, at four times the work. Both forms are timed on the trunk's Q8_0 products, and the
+  distance to llama.cpp's logits (0.366 now, bound 0.3886) is measured with the longer sums. The routed experts would need
+  the same sums on the CPU. **Adopting anything that changes the bits is the author's decision**, because every pinned hash
+  would have to be made again.
+
 ## 5. Errors and limits
 
 - A failed or given-up pass leaves no sequence; the next request reads its prompt from the start. Snapshots of other
