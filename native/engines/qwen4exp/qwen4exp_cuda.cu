@@ -62,7 +62,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -298,7 +297,6 @@ void ll_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, in
 template <int code, int R, int C, int K>
 void ll_tile_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int ystride, int rows, int,
                     int ncols, cudaStream_t s) {
-    assert(akd::qgemm_ll_fits(R, C, rows, ncols));
     akd::k_qgemm_ll<code, R, C, K><<<akd::qgemm_ll_grid(C, rows, K, ncols), akd::qgemm_ll_threads(R), 0, s>>>(
         W, xq, xd, y, ystride, rows, ncols);
 }
@@ -321,7 +319,6 @@ void f_launch(const uint8_t* W, const float* x, float* y, int ystride, int rows,
 template <int code, int R, int C, int K>
 void f_tile_launch(const uint8_t* W, const float* x, float* y, int ystride, int rows, int, int ncols,
                    cudaStream_t s) {
-    assert(akd::qgemm_ll_fits(R, C, rows, ncols));
     akd::k_fgemm<code, R, C, K><<<akd::qgemm_ll_grid(C, rows, K, ncols), akd::qgemm_ll_threads(R), 0, s>>>(
         W, x, y, ystride, rows, ncols);
 }
@@ -331,6 +328,16 @@ template <class Fn>
 using TileFns = std::array<Launcher<Fn>, kTiles>;
 
 constexpr int wide_cols(int K) { return K <= 512 ? 16 : 8; }
+
+// Whether a product of rows x K by ncols has room for the tile, which the kernels take for granted.
+constexpr bool tile_fits(Tile tile, int rows, int K, int ncols) {
+    switch (tile) {
+        case kTile2x4: return akd::qgemm_ll_fits(2, 4, rows, ncols);
+        case kTile8x4: return akd::qgemm_ll_fits(8, 4, rows, ncols);
+        case kTileWide: return akd::qgemm_ll_fits(128 / wide_cols(K), wide_cols(K), rows, ncols);
+        default: return true;
+    }
+}
 
 struct LlTable {
     using Fn = LlFn;
@@ -575,7 +582,9 @@ ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* x
         return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d, rows of %d", m.code,
                             m.K);
     }
-    (*t)[gemv_tile(e, m, ncols)].launch(m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
+    const Tile tile = gemv_tile(e, m, ncols);
+    TRY(check_tile(tile, m, ncols));
+    (*t)[tile].launch(m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
     return AK_OK;
 }
 
@@ -585,7 +594,9 @@ ak_status fgemv(const Q4Engine& e, const Mat& m, const float* x, float* y, int y
         return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no f32-activation GEMV for weight code %d, rows of %d",
                             m.code, m.K);
     }
-    (*t)[gemv_tile(e, m, ncols)].launch(m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
+    const Tile tile = gemv_tile(e, m, ncols);
+    TRY(check_tile(tile, m, ncols));
+    (*t)[tile].launch(m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
     return AK_OK;
 }
 
@@ -1489,6 +1500,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
     TRY(submit_ple_rows(e, tokens, T, pos0));
     HybridPass hp;
     std::optional<Running> running;
+        TRY(nothing_due(e));
     if (hybrid) {
         hp = begin_hybrid(e, T);
         running.emplace(e, hp);
@@ -1658,6 +1670,7 @@ ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int
     };
     const ak_status st = run();
     if (st == AK_OK || !call.start_over()) return st;
+    before.since.clear();
     std::copy(std::begin(before.hits), std::end(before.hits), e.hits);
     e.layer_hits = before.layer_hits;
     for (const size_t key : before.since) --e.ex.uses[key];
@@ -1670,7 +1683,6 @@ ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int
 
 // ------------------------------------------------------------------------------------------------
 // Engine ABI
-    before.since.clear();
 // ------------------------------------------------------------------------------------------------
 
 struct Plan {

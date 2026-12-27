@@ -1595,6 +1595,7 @@ fn qwen4exp_steps_survive_slow_reads() {
         );
     }
         assert_eq!(number_after(line, "read directly: "), 0, "{line}");
+    }
 }
 
 /// The host may notice that the GPU gave up only once it is done with the layer, for example when the
@@ -1614,13 +1615,13 @@ fn qwen4exp_the_log_names_the_layer_that_held_the_host_up() {
             (1400..3000).contains(&number_after(line, "posted ")),
             "{line}"
         );
-    }
         // Which was a read of its own, not a thread that stood still.
         assert!(number_after(line, "read directly: ") > 0, "{line}");
         assert!(
             (1400..3000).contains(&number_after(line, "directly: 8 in ")),
             "{line}"
         );
+    }
 }
 
 /// The child of `qwen4exp_the_log_names_the_layer_that_held_the_host_up`; does nothing by itself.
@@ -2014,7 +2015,7 @@ fn qwen4exp_rounds_equal_plain_decoding() {
             for (goes_on, want) in [(&seq, &plain), (&text, &plain_text)] {
                 eng.prefill(&seq[..rank], 0, &[], false).expect("prefill");
                 let mut p = rank;
-                let mut ks = [0, 1, 2, 5, 11].into_iter().cycle();
+                let mut ks = [0, 1, 2, 5, 11, 15].into_iter().cycle();
                 while p < end {
                     let k = ks.next().unwrap().min(end - p - 1);
                     let n_right = match right {
