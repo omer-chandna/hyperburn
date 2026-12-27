@@ -1825,6 +1825,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
                         &L.qkvz, &L.ba, &L.conv_w, &L.dt_bias, &L.ssm_a, &L.ssm_norm, &L.ssm_out, &L.q, &L.k, &L.v,
                         &L.o, &L.q_norm, &L.k_norm, &L.idx_q_proj, &L.idx_k_proj, &L.idx_q_norm, &L.idx_k_norm,
     e->before.since.reserve(static_cast<size_t>(e->m.cfg.n_layers) * kMaxPairs);
+    e->before.since.reserve(static_cast<size_t>(e->m.cfg.n_layers) * kMaxPairs);
                         &L.router, &L.sh_gate_inp, &L.sh_gate, &L.sh_up, &L.sh_down}) {
             if (mm->code >= 0) bind(*mm);
         }

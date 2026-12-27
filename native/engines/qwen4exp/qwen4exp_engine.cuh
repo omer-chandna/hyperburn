@@ -165,6 +165,8 @@ struct Hybrid {
         int layer = 0;        // the one it serves, or the next; from n_layers on it has served them all
         bool posted = false;  // it has seen that the GPU posted the layer
         std::chrono::steady_clock::time_point since{};  // from when on: the layer is posted, or not yet
+        int direct = 0;       // experts of the layer it has read directly, and how long that took
+        double direct_ms = 0;
     } at;
     uint64_t cpu_uses = 0;
     uint64_t promoted = 0;
@@ -181,9 +183,9 @@ struct UseCounts {
     uint64_t hits[3] = {0, 0, 0};
     std::vector<uint64_t> layer_hits;
     uint64_t cpu_uses = 0;
+    std::vector<size_t> since;  // the experts that ExpertManager::uses has counted once more since then, by key
 };
 
-    std::vector<size_t> since;  // the experts that ExpertManager::uses has counted once more since then, by key
 // Columns of the last pass that belong to the sequence, but which a recurrent state lacks (qwen4exp_state.cuh).
 struct Due {
     std::vector<int> gdn;  // by layer, 0 for the attention layers
