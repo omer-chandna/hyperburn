@@ -48,7 +48,7 @@ struct WaveLists {
 };
 
 struct Bufs {
-    float *R, *xn, *y, *inj, *g, *cur, *qkvz, *ba, *conv, *o, *blk;
+    float *R, *xn, *inv, *y, *inj, *g, *cur, *qkvz, *ba, *conv, *o, *blk;
     int8_t *xq, *loq, *cq, *oq;
     float *xd, *lod, *cd, *od;
     // MoE

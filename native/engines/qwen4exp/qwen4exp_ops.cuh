@@ -130,7 +130,15 @@ __global__ void __launch_bounds__(256) k_embed(const uint8_t* rows, size_t row_b
 
 // ---- Hyper-connection mix (facts §3.2, qwen4exp.cpp:362-433).
 // Grouped RMSNorm: per stream s, xn = (rsqrtf(sum(x^2) / d + eps) * x) * gamma (norm.cu rms_norm_f32 with the
-// fused multiply), written as f32 and as llama.cpp-exact q8_1 for the down_inject GEMV. grid (hc, T), 256 threads.
+// fused multiply), written as f32 and as llama.cpp-exact q8_1 for the down_inject GEMV.
+__device__ __forceinline__ float hc_inverse_norm(float ss, float eps) {
+    return rsqrtf(ss / static_cast<float>(kD) + eps);
+}
+__device__ __forceinline__ float hc_normed(float inv, float x, float gamma) {
+    return __fmul_rn(__fmul_rn(inv, x), gamma);
+}
+
+// grid (hc, T), 256 threads.
 __global__ void __launch_bounds__(256) k_hc_norm(const float* R, const float* gamma, float* xn, int8_t* xq, float* xd,
                                                  float eps) {
     __shared__ float sm[8];
@@ -145,12 +153,12 @@ __global__ void __launch_bounds__(256) k_hc_norm(const float* R, const float* ga
         ss = __fmaf_rn(v[j], v[j], ss);
     }
     ss = block_sum<8>(ss, sm);
-    const float inv = rsqrtf(ss / static_cast<float>(kD) + eps);
+    const float inv = hc_inverse_norm(ss, eps);
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const float y = __fmul_rn(__fmul_rn(inv, v[j]), gamma[s * kD + threadIdx.x + 256 * j]);
+        const float y = hc_normed(inv, v[j], gamma[s * kD + threadIdx.x + 256 * j]);
         const size_t base = c * kDH + s * kD + 32 * warp + 256 * j;  // this warp's 32-value block
         xn[base + lane] = y;
         akd::q8_1_ll_lane(y, xq + base, xd + base / 32, lane);

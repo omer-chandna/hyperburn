@@ -35,6 +35,7 @@
 // do several of those kernels' work, for decode; two more, which also exchange data with the host, are in
 // qwen4exp_hybrid.cuh).
 
+#include "qwen4exp_columns.cuh"
 #include "qwen4exp_engine.cuh"
 #include "qwen4exp_experts.cuh"
 #include "qwen4exp_fused.cuh"
@@ -184,7 +185,8 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, Bufs* b, std::
     b->wts = a.take<float>(P * kNUsed);
     b->sg = a.take<float>(P);
     const uint64_t T = bc;
-    b->xn = a.take<float>(T * kDH);
+    b->xn = a.take<float>(kMaxCols * kDH);
+    b->inv = a.take<float>(T * kHc);
     b->xq = a.take<int8_t>(T * kDH);
     b->xd = a.take<float>(T * kDH / 32);
     b->y = a.take<float>(T * kInjRows);
@@ -223,9 +225,10 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, Bufs* b, std::
     // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers to save ~167 MB VRAM.
     static_assert(kDInner >= kPleDim + kD, "b->o holds ple_e and ple_val");
     static_assert(kConvC >= kDH, "b->conv holds ple_nv");
+    static_assert(kNUsed * kD >= kDH, "b->ybuf holds ple_gv");
     b->ple_e = b->o;
     b->ple_val = b->o ? b->o + T * kPleDim : nullptr;
-    b->ple_gv = b->xn;
+    b->ple_gv = b->ybuf;
     b->ple_nv = b->conv;
     b->ple_conv_state = a.take<float>(static_cast<uint64_t>(kPleHist) * kDH);
     b->idx_scores = a.take<float>(static_cast<uint64_t>(kIdxBatch) * (max_seq / kIdxPool));
@@ -577,7 +580,7 @@ ak_status fgemv(const Q4Engine& e, const Mat& m, const float* x, float* y, int y
 
 const float* fp(const Mat& m) { return reinterpret_cast<const float*>(m.w); }
 
-// hc_mix (facts §3.2) on T columns of R: cur (f32 + q8_1) and, for a trunk module, inj.
+// hc_mix (facts §3.2) on T <= kMaxCols columns of R: cur (f32 + q8_1) and, for a trunk module, inj.
 ak_status hc_mix(const Q4Engine& e, const float* R, const Mat& norm, const Mat& di, const Mat& up, bool head, int T) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
@@ -598,6 +601,46 @@ ak_status hc_mix(const Q4Engine& e, const float* R, const Mat& norm, const Mat& 
     } else {
         k_hc_pre<true><<<dim3(kD / 256, T), 256, 0, s>>>(b.xn, b.g, b.cur, b.cq, b.cd);
     }
+    return AK_OK;
+}
+
+using HcMixFn = void (*)(const Bufs&, const Mat& norm, const Mat& up, int T, cudaStream_t);
+
+template <int code>
+void hc_mix_launch(const Bufs& b, const Mat& norm, const Mat& up, int T, cudaStream_t s) {
+    k_hc_mix<code><<<hc_mix_grid(T), kHcMixThreads, 0, s>>>(b.R, b.inv, fp(norm), up.w, b.loq, b.lod, b.cur, b.cq, b.cd,
+                                                            T);
+}
+
+HcMixFn hc_mix_fn(int code) {
+    switch (code) {
+        case akd::kQtQ8_0: return hc_mix_launch<akd::kQtQ8_0>;
+        case akd::kQtQ4_K: return hc_mix_launch<akd::kQtQ4_K>;
+        case akd::kQtQ5_K: return hc_mix_launch<akd::kQtQ5_K>;
+        case akd::kQtQ6_K: return hc_mix_launch<akd::kQtQ6_K>;
+        case akd::kQtIQ4_XS: return hc_mix_launch<akd::kQtIQ4_XS>;
+        default: return nullptr;
+    }
+}
+
+// hc_mix of a trunk module on more columns. combine: first, k_hc_post of the module before, whose output is in b.blk.
+ak_status hc_mix_many(const Q4Engine& e, bool combine, const Mat& norm, const Mat& di, const Mat& up, int T) {
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    const HcMixFn mix = hc_mix_fn(up.code);
+    if (!mix || up.K != kLow) {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no up_gate kernel for weight code %d, rows of %d",
+                            up.code, up.K);
+    }
+    if (combine) {
+        k_hc_add_norm<true><<<dim3(kHc, T), 256, 0, s>>>(b.R, b.blk, b.inj, fp(norm), b.inv, b.xq, b.xd, e.m.cfg.eps);
+    } else {
+        k_hc_add_norm<false><<<dim3(kHc, T), 256, 0, s>>>(b.R, nullptr, nullptr, fp(norm), b.inv, b.xq, b.xd,
+                                                          e.m.cfg.eps);
+    }
+    TRY(gemv(e, di, b.xq, b.xd, b.y, di.rows, T));
+    k_hc_lo<<<T, 256, 0, s>>>(b.y, di.rows, b.loq, b.lod, b.inj);
+    mix(b, norm, up, T, s);
     return AK_OK;
 }
 
@@ -788,11 +831,12 @@ ak_status launch_router(const Q4Engine& e, const Layer& L, int T) {
     return AK_OK;
 }
 
-// The end of a MoE layer: the sum of its experts and the combine (facts §3.3) into R.
-void launch_moe_out(const Q4Engine& e, int T) {
+// The end of a MoE layer: the sum of its experts into blk and, unless the next hc_mix_many does it, the combine (facts
+// §3.3) into R.
+void launch_moe_out(const Q4Engine& e, int T, bool combine = true) {
     const Bufs& b = e.b;
     k_moe_reduce<<<dim3(kD / 256, T), 256, 0, e.stream>>>(b.ybuf, b.wts, b.sh, b.sg, b.blk);
-    k_hc_post<<<dim3(kDH / 256, T), 256, 0, e.stream>>>(b.R, b.blk, b.inj);
+    if (combine) k_hc_post<<<dim3(kDH / 256, T), 256, 0, e.stream>>>(b.R, b.blk, b.inj);
 }
 
 ak_status launch_shared_products(const Q4Engine& e, const Layer& L, int T) {
@@ -1132,15 +1176,22 @@ ak_status embed_block(const Q4Engine& e, const int32_t* tokens, int c0, int T) {
     return AK_OK;
 }
 
-// A layer up to the input of its MoE, for T columns from position pos on.
-ak_status layer_trunk(const Q4Engine& e, const Layer& L, int T, int pos) {
+// A layer up to the input of its MoE, for T columns from position pos on. combine: the layer before has left its
+// combine to this one (combines_later).
+ak_status layer_trunk(const Q4Engine& e, const Layer& L, int T, int pos, bool combine = false) {
     const Bufs& b = e.b;
-    TRY(hc_mix(e, b.R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, false, T));
+    const bool many = T > kMaxCols;
+    if (many) {
+        TRY(hc_mix_many(e, combine, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, T));
+    } else {
+        TRY(hc_mix(e, b.R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, false, T));
+    }
     if (L.linear) {
         TRY(gdn_block(e, L, T));
     } else {
         TRY(attn_block(e, L, T, pos));
     }
+    if (many) return hc_mix_many(e, true, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, T);
     k_hc_post<<<dim3(kDH / 256, T), 256, 0, e.stream>>>(b.R, b.blk, b.inj);
     return hc_mix(e, b.R, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, false, T);
 }
@@ -1181,6 +1232,12 @@ private:
     const Bufs whole;
 };
 
+// Whether the combine that ends a layer is done by the next one, for a block of T columns: one pass over R instead of
+// two. The PLE block reads R before the mix.
+bool combines_later(const Q4Engine& e, int layer, int T) {
+    return T > kMaxCols && layer + 1 < e.m.cfg.n_layers && layer + 1 != e.m.cfg.ple_layer;
+}
+
 // Block b of a layer up to its router, and what the host needs of it on its way there.
 ak_status launch_trunk(Q4Engine& e, const WidePass& wp, const int32_t* tokens, int pos0, int layer, int b) {
     const auto [c0, T] = wp.blocks[b];
@@ -1191,7 +1248,7 @@ ak_status launch_trunk(Q4Engine& e, const WidePass& wp, const int32_t* tokens, i
     const Layer& L = e.m.layers[layer];
     if (layer == 0) TRY(embed_block(e, tokens, c0, T));
     if (layer == e.m.cfg.ple_layer) TRY(ple_block(e, c0, T));
-    TRY(layer_trunk(e, L, T, pos0 + c0));
+    TRY(layer_trunk(e, L, T, pos0 + c0, layer > 0 && combines_later(e, layer - 1, T)));
     TRY(launch_router(e, L, T));
     TRY(fgemv(e, L.sh_gate_inp, d.cur, d.sg, 1, T));
     const size_t c = static_cast<size_t>(c0);
@@ -1341,7 +1398,8 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
                 if (!ex.full_preload) ex.slot_pinned[ex.slot_of[ExpertManager::key(layer, x)]] = 0;
             }
         }
-        launch_moe_out(e, wp.blocks[b].n);
+        const int n = wp.blocks[b].n;
+        launch_moe_out(e, n, !combines_later(e, layer, n));
         return ck(cudaGetLastError());
     };
 

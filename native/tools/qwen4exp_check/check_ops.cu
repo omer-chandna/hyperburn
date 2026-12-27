@@ -15,6 +15,7 @@
 // Exit code 1 on any failure. Build with --use_fast_math (the header refuses otherwise) and run from the repository
 // root: see CONTRIBUTING.md ("Kernel bit-equality checks").
 #include "qgemm_ll.cuh"
+#include "qwen4exp_columns.cuh"
 #include "qwen4exp_fused.cuh"
 #include "qwen4exp_hybrid.cuh"
 #include "qwen4exp_lookahead.cuh"
@@ -932,6 +933,65 @@ static void check_fused_hc(std::mt19937& rng) {
     }
 }
 
+// The numbers of columns that the kernels of wide passes are compared at.
+constexpr int kColumns[] = {1, 2, 7, 16, 1000, 1024};
+
+// k_hc_add_norm and k_hc_mix against k_hc_post, k_hc_norm, k_gemv_ll and k_hc_pre, bitwise; nothing may be written past
+// the last column.
+template <int code>
+static void check_mix(const char* name, std::mt19937& rng) {
+    using namespace q4x;
+    const float eps = 1e-6f;
+    for (const int T : kColumns) {
+        Pool m;
+        const size_t cols = T + 1, n = cols * kDH;
+        std::vector<float> residual = randn(n, rng, 2.f);
+        for (size_t i = 0; i < n; ++i) residual[i] = std::ldexp(residual[i], static_cast<int>(i / kD % 7) - 3);
+        const float* o = m.to(randn(static_cast<size_t>(T) * kD, rng));
+        const float* inj = m.to(randn(static_cast<size_t>(T) * kHc, rng, 2.f));
+        const float* gamma = m.to(randn(kDH, rng, 0.2f, 1.f));
+        const uint8_t* up = m.to(random_quant(code, kDH, kLow, rng));
+        // A whole tile of columns is read.
+        const size_t lo_n = static_cast<size_t>(std::max(T, kHcMixCols)) * kLow;
+        int8_t* loq = m.n<int8_t>(lo_n);
+        float* lod = m.n<float>(lo_n / 32);
+        const float* lo = m.to(randn(static_cast<size_t>(T) * kLow, rng));
+        k_quant<<<T, 256>>>(lo, loq, lod, static_cast<size_t>(T) * kLow);
+        const std::string at = std::string(" ") + name + " T " + std::to_string(T);
+        const auto norm = [&](auto add) {
+            constexpr bool kAdd = decltype(add)::value;
+            float *Ra = m.to(residual), *Rb = m.to(residual), *xn = m.n<float>(n), *da = m.n<float>(n / 32),
+                  *db = m.n<float>(n / 32), *inv = m.n<float>(cols * kHc);
+            int8_t *qa = m.n<int8_t>(n), *qb = m.n<int8_t>(n);
+            if (kAdd) k_hc_post<<<dim3(kDH / 256, T), 256>>>(Ra, o, inj);
+            k_hc_norm<<<dim3(kHc, T), 256>>>(Ra, gamma, xn, qa, da, eps);
+            k_hc_add_norm<kAdd><<<dim3(kHc, T), 256>>>(Rb, o, inj, gamma, inv, qb, db, eps);
+            CK(cudaGetLastError());
+            const std::string what = (kAdd ? "hc_add_norm" : "hc_add_norm (norm alone)") + at;
+            expect_same(what + " residual", Rb, Ra, n);
+            expect_same(what + " q8_1 values", qb, qa, n);
+            expect_same(what + " q8_1 scales", db, da, n / 32);
+            struct Normed {
+                float *R, *xn, *inv;
+            };
+            return Normed{Rb, xn, inv};
+        };
+        (void)norm(std::false_type{});
+        const auto normed = norm(std::true_type{});
+        float *g = m.n<float>(n), *ca = m.n<float>(cols * kD), *cb = m.n<float>(cols * kD),
+              *da = m.n<float>(cols * kD / 32), *db = m.n<float>(cols * kD / 32);
+        int8_t *qa = m.n<int8_t>(cols * kD), *qb = m.n<int8_t>(cols * kD);
+        const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+        k_gemv_ll<code, 1><<<dim3((kDH + per_block - 1) / per_block, T), 128>>>(up, loq, lod, g, kDH, kDH, kLow, T);
+        k_hc_pre<true><<<dim3(kD / 256, T), 256>>>(normed.xn, g, ca, qa, da);
+        k_hc_mix<code><<<hc_mix_grid(T), kHcMixThreads>>>(normed.R, normed.inv, gamma, up, loq, lod, cb, qb, db, T);
+        CK(cudaGetLastError());
+        expect_same("hc_mix" + at, cb, ca, cols * kD);
+        expect_same("hc_mix q8_1 values" + at, qb, qa, cols * kD);
+        expect_same("hc_mix q8_1 scales" + at, db, da, cols * kD / 32);
+    }
+}
+
 // k_router_post and k_hand_finish: the kernels at both ends of a layer's handoff, here with a host that has already
 // answered (or, given_up, with a pass that was given up).
 static void check_fused_handoff(std::mt19937& rng) {
@@ -1782,6 +1842,8 @@ int main() {
     check_expert_group<akd::kQtQ6_K>("Q6_K", rng);
     check_expert_group<akd::kQtIQ4_XS>("IQ4_XS", rng);
     check_fused_hc(rng);
+    check_mix<akd::kQtQ8_0>("Q8_0", rng);
+    check_mix<akd::kQtQ6_K>("Q6_K", rng);
     check_fused_handoff(rng);
     check_prediction(rng);
     check_fused_experts<akd::kQtQ8_0>("Q8_0", rng);
