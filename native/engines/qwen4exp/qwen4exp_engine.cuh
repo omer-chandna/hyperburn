@@ -12,8 +12,10 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <thread>
@@ -28,17 +30,34 @@ constexpr std::chrono::seconds kReadLimit{10};          // for any queued read t
 // How long the caller's thread may sit in the driver before the stand-in serves for it. The GPU gives up after 1 s.
 constexpr std::chrono::milliseconds kPatience{10};
 
+// Wide passes (qwen4exp_wide.cuh).
+constexpr int kLoan = 256;           // slots of the VRAM cache a prompt's copies go through
+constexpr int kWideMinBlocks = 2;    // a pass has as many blocks as this, unless
+constexpr int kWideMinCols = 128;    // they would be smaller than this
+constexpr int kWaveUses = 4096;      // uses one wave of launches computes
+constexpr int kWaves = 32;           // waves the host may be ahead of the GPU
+constexpr int kCpuUses = 4096;       // outputs one half of h_out holds
+constexpr int kCpuJobs = 64;         // jobs of one batch: few experts, so that their weights stay in the L3 cache
+constexpr double kCpuBatchMs = 1.0;  // about how late the host may notice that a router has run
+constexpr double kFirstMsPerCol = 0.02;  // GPU time of a column in one layer, until it is measured
+constexpr float kWorthShare = 8.f;   // uses of an expert that all columns of a prompt chose, besides its count
+
+struct WaveLists {
+    int uses[kWaveUses];
+    ExpertTile tiles[kWaveUses];
+};
+
 struct Bufs {
     float *R, *xn, *y, *inj, *g, *cur, *qkvz, *ba, *conv, *o, *blk;
     int8_t *xq, *loq, *cq, *oq;
     float *xd, *lod, *cd, *od;
     // MoE
-    float *rlog, *wts, *sg, *gs, *us, *sh, *ybuf, *eg, *eu, *edn;
+    float *rlog, *wts, *sg, *gs, *us, *sh, *ybuf, *eg, *eu;
     int* ids;
-    int* idx;  // [cols | slots] of every selected expert of a layer
-    int8_t *swq, *xgq, *esq;
-    float *swd, *xgd, *esd;
-    const uint8_t** wave_ptrs;  // GPU indirection table [n_layers * kNExp]
+    int* uses;          // a wave's lists [kWaveUses]
+    ExpertTile* tiles;
+    int8_t *swq, *esq;
+    float *swd, *esd;
     const uint8_t** pair_ptrs;  // the current group's weights by pair [kMaxPairs]
     unsigned long long* hand_idle;  // ns spent in the hybrid pass's waits A and B [2]
     int* predicted;  // k_predict's blocks that are done [kMaxLookahead]
@@ -68,6 +87,57 @@ struct PinnedRows {
 };
 
 struct HybridPass;
+
+// What wide passes keep between layers and calls. The arrays by slot are empty when all experts are in VRAM.
+struct Wide {
+    WaveLists* h_lists = nullptr;    // pinned [kWaves]
+    int8_t* h_xq = nullptr;          // pinned [tc][kD], the MoE inputs of the layer being computed
+    float* h_xd = nullptr;           // pinned [tc][kD / 32]
+    float* h_out = nullptr;          // pinned [2][kCpuUses][kD], the CPU's outputs, for one layer and the next
+    int half = 0;
+    cudaEvent_t ev_half[2] = {};     // the GPU has fetched the last of the outputs from a half
+    cudaEvent_t ev_wave[kWaves] = {};
+    std::vector<cudaEvent_t> ev_routed;  // by block: the router's choice is on the host, and its input in h_xq, h_xd
+    uint64_t wave = 0, waves_ended = 0;  // numbers of the last wave launched, and of the last known to have ended
+    uint64_t copy = 0, copies_ended = 0;
+    std::deque<int> copies;              // slots of the copies not known to have ended
+    std::vector<uint8_t> on_loan;        // by slot
+    std::vector<uint64_t> slot_wave;     // by slot: the last wave that reads it
+    std::vector<uint64_t> slot_copy;     // by slot: the copy that filled it, 0 = none of a wide pass
+    std::vector<float> worth;            // [n_layers * kNExp], in the unit of ExpertManager::freq
+    double ms_per_byte = 0;  // of a copy to VRAM, measured when the engine is created
+    // Measured, as moving averages.
+    double ms_per_col = kFirstMsPerCol;  // of a layer's trunk and experts on the GPU
+    double cpu_guess = 0;    // cpu_ms_for of the jobs queued
+    double cpu_scale = 1;    // time of the CPU's part over cpu_ms_for's guess
+    double link_free = 0;    // when the copies queued so far will have ended, by now_ms
+
+    // Back to where create left it, between calls. The numbers of waves and copies go on.
+    void forget() {
+        std::fill(on_loan.begin(), on_loan.end(), uint8_t{0});
+        std::fill(worth.begin(), worth.end(), 0.f);
+        ms_per_col = kFirstMsPerCol;
+        cpu_guess = 0;
+        cpu_scale = 1;
+        link_free = 0;
+    }
+
+    void release() {
+        for (cudaEvent_t ev : ev_half) {
+            if (ev) cudaEventDestroy(ev);
+        }
+        for (cudaEvent_t ev : ev_wave) {
+            if (ev) cudaEventDestroy(ev);
+        }
+        for (cudaEvent_t ev : ev_routed) {
+            if (ev) cudaEventDestroy(ev);
+        }
+        for (void* p : {static_cast<void*>(h_lists), static_cast<void*>(h_xq), static_cast<void*>(h_xd),
+                        static_cast<void*>(h_out)}) {
+            if (p) cudaFreeHost(p);
+        }
+    }
+};
 
 // What the hybrid pass keeps between layers and calls.
 struct Hybrid {
@@ -105,8 +175,10 @@ struct Q4Engine {
     size_t rows_under_way = 0;  // of `reads`, the n-gram rows
     int dev = 0;
     int max_seq = 0;
-    int tc = 0;        // buffer columns: max(pf_cols, kMaxCols)
+    int tc = 0;        // buffer columns of a pass: max(pf_cols, kMaxCols)
+    int bc = 0;        // and of a block of a wide pass: between kMaxCols and pf_block
     int pf_cols = 0;
+    int pf_split = 0;
     int gemv_nc = 0;
     int lfu_age = kLfuAgeDefault;
     std::vector<int32_t> tunables;       // as set last
@@ -122,13 +194,12 @@ struct Q4Engine {
     uint8_t* h_ple_raw = nullptr;        // pinned [tc][kPleHeads][ple_row_bytes]
     std::vector<std::pair<size_t, size_t>> ple_repeats;  // rows of h_ple_raw to fill from an earlier one: (to, from)
     int* h_ids = nullptr;                // pinned [tc][8]
-    int* h_idx = nullptr;                // pinned [tc * 8 * 2]
-    const uint8_t** h_wave_ptrs = nullptr;  // pinned [n_layers * kNExp]
     const uint8_t** h_pair_ptrs = nullptr;  // pinned [kMaxGroups][kMaxPairs], a layer's groups
     uint64_t eset = 0;                   // bytes of largest expert's gate + up + down slot
     ExpertManager ex;
     Hybrid hy;
     Lookahead look;
+    Wide wide;
     bool stuck = false;                  // the GPU did not finish its work in time: nothing may be reused or freed
     int p = 0;                           // committed positions
     std::vector<int32_t> seq_tokens;     // committed token history for PLE n-gram hashing
@@ -138,7 +209,7 @@ struct Q4Engine {
     uint64_t bytes_in[3] = {0, 0, 0};
     double stall_ms = 0;
     // of the hybrid passes
-    uint64_t direct_reads = 0;  // experts read because a layer needed them
+    uint64_t direct_reads = 0;  // experts read because a layer of a hybrid pass needed them
     uint64_t file_waits = 0;    // experts the host waited for with nothing else to compute
     double file_wait_ms = 0;
     std::vector<uint64_t> layer_hits;
@@ -205,6 +276,7 @@ ak_status reset_experts(Q4Engine& e) {
     for (int sl = 0; sl < ex.n_slots; ++sl) ex.empty_slot(sl);
     std::fill(ex.freq.begin(), ex.freq.end(), 0u);
     ex.lfu_lookups = 0;
+    e.wide.forget();
     TRY(preload_slots(ex, e.m, e.io, e.copy_stream));
     const int places = static_cast<int>(ex.ram_home.size());
     const uint64_t read = e.bytes_in[TORSION_TIER_FILE];  // the statistics count what passes read

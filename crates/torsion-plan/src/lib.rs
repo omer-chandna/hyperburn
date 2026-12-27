@@ -43,9 +43,10 @@ pub const MIN_CTX: u32 = 32768;
 /// VRAM kept back from the cache by default (driver and desktop slack on top of the engine).
 pub const DEFAULT_VRAM_RESERVE: u64 = 256 << 20;
 /// Pinned host memory an engine with experts allocates besides `token_embd`, the file-tier staging
-/// and the RAM tier: its small host buffers (embedding and n-gram rows, router ids, the expert
-/// pointer table). A round figure above qwen4exp's (about 20 MiB at `pf_cols` 2048).
-pub const HOST_BUFFER_BYTES: u64 = 64 << 20;
+/// and the RAM tier: its host buffers (embedding and n-gram rows, router ids, and what the CPU takes
+/// and gives when it computes experts for a prompt). A round figure above qwen4exp's (about 113 MiB at
+/// `pf_cols` 8192).
+pub const HOST_BUFFER_BYTES: u64 = 128 << 20;
 /// Host memory a loaded engine takes besides what it pins and the RAM tier: the CUDA runtime's own, and
 /// the driver's per pinned chunk. No layout tells it; 70 to 190 MiB were measured with qwen4exp on
 /// Windows.

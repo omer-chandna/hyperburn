@@ -130,10 +130,10 @@ struct ExpertManager {
     bool stage_busy[kFileStage] = {};  // a promotion copies from it
 
     // Compute-stream stall timing where the experts are copied: a pool of timing events recorded on the compute
-    // stream, read in pairs (start, end) once the stream has passed them (after the next ev_ids sync, or at the end of
-    // a pass); then the pool is reused. A wide pass records one pair per wave around the gap while the host schedules
-    // the wave's misses, and one around each cudaStreamWaitEvent(ev_slot_ready). A narrow pass records one pair per
-    // wave with misses: from the launch of the hits, over the scheduling, to the end of the wait for all copies.
+    // stream, read in pairs (start, end) once the stream has passed them (after the next ev_ids sync, when the pool is
+    // used up, or at the end of a pass); then the pool is reused. A pair spans the time from the launch of the experts
+    // at hand, over the host's work on the others, to the end of the wait for their copies: one for each block of a
+    // wide pass that has others, and one for each wave with misses of a narrow pass.
     std::vector<cudaEvent_t> ev_stall;
     std::vector<std::pair<int, int>> stall_pairs;  // recorded, not yet read
     int stall_next = 0;
@@ -496,8 +496,8 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
         ex.h_fstage[i] = static_cast<uint8_t*>(q);
         TRY(ck(cudaEventCreateWithFlags(&ex.ev_fstage_done[i], cudaEventDisableTiming)));
     }
-    // One layer's worth of stall pairs: a wait per missed expert plus the scheduling gap of each wave (at most
-    // kNExp waves of one expert each).
+    // Enough for a layer: a pair for each wave of a narrow pass (at most kNExp of one expert each), or for each block of
+    // a wide one (at most 128).
     ex.ev_stall.resize(4 * kNExp, nullptr);
     for (cudaEvent_t& ev : ex.ev_stall) TRY(ck(cudaEventCreate(&ev)));
 

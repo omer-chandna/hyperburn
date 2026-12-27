@@ -684,8 +684,40 @@ static std::vector<uint8_t> random_quant(int code, int rows, int K, std::mt19937
     return buf;
 }
 
-// The grouped expert kernels against the per-expert ones, bitwise: T columns of 8 random experts out of 16 (columns
-// share experts), all of format `code`, a third of the pairs null. A null pair's outputs must keep what they held.
+// k_gemv_ll of one column.
+template <int code>
+static void one_gemv(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int rows, int K) {
+    const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+    q4x::k_gemv_ll<code, 1><<<(rows + per_block - 1) / per_block, 128>>>(W, xq, xd, y, rows, rows, K, 1);
+}
+
+// k_expert_tiles in tiles of up to C columns: uses u = 0 .. are of experts[u], in ascending order, and use at[u].
+template <int code, int R, int C, int part>
+static void expert_tiles(const std::vector<int>& experts, const std::vector<int>& at, const uint8_t* pool,
+                         size_t stride, size_t off0, size_t off1, const int8_t* xq, const float* xd, float* y0,
+                         float* y1, int rows, int K) {
+    std::vector<q4x::ExpertTile> tiles;
+    for (int u = 0; u < static_cast<int>(experts.size()); ++u) {
+        if (u == 0 || experts[u] != experts[u - 1] || tiles.back().n == C) {
+            tiles.push_back({pool + experts[u] * stride, u, 0});
+        }
+        ++tiles.back().n;
+    }
+    q4x::ExpertTile* dtiles = to_dev(tiles);
+    int* duses = to_dev(at);
+    const int per_block = akd::qgemm_ll_rows_per_block(K);
+    const dim3 grid(tiles.size(), (part == q4x::kGateUp ? 2 : 1) * ((rows + per_block - 1) / per_block));
+    q4x::k_expert_tiles<code, R, C, part><<<grid, akd::qgemm_ll_threads(R)>>>(dtiles, duses, off0, off1, xq, xd, y0, y1,
+                                                                             rows, K);
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+    CK(cudaFree(dtiles));
+    CK(cudaFree(duses));
+}
+
+// The grouped expert kernels and the tiles of wide passes against k_gemv_ll and k_swiglu_expert, bitwise: T columns of
+// 8 random experts out of 16 (columns share experts), all of format `code`, a third of the pairs null. A null pair's
+// outputs must keep what they held.
 template <int code>
 static void check_expert_group(const char* name, std::mt19937& rng) {
     const int n_pool = 16;
@@ -703,8 +735,7 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
     uint8_t* dpool = to_dev(pool);
     std::vector<const uint8_t*> bases;
     for (int x = 0; x < n_pool; ++x) bases.push_back(dpool + x * stride);
-    const uint8_t** dbases = to_dev(bases);
-    for (const int T : {1, 2, 7, 16}) {
+    for (const int T : {1, 2, 7, 16, 40}) {
         const int P = T * R::kNUsed;
         const std::vector<float> cur = randn(static_cast<size_t>(T) * R::kD, rng);
         float *dcur = to_dev(cur), *dcd = dev_n<float>(cur.size() / 32);
@@ -726,46 +757,81 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
             }
         }
 
-        // Per expert, as moe_block runs a prompt chunk. The intermediate columns are kept per pair as well.
+        // Pair by pair.
         const size_t nf = static_cast<size_t>(P) * q4x::kFf, ny = static_cast<size_t>(P) * R::kD;
-        std::vector<uint32_t> want_g(nf, 0xffffffffu), want_u(nf, 0xffffffffu), want_sd(nf / 32, 0xffffffffu);
-        std::vector<int8_t> want_sq(nf, -1);
-        float *dxgd = dev_n<float>(T * R::kD / 32), *deg = dev_n<float>(T * q4x::kFf),
-              *deu = dev_n<float>(T * q4x::kFf), *desd = dev_n<float>(T * q4x::kFf / 32),
-              *dedn = dev_n<float>(T * R::kD), *dwant = dev_n<float>(ny);
-        int8_t *dxgq = dev_n<int8_t>(T * R::kD), *desq = dev_n<int8_t>(T * q4x::kFf);
-        const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+        float *dwg = dev_n<float>(nf), *dwu = dev_n<float>(nf), *dwsd = dev_n<float>(nf / 32),
+              *dwant = dev_n<float>(ny);
+        int8_t* dwsq = dev_n<int8_t>(nf);
+        for (int p = 0; p < P; ++p) {
+            if (!ptrs[p]) continue;
+            const size_t c = static_cast<size_t>(p / R::kNUsed) * R::kD, f = static_cast<size_t>(p) * q4x::kFf;
+            one_gemv<code>(ptrs[p], dcq + c, dcd + c / 32, dwg + f, q4x::kFf, R::kD);
+            one_gemv<code>(ptrs[p] + ou, dcq + c, dcd + c / 32, dwu + f, q4x::kFf, R::kD);
+            q4x::k_swiglu_expert<<<q4x::kFf / 256, 256>>>(dwg + f, dwu + f, dwsq + f, dwsd + f / 32, q4x::kFf);
+            one_gemv<code>(ptrs[p] + od, dwsq + f, dwsd + f / 32, dwant + static_cast<size_t>(p) * R::kD, R::kD,
+                           q4x::kFf);
+        }
+        CK(cudaGetLastError());
+        const std::string what = std::string("expert group ") + name + " T " + std::to_string(T);
+        const auto same = [&](const std::string& of, const auto* got, const auto* want, size_t n) {
+            using Bits = std::conditional_t<sizeof(*got) == 4, uint32_t, int8_t>;
+            expect_bits(of, to_host(reinterpret_cast<const Bits*>(got), n).data(),
+                        to_host(reinterpret_cast<const Bits*>(want), n).data(), n);
+        };
+
+        // In tiles: the uses sorted by expert.
+        std::vector<int> at, of_expert;
         for (int x = 0; x < n_pool; ++x) {
-            std::vector<int> cols, slots;
             for (int p = 0; p < P; ++p) {
                 if (expert[p] != x) continue;
-                cols.push_back(p / R::kNUsed);
-                slots.push_back(p);
+                at.push_back(p);
+                of_expert.push_back(x);
             }
-            const int n = static_cast<int>(cols.size());
-            if (n == 0) continue;
-            int *dcols = to_dev(cols), *dslots = to_dev(slots);
-            const dim3 ff_grid(q4x::kFf / per_block, (n + 3) / 4), d_grid(R::kD / per_block, (n + 3) / 4);
-            q4x::k_gather_q8<<<n, 256>>>(dcq, dcd, dcols, dxgq, dxgd, R::kD);
-            q4x::k_gemv_ll_ind<code, 4><<<ff_grid, 128>>>(dbases, x, 0, dxgq, dxgd, deg, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_gemv_ll_ind<code, 4><<<ff_grid, 128>>>(dbases, x, ou, dxgq, dxgd, deu, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
-            q4x::k_gemv_ll_ind<code, 4><<<d_grid, 128>>>(dbases, x, od, desq, desd, dedn, R::kD, R::kD, q4x::kFf, n);
-            q4x::k_scatter<<<n, 256>>>(dedn, dslots, dwant);
-            CK(cudaGetLastError());
-            const std::vector<float> g = to_host(deg, n * q4x::kFf), u = to_host(deu, n * q4x::kFf);
-            const std::vector<int8_t> sq = to_host(desq, n * q4x::kFf);
-            const std::vector<float> sd = to_host(desd, n * q4x::kFf / 32);
-            for (int i = 0; i < n; ++i) {
-                const size_t from = static_cast<size_t>(i) * q4x::kFf, to = static_cast<size_t>(slots[i]) * q4x::kFf;
-                std::memcpy(&want_g[to], &g[from], q4x::kFf * sizeof(float));
-                std::memcpy(&want_u[to], &u[from], q4x::kFf * sizeof(float));
-                std::memcpy(&want_sq[to], &sq[from], q4x::kFf);
-                std::memcpy(&want_sd[to / 32], &sd[from / 32], q4x::kFf / 32 * sizeof(float));
-            }
-            CK(cudaFree(dcols));
-            CK(cudaFree(dslots));
         }
+        const auto check_tiles = [&](auto r, auto cols) {
+            constexpr int TR = decltype(r)::value, TC = decltype(cols)::value;
+            const int n = static_cast<int>(at.size());
+            const size_t mf = static_cast<size_t>(n) * q4x::kFf;
+            float *g = dev_n<float>(mf), *u = dev_n<float>(mf), *g1 = dev_n<float>(mf), *sd = dev_n<float>(mf / 32),
+                  *y = dev_n<float>(ny), *y1 = dev_n<float>(ny);
+            int8_t* sq = dev_n<int8_t>(mf);
+            expert_tiles<code, TR, TC, q4x::kGateUp>(of_expert, at, dpool, stride, 0, ou, dcq, dcd, g, u, q4x::kFf,
+                                                     R::kD);
+            expert_tiles<code, TR, TC, q4x::kOneIn>(of_expert, at, dpool, stride, ou, 0, dcq, dcd, g1, nullptr,
+                                                    q4x::kFf, R::kD);
+            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(g, u, sq, sd, q4x::kFf);
+            expert_tiles<code, TR, TC, q4x::kDown>(of_expert, at, dpool, stride, od, 0, sq, sd, y, nullptr, R::kD,
+                                                   q4x::kFf);
+            const std::string tile = what + " tile " + std::to_string(TR) + "x" + std::to_string(TC);
+            same(tile + " up alone", g1, u, mf);
+            same(tile + " ybuf", y, dwant, ny);
+
+            // As if the CPU had computed them: place i of its outputs is use at[n - 1 - i].
+            void* pinned = nullptr;
+            CK(cudaHostAlloc(&pinned, static_cast<size_t>(n) * R::kD * sizeof(float), cudaHostAllocDefault));
+            const std::vector<float> out = to_host(y, ny);
+            std::vector<int2> from(n);
+            for (int i = 0; i < n; ++i) {
+                from[i] = {i, at[n - 1 - i]};
+                std::memcpy(static_cast<float*>(pinned) + static_cast<size_t>(i) * R::kD,
+                            &out[static_cast<size_t>(from[i].y) * R::kD], R::kD * sizeof(float));
+            }
+            int2* dfrom = dev_n<int2>(n);
+            CK(cudaMemcpy(dfrom, from.data(), n * sizeof(int2), cudaMemcpyHostToDevice));
+            q4x::k_cpu_outputs<<<dim3(R::kD / 256, n), 256>>>(static_cast<const float*>(pinned), dfrom, y1);
+            CK(cudaGetLastError());
+            same(tile + " from the host", y1, dwant, ny);
+            CK(cudaFreeHost(pinned));
+            for (void* p : {static_cast<void*>(g), static_cast<void*>(u), static_cast<void*>(g1),
+                            static_cast<void*>(sd), static_cast<void*>(y), static_cast<void*>(y1),
+                            static_cast<void*>(sq), static_cast<void*>(dfrom)}) {
+                CK(cudaFree(p));
+            }
+        };
+        using std::integral_constant;
+        check_tiles(integral_constant<int, 2>{}, integral_constant<int, 4>{});
+        check_tiles(integral_constant<int, 8>{}, integral_constant<int, 8>{});
+        check_tiles(integral_constant<int, 8>{}, integral_constant<int, 16>{});
 
         // Grouped.
         const uint8_t** dptrs = to_dev(ptrs);
@@ -780,24 +846,20 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
         q4x::k_expert_gemv_group<code, 1><<<q4x::expert_group_grid(code, 1, R::kD, P), q4x::kExpertGroupThreads>>>(
             dptrs, od, 0, 1, dgsq, dgsd, dgot, nullptr, R::kD, q4x::kFf);
         CK(cudaGetLastError());
-        const std::string what = std::string("expert group ") + name + " T " + std::to_string(T);
-        const auto bits = [](const float* d) { return reinterpret_cast<const uint32_t*>(d); };
-        expect_bits(what + " gate", to_host(bits(dgg), nf).data(), want_g.data(), nf);
-        expect_bits(what + " up", to_host(bits(dgu), nf).data(), want_u.data(), nf);
-        expect_bits(what + " gate alone", to_host(bits(dg1), nf).data(), want_g.data(), nf);
-        expect_bits(what + " activation values", to_host(dgsq, nf).data(), want_sq.data(), nf);
-        expect_bits(what + " activation scales", to_host(bits(dgsd), nf / 32).data(), want_sd.data(), nf / 32);
-        expect_bits(what + " ybuf", to_host(bits(dgot), ny).data(), to_host(bits(dwant), ny).data(), ny);
+        same(what + " gate", dgg, dwg, nf);
+        same(what + " up", dgu, dwu, nf);
+        same(what + " gate alone", dg1, dwg, nf);
+        same(what + " activation values", dgsq, dwsq, nf);
+        same(what + " activation scales", dgsd, dwsd, nf / 32);
+        same(what + " ybuf", dgot, dwant, ny);
         for (void* p : {static_cast<void*>(dcur), static_cast<void*>(dcd), static_cast<void*>(dcq),
-                        static_cast<void*>(dxgd), static_cast<void*>(deg), static_cast<void*>(deu),
-                        static_cast<void*>(desd), static_cast<void*>(dedn), static_cast<void*>(dwant),
-                        static_cast<void*>(dxgq), static_cast<void*>(desq), static_cast<void*>(dptrs),
+                        static_cast<void*>(dwg), static_cast<void*>(dwu), static_cast<void*>(dwsd),
+                        static_cast<void*>(dwsq), static_cast<void*>(dwant), static_cast<void*>(dptrs),
                         static_cast<void*>(dgg), static_cast<void*>(dgu), static_cast<void*>(dg1),
                         static_cast<void*>(dgsd), static_cast<void*>(dgot), static_cast<void*>(dgsq)}) {
             CK(cudaFree(p));
         }
     }
-    CK(cudaFree(dbases));
     CK(cudaFree(dpool));
 }
 
@@ -1117,8 +1179,8 @@ static void check_moe(std::mt19937& rng) {
             CK(cudaFree(p));
         }
     }
-    // End-to-end MoE layer (router F32 GEMV + k_router + grouped k_gather_q8 + k_gemv_ll_ind through GPU
-    // indirection table + k_swiglu_expert + k_scatter + shared expert + k_moe_reduce) vs scalar CPU reference, bitwise.
+    // End-to-end MoE layer (router F32 GEMV + k_router + k_expert_tiles + k_swiglu_expert + shared expert +
+    // k_moe_reduce) vs scalar CPU reference, bitwise.
     {
         const int M = 3;
         const std::vector<float> cur = randn(static_cast<size_t>(M) * R::kD, rng, 1.f);
@@ -1165,44 +1227,20 @@ static void check_moe(std::mt19937& rng) {
                                                                         M);
         q4x::k_swiglu<<<dim3(q4x::kFf / 256, M), 256>>>(dgs, dus, dswq, dswd, q4x::kFf);
         q4x::k_gemv_ll<akd::kQtQ8_0, 4><<<dim3(R::kD / 4, 1), 128>>>(dshd, dswq, dswd, dsh, R::kD, R::kD, q4x::kFf, M);
-        // Routed experts via GPU indirection table.
-        std::vector<int> used;
-        std::vector<int> h_idx(2 * M * R::kNUsed);
-        std::vector<int> count(R::kNExp, 0), start(R::kNExp + 1, 0), fill(R::kNExp, 0);
-        for (int ex : ids) ++count[ex];
-        for (int x = 0; x < R::kNExp; ++x) start[x + 1] = start[x] + count[x];
-        for (int i = 0; i < M * R::kNUsed; ++i) {
-            const int ex = ids[i];
-            const int at = start[ex] + fill[ex]++;
-            h_idx[at] = i / R::kNUsed;
-            h_idx[M * R::kNUsed + at] = i;
-        }
-        std::vector<const uint8_t*> h_ptrs;
-        for (int x = 0; x < R::kNExp; ++x) {
-            if (count[x]) {
-                used.push_back(x);
-                h_ptrs.push_back(dpool + (x % n_pool) * slot_sz);
-            }
-        }
-        int* didx = to_dev(h_idx);
-        const uint8_t** dptrs = to_dev(h_ptrs);
-        float *dybuf = dev_n<float>(M * R::kNUsed * R::kD), *dxgd = dev_n<float>(M * R::kD / 32),
-              *deg = dev_n<float>(M * q4x::kFf), *deu = dev_n<float>(M * q4x::kFf),
-              *desd = dev_n<float>(M * q4x::kFf / 32), *dedn = dev_n<float>(M * R::kD), *dout = dev_n<float>(M * R::kD);
-        int8_t *dxgq = dev_n<int8_t>(M * R::kD), *desq = dev_n<int8_t>(M * q4x::kFf);
-        for (size_t j = 0; j < used.size(); ++j) {
-            const int x = used[j];
-            const int n = count[x];
-            q4x::k_gather_q8<<<n, 256>>>(dcq, dcd, didx + start[x], dxgq, dxgd, R::kD);
-            q4x::k_gemv_ll_ind<akd::kQtIQ4_XS, 4><<<dim3(q4x::kFf / 8, 1), 128>>>(
-                dptrs, static_cast<int>(j), 0, dxgq, dxgd, deg, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_gemv_ll_ind<akd::kQtIQ4_XS, 4><<<dim3(q4x::kFf / 8, 1), 128>>>(
-                dptrs, static_cast<int>(j), sg_sz, dxgq, dxgd, deu, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
-            q4x::k_gemv_ll_ind<akd::kQtQ5_K, 4><<<dim3(R::kD / 8, 1), 128>>>(
-                dptrs, static_cast<int>(j), 2 * sg_sz, desq, desd, dedn, R::kD, R::kD, q4x::kFf, n);
-            q4x::k_scatter<<<n, 256>>>(dedn, didx + M * R::kNUsed + start[x], dybuf);
-        }
+        // Routed experts in tiles: the uses sorted by expert.
+        const int P = M * R::kNUsed;
+        std::vector<int> at(P), of_expert(P);
+        for (int i = 0; i < P; ++i) at[i] = i;
+        std::stable_sort(at.begin(), at.end(), [&](int a, int b) { return ids[a] % n_pool < ids[b] % n_pool; });
+        for (int i = 0; i < P; ++i) of_expert[i] = ids[at[i]] % n_pool;
+        float *dybuf = dev_n<float>(P * R::kD), *deg = dev_n<float>(P * q4x::kFf), *deu = dev_n<float>(P * q4x::kFf),
+              *desd = dev_n<float>(P * q4x::kFf / 32), *dout = dev_n<float>(M * R::kD);
+        int8_t* desq = dev_n<int8_t>(P * q4x::kFf);
+        expert_tiles<akd::kQtIQ4_XS, 8, 8, q4x::kGateUp>(of_expert, at, dpool, slot_sz, 0, sg_sz, dcq, dcd, deg, deu,
+                                                         q4x::kFf, R::kD);
+        q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, P), 256>>>(deg, deu, desq, desd, q4x::kFf);
+        expert_tiles<akd::kQtQ5_K, 8, 8, q4x::kDown>(of_expert, at, dpool, slot_sz, 2 * sg_sz, 0, desq, desd, dybuf,
+                                                     nullptr, R::kD, q4x::kFf);
         q4x::k_moe_reduce<<<dim3(R::kD / 256, M), 256>>>(dybuf, dwts, dsh, dsg, dout);
         CK(cudaGetLastError());
         const std::vector<float> got = to_host(dout, M * R::kD);
@@ -1266,10 +1304,8 @@ static void check_moe(std::mt19937& rng) {
                         static_cast<void*>(dgs), static_cast<void*>(dus), static_cast<void*>(dswd),
                         static_cast<void*>(dsh), static_cast<void*>(dswq), static_cast<void*>(dshg),
                         static_cast<void*>(dshu), static_cast<void*>(dshd), static_cast<void*>(dpool),
-                        static_cast<void*>(didx), static_cast<void*>(dptrs), static_cast<void*>(dybuf),
-                        static_cast<void*>(dxgd), static_cast<void*>(deg), static_cast<void*>(deu),
-                        static_cast<void*>(desd), static_cast<void*>(dedn), static_cast<void*>(dout),
-                        static_cast<void*>(dxgq), static_cast<void*>(desq)}) {
+                        static_cast<void*>(dybuf), static_cast<void*>(deg), static_cast<void*>(deu),
+                        static_cast<void*>(desd), static_cast<void*>(dout), static_cast<void*>(desq)}) {
             CK(cudaFree(p));
         }
     }
@@ -1617,7 +1653,6 @@ static void check_gemm_tile(const std::string& what, const uint8_t* W, int max_r
     constexpr bool is_float = code == akd::kQtF32 || code == akd::kQtBF16;
     unsigned bad = 0;
     size_t values = 0;
-    const uint8_t** ptrs = to_dev(std::vector<const uint8_t*>{nullptr, W - 64});
     for (const int rows : {1, 7, 16, max_rows}) {
         for (const int ncols : {1, 2, 3, 7, 8, 9, 31, kGemmMaxCols}) {
             const int stride = rows + 3;
@@ -1642,10 +1677,6 @@ static void check_gemm_tile(const std::string& what, const uint8_t* W, int max_r
                     W, b.xq, b.xd, b.want, stride, rows, K, ncols);
                 akd::k_qgemm_ll<code, R, C><<<grid, threads>>>(W, b.xq, b.xd, b.y, stride, rows, K, ncols);
                 compare();
-                CK(cudaMemset(b.y, 0xff, n * sizeof(float)));
-                akd::k_qgemm_ll_ind<code, R, C><<<grid, threads>>>(ptrs, 1, 64, b.xq, b.xd, b.y, stride, rows, K,
-                                                                   ncols);
-                compare();
             }
             CK(cudaGetLastError());
         }
@@ -1653,7 +1684,6 @@ static void check_gemm_tile(const std::string& what, const uint8_t* W, int max_r
     CK(cudaDeviceSynchronize());
     CK(cudaMemcpy(&bad, b.count, sizeof(bad), cudaMemcpyDeviceToHost));
     CK(cudaMemset(b.count, 0, sizeof(bad)));
-    CK(cudaFree(ptrs));
     const std::string line = what + " K " + std::to_string(K) + " tile " + std::to_string(R) + "x" + std::to_string(C);
     std::printf("%-52s %8zu values, bitwise: %u mismatches\n", line.c_str(), values, bad);
     g_bad += bad;

@@ -358,10 +358,13 @@ __host__ inline dim3 qgemm_ll_grid(int C, int rows, int K, int ncols) {
     return dim3((ncols + C - 1) / C, (rows + per_block - 1) / per_block);
 }
 
-// One block of the grid: its rows, and columns [C * blockIdx.x, + C), where x begins.
-template <int code, int R, int C>
-__device__ __forceinline__ void qgemm_ll_block(const uint8_t* W, const typename QgTile<code>::Act& x, float* y,
-                                               int ystride, int rows, int K, int ncols) {
+// One block: rows [block_row, + qgemm_ll_rows_per_block(K)) on the first n of a tile's C columns. Column c begins
+// col[c] values after x, and its results go to y[out(c) + row]. The columns from n on repeat an earlier one: what they
+// give is not stored.
+template <int code, int R, int C, class Out>
+__device__ __forceinline__ void qgemm_ll_tile(const uint8_t* W, const typename QgTile<code>::Act& x,
+                                              const int (&col)[C], int n, float* y, const Out& out, int block_row,
+                                              int rows, int K) {
     using F = QgTile<code>;
     constexpr int L = F::kLanes;
     constexpr int RL = R / (32 / L);  // rows per lane
@@ -369,20 +372,12 @@ __device__ __forceinline__ void qgemm_ll_block(const uint8_t* W, const typename 
     static_assert(R <= 16 && RL >= 1 && RL <= L && (R & (R - 1)) == 0 && (C & (C - 1)) == 0, "tile sizes");
     const int lane = threadIdx.x & 31;
     const int sub = lane & (L - 1);
-    const int c0 = blockIdx.x * C;
-    const int per_block = qgemm_ll_rows_per_block(K);
-    const int block_row = blockIdx.y * per_block;
-    const int block_end = min(rows, block_row + per_block);
-    if (block_row >= rows || c0 >= ncols) return;
+    const int block_end = min(rows, block_row + qgemm_ll_rows_per_block(K));
     const size_t row_bytes = qt_bytes(code, static_cast<size_t>(K));
     const int row_mix = F::kMixRows ? sub / (L / RL) : 0;
-    // Rows and columns past the last one repeat it; what they give is not stored.
-    int col[C];
-#pragma unroll
-    for (int c = 0; c < C; ++c) col[c] = min(c, ncols - c0 - 1) * K;
     for (int tile = block_row + (threadIdx.x >> 5) * R; tile < block_end; tile += 16) {
         const int row0 = tile + lane / L * RL;
-        const uint8_t* row[RL];  // of acc[r * C ..]: see qg_tile_sum
+        const uint8_t* row[RL];  // of acc[r * C ..]: see qg_tile_sum. Rows past the last one repeat it
 #pragma unroll
         for (int r = 0; r < RL; ++r) {
             row[r] = W + static_cast<size_t>(min(row0 + (r ^ row_mix), rows - 1)) * row_bytes;
@@ -409,11 +404,25 @@ __device__ __forceinline__ void qgemm_ll_block(const uint8_t* W, const typename 
 #pragma unroll
             for (int i = 0; i < per_lane; ++i) {
                 const int k = sub / same * per_lane + i;
-                const int r = row0 + k / C, c = c0 + k % C;
-                if (r < rows && c < ncols) y[static_cast<size_t>(c) * ystride + r] = acc[i];
+                const int r = row0 + k / C, c = k % C;
+                if (r < rows && c < n) y[out(c) + r] = acc[i];
             }
         }
     }
+}
+
+// One block of the grid: its rows, and columns [C * blockIdx.x, + C), where x begins.
+template <int code, int R, int C>
+__device__ __forceinline__ void qgemm_ll_block(const uint8_t* W, const typename QgTile<code>::Act& x, float* y,
+                                               int ystride, int rows, int K, int ncols) {
+    const int c0 = blockIdx.x * C;
+    const int block_row = blockIdx.y * qgemm_ll_rows_per_block(K);
+    if (block_row >= rows || c0 >= ncols) return;
+    int col[C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) col[c] = min(c, ncols - c0 - 1) * K;
+    qgemm_ll_tile<code, R, C>(
+        W, x, col, ncols - c0, y, [=](int c) { return static_cast<size_t>(c0 + c) * ystride; }, block_row, rows, K);
 }
 
 // q8_1 columns: the arguments and the values of k_qgemv_ll<code, NC>. Weights aligned as there, but Q8_0 and Q6_K to 4
@@ -423,15 +432,6 @@ __global__ void __launch_bounds__(qgemm_ll_threads(R))
     k_qgemm_ll(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int ystride, int rows, int K, int ncols) {
     const size_t c0 = static_cast<size_t>(blockIdx.x) * C;
     qgemm_ll_block<code, R, C>(W, {xq + c0 * K, xd + c0 * (K >> 5)}, y, ystride, rows, K, ncols);
-}
-
-// The same with the weights at ptrs[slot_idx] + mat_off.
-template <int code, int R, int C>
-__global__ void __launch_bounds__(qgemm_ll_threads(R))
-    k_qgemm_ll_ind(const uint8_t* const* ptrs, int slot_idx, size_t mat_off, const int8_t* xq, const float* xd,
-                   float* y, int ystride, int rows, int K, int ncols) {
-    const size_t c0 = static_cast<size_t>(blockIdx.x) * C;
-    qgemm_ll_block<code, R, C>(ptrs[slot_idx] + mat_off, {xq + c0 * K, xd + c0 * (K >> 5)}, y, ystride, rows, K, ncols);
 }
 
 // f32 columns and F32 or BF16 weights: the arguments and the values of k_fgemv<code, NC>. Launched as k_qgemm_ll.

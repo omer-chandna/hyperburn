@@ -26,6 +26,7 @@
 
 #include "dequant.cuh"
 #include "expert_act.h"
+#include "qgemm_ll.cuh"
 #include "qgemv.cuh"
 #include "qtypes.h"
 
@@ -63,6 +64,13 @@ constexpr int kIdxPool = 4;         // attention.compress_ratios on attention la
 constexpr int kIdxTopK = 2048;      // attention.indexer.top_k
 constexpr int kIdxTopBlocks = kIdxTopK / kIdxPool;  // 512 selected blocks
 constexpr int kIdxBatch = 64;       // sparse columns scored per scratch slice
+
+// Uses [first, first + n) of a launch are of one expert, whose weights are at w. In a named namespace, as every type
+// that a kernel takes: the stubs of the kernels name it.
+struct ExpertTile {
+    const uint8_t* w;
+    int first, n;
+};
 
 // ---- ggml-cuda's elementwise forms (unary.cu:48-94, unary.cuh:98). Under -use_fast_math: sigmoid is
 // rcp.approx(1 + ex2.approx(-x log2 e)), silu div.approx(x, 1 + ex2.approx(...)).
@@ -978,24 +986,6 @@ __global__ void __launch_bounds__(256) k_moe_reduce(const float* ybuf, const flo
     out[c * kD + i] = moe_sum(y, w + c * kNUsed, sh[c * kD + i], sg[c]);
 }
 
-// Gathers the q8_1 activation columns cols[0..n) of K values (xd: K / 32 per column) into consecutive columns.
-// grid n, 256 threads.
-__global__ void __launch_bounds__(256) k_gather_q8(const int8_t* xq, const float* xd, const int* cols, int8_t* oq,
-                                                   float* od, int K) {
-    const size_t src = cols[blockIdx.x];
-    const size_t dst = blockIdx.x;
-    for (int i = threadIdx.x * 4; i < K; i += blockDim.x * 4) {
-        *reinterpret_cast<int*>(oq + dst * K + i) = *reinterpret_cast<const int*>(xq + src * K + i);
-    }
-    for (int i = threadIdx.x; i < K / 32; i += blockDim.x) od[dst * (K / 32) + i] = xd[src * (K / 32) + i];
-}
-
-// Scatters consecutive d-value columns y[0..n) to ybuf + slot[i] * d. grid n, 256 threads.
-__global__ void __launch_bounds__(256) k_scatter(const float* y, const int* slot, float* ybuf) {
-    const size_t dst = slot[blockIdx.x];
-    for (int i = threadIdx.x; i < kD; i += blockDim.x) ybuf[dst * kD + i] = y[static_cast<size_t>(blockIdx.x) * kD + i];
-}
-
 // ---- PLE (facts §3.6, qwen4exp.cpp:1540-1647).
 // Dequantizes 16 rows per column (IQ4_NL in Q4_K_M, Q8_0 in Q6_K) into e [T][2048].
 // grid (kPleHeads, T), 128 threads.
@@ -1143,22 +1133,6 @@ __global__ void __launch_bounds__(128) k_gemv_ll(const uint8_t* W, const int8_t*
                                     K, min(NC, ncols - c0));
 }
 
-// Same GEMV reading the expert's base address from the GPU indirection table `ptrs[slot_idx] + mat_off`.
-template <int code, int NC>
-__global__ void __launch_bounds__(128) k_gemv_ll_ind(const uint8_t* const* ptrs, int slot_idx, size_t mat_off,
-                                                     const int8_t* xq, const float* xd, float* y, int ystride, int rows,
-                                                     int K, int ncols) {
-    const int c0 = blockIdx.y * NC;
-    const int per_block = (blockDim.x >> 5) * akd::qgemv_ll_rows_per_warp(code);
-    const int row0 = blockIdx.x * per_block;
-    if (row0 >= rows || c0 >= ncols) return;
-    const uint8_t* W = ptrs[slot_idx] + mat_off;
-    akd::qgemv_ll_rows_mc<code, NC>(W + static_cast<size_t>(row0) * akd::qt_bytes(code, static_cast<size_t>(K)),
-                                    xq + static_cast<size_t>(c0) * K, xd + static_cast<size_t>(c0) * (K >> 5),
-                                    y + static_cast<size_t>(c0) * ystride + row0, ystride, min(per_block, rows - row0),
-                                    K, min(NC, ncols - c0));
-}
-
 // ---- Grouped expert kernels: one launch for all pairs of a layer, in passes of few columns. Pair p = column * 8 + k
 // is the k-th expert of a column. ptrs[p] is that expert's weights, read when the kernel runs: the table may be filled
 // after the launches are queued, but must stay as it is until the last of them has finished. Null skips the pair: its
@@ -1195,7 +1169,7 @@ __device__ __forceinline__ void expert_group_block(const uint8_t* expert, int bx
 
 // N matrices of every pair's expert, matrix m at ptrs[p] + off_m, each times the q8_1 column p / pairs_per_x of xq, xd
 // (8: the pair's token column; 1: a column of its own). Writes y_m[p * rows + row], with the row arithmetic of
-// k_gemv_ll_ind. off1 and y1 are unused if N is 1. grid expert_group_grid(code, N, rows, pairs).
+// k_gemv_ll. off1 and y1 are unused if N is 1. grid expert_group_grid(code, N, rows, pairs).
 template <int code, int N>
 __global__ void __launch_bounds__(kExpertGroupThreads)
     k_expert_gemv_group(const uint8_t* const* ptrs, size_t off0, size_t off1, int pairs_per_x, const int8_t* xq,
@@ -1212,6 +1186,60 @@ __global__ void __launch_bounds__(256)
     if (!ptrs[blockIdx.y]) return;
     const size_t b0 = static_cast<size_t>(blockIdx.y) * kFf + blockIdx.x * 256;
     swiglu_expert_block(gate + b0, up + b0, yq + b0, yd + b0 / 32);
+}
+
+// ---- The experts of a wide pass (qwen4exp_wide.cuh): one launch for all uses of a block's experts, in tiles of
+// columns of one expert (qgemm_ll.cuh).
+
+// What of an expert a launch computes.
+enum ExpertPart {
+    kGateUp,  // gate and up, when they have one format
+    kOneIn,   // gate or up
+    kDown,
+};
+
+// uses[u] is a use of an expert: column * 8 + k, its k-th choice. A tile computes uses[first .. first + n). In kGateUp
+// and kOneIn, a use's input is its column of xq, xd, and its output goes to y[u * rows]. In kDown, its input is column
+// u and its output goes to y[uses[u] * rows]. Matrix m of an expert lies at w + off_m; off1 and y1 are for kGateUp's
+// up. The values are those of k_gemv_ll. grid (tiles, matrices * blocks of qgemm_ll_rows_per_block(K) rows),
+// qgemm_ll_threads(R) threads.
+template <int code, int R, int C, int part>
+__global__ void __launch_bounds__(akd::qgemm_ll_threads(R))
+    k_expert_tiles(const ExpertTile* tiles, const int* uses, size_t off0, size_t off1, const int8_t* xq,
+                   const float* xd, float* y0, float* y1, int rows, int K) {
+    const ExpertTile tile = tiles[blockIdx.x];
+    const int per_block = akd::qgemm_ll_rows_per_block(K);
+    const int blocks = (rows + per_block - 1) / per_block;
+    const bool second = part == kGateUp && static_cast<int>(blockIdx.y) >= blocks;
+    int col[C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const int u = tile.first + min(c, tile.n - 1);
+        col[c] = (part == kDown ? u : uses[u] / kNUsed) * K;
+    }
+    akd::qgemm_ll_tile<code, R, C>(
+        tile.w + (second ? off1 : off0), {xq, xd}, col, tile.n, second ? y1 : y0,
+        [=](int c) {
+            const int u = tile.first + c;
+            return static_cast<size_t>(part == kDown ? uses[u] : u) * rows;
+        },
+        (static_cast<int>(blockIdx.y) - (second ? blocks : 0)) * per_block, rows, K);
+}
+
+// Copies n words between VRAM and pinned memory. For what the compute stream needs at once: a copy command would queue
+// behind the experts' copies, which take milliseconds. grid (n + 255) / 256, 256 threads.
+__global__ void __launch_bounds__(256) k_move_words(const int* from, int* to, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) to[i] = static_cast<const volatile int*>(from)[i];
+}
+
+// Takes outputs the CPU computed: place from[i].x of `out`, in host memory, is use from[i].y. grid (kD / 256, n), 256
+// threads.
+__global__ void __launch_bounds__(256) k_cpu_outputs(const float* out, const int2* from, float* ybuf) {
+    const int2 at = from[blockIdx.y];
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const volatile float* from_host = out + static_cast<size_t>(at.x) * kD;
+    ybuf[static_cast<size_t>(at.y) * kD + i] = from_host[i];
 }
 
 template <int code, int NC>

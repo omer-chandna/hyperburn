@@ -94,18 +94,26 @@ of `gemv`. The pool groups the jobs of one expert. Aim: 8 µs per use or less at
 
 ### 4.3 Reading prompts: one walk over the experts
 
-A prompt pass covers up to `pf_cols` columns, now up to 8,192. It goes layer by layer:
-- The operations before the experts run in blocks of `pf_block` columns (1,024) through the same scratch buffers. Only the
-  residual (32 KB per column) is kept for all columns.
-- The router runs for all columns first. Then the layer's experts are split:
-  - **in VRAM:** computed there. Prompt passes never evict from the VRAM cache;
-  - **missing, many uses:** copied into a ring of slots of its own, shared by all blocks of the pass;
-  - **missing, few uses:** computed on the CPU while the GPU works, one output of 8 KB per use sent back.
-  The split makes the two finish together, from the measured cost of a copy and of a use (**my call:** measured at create and
-  refined by an average while running).
-- Copies for the next layer start early for the experts used most so far, if that is measured faster.
+A pass of more than 16 columns reads up to `pf_cols` of them (8,192). It goes layer by layer, in blocks of up to
+`pf_block` columns (1,024) that share their scratch buffers, two blocks at least from 256 columns on. A layer has two
+parts for each block: its trunk, up to the router, and its experts. The residual, the experts' inputs and the router's
+results (about 35 KB per column) are kept for all columns.
+- **Order.** The GPU computes the next layer's trunk of a block right after the block's experts. So while it is at the
+  later blocks, the host already knows what the first ones chose.
+- **Split** (`pf_split` 1). An expert in VRAM is computed there. Of the missing ones the link takes the most used and
+  the CPU the least used, both from the first router of a layer on. What is left after the last router is divided so
+  that both finish together, from the time of a copy (measured at create) and of the CPU (an average while running). An
+  output of the CPU is 8 KB. `pf_split` 0 copies all, 2 computes all missing ones on the CPU, for tests.
+- **Slots.** There is no ring of its own. Copies go through the 256 slots of the VRAM cache that are worth least,
+  reckoned again after each layer. An expert's worth is its count as if the prompt had been decoded token by token, plus
+  its share of the whole prompt. So the cache is of more use to decoding after a prompt than before it.
+- **Copy engine.** It takes commands in the order they were queued, whatever their stream. A queued copy that waits for
+  a kernel holds up all experts behind it. So the router's results and the CPU's inputs and outputs go by kernels that
+  access pinned memory.
 - The sum of a column's 8 experts keeps its order, so the bits do not change.
-Follow-ups of up to about 750 tokens go the same way: at 150 columns nearly all missing experts are cheap for the CPU.
+
+Tried and slower: copies for the next layer before its router has run, four or more blocks for a short prompt, and
+hybrid passes of 16 columns for prompts of 48 columns or more (up to 32 there is no difference).
 
 ### 4.4 Saved state
 

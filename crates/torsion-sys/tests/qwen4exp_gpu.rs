@@ -1296,8 +1296,10 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
     let long = &task.prompt_tokens;
     let short = &long[..12];
     let late = Duration::from_millis(1500);
-    // A wide pass, then one of 5 columns.
-    let set = tunables(&desc, &[("pf_cols", long.len() as i32 - 5)]);
+    // A wide pass, then one of 5 columns. Wide ones leave the CPU alone: what it computes tells a narrow pass that
+    // did not give up.
+    let two_passes = ("pf_cols", long.len() as i32 - 5);
+    let set = tunables(&desc, &[two_passes, ("pf_split", 0)]);
     let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
     pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
     let io = FailingIo::open(&pl.files);
@@ -1353,6 +1355,14 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
             assert_eq!(next[0], task.greedy_tokens[1]);
         }
     }
+
+    // By default wide passes compute on the CPU as well. They have no limit either.
+    eng.set_tunables(&tunables(&desc, &[two_passes]))
+        .expect("pf_split 1");
+    io.delay_experts(late);
+    let before = eng.expert_stats().unwrap().cpu_uses;
+    assert_eq!(prefill_sha(&mut eng, long), pinned_sha("implement"));
+    assert!(eng.expert_stats().unwrap().cpu_uses > before);
 
     // A prompt that continues a sequence cannot start over: the state it began with is gone.
     eng.set_tunables(&set).expect("cold caches");
@@ -1999,26 +2009,50 @@ fn qwen4exp_set_tunables_forgets_what_ran_before() {
     let rf = load_reference_file();
     let task = |name: &str| rf.tasks.iter().find(|t| t.name == name).unwrap();
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
-    // Without background copies and predictions, nothing depends on timing.
-    let set = [("promote_max", 0), ("lookahead", 0)];
-    let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
-    let traffic = |eng: &mut NativeEngine, name: &str| {
-        let a = eng.expert_stats().unwrap();
-        decode_trace(eng, task(name));
-        let b = eng.expert_stats().unwrap();
-        let hits: Vec<u64> = (0..3).map(|t| b.hits[t] - a.hits[t]).collect();
-        (hits, b.direct_reads - a.direct_reads)
-    };
-    let first = traffic(&mut eng, "implement");
-    let again = traffic(&mut eng, "implement");
-    assert_ne!(first, again, "the RAM tier has learned the prompt");
-    traffic(&mut eng, "refactor");
-    let read = eng.expert_stats().unwrap().bytes_in;
-    eng.set_tunables(&tunables(&desc, &set)).unwrap();
-    assert_eq!(eng.expert_stats().unwrap().bytes_in, read);
-    let e = eng.forward(&[1], 1).expect_err("no sequence is left");
-    assert_eq!(e.status, Status::Invalid, "{e}");
-    assert_eq!(traffic(&mut eng, "implement"), first);
+    // Without background copies and predictions, nothing in narrow passes depends on timing. Wide ones split the
+    // experts by measured times: fresh engines differ by 0.2% of all uses, and reading the prompt again by 35%.
+    let narrow = ("pf_cols", 16);
+    for (what, setting, exact) in [
+        ("narrow, copied", [narrow, ("expert_compute", 0)], true),
+        ("narrow", [narrow, ("expert_compute", 1)], true),
+        ("wide", [("pf_split", 1), ("expert_compute", 1)], false),
+    ] {
+        let set = [&[("promote_max", 0), ("lookahead", 0)], &setting[..]].concat();
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+        let traffic = |eng: &mut NativeEngine, name: &str| {
+            let a = eng.expert_stats().unwrap();
+            decode_trace(eng, task(name));
+            let b = eng.expert_stats().unwrap();
+            let hits: Vec<u64> = (0..3).map(|t| b.hits[t] - a.hits[t]).collect();
+            (hits, b.direct_reads - a.direct_reads)
+        };
+        let same = |a: &(Vec<u64>, u64), b: &(Vec<u64>, u64)| {
+            let uses: u64 = a.0.iter().sum();
+            let near =
+                a.0.iter()
+                    .zip(&b.0)
+                    .all(|(a, b)| a.abs_diff(*b) <= uses / 100);
+            if exact { a == b } else { near }
+        };
+        let first = traffic(&mut eng, "implement");
+        let again = traffic(&mut eng, "implement");
+        assert!(
+            !same(&first, &again),
+            "{what}: the caches have learned the prompt"
+        );
+        traffic(&mut eng, "refactor");
+        let read = eng.expert_stats().unwrap().bytes_in;
+        eng.set_tunables(&tunables(&desc, &set)).unwrap();
+        assert_eq!(eng.expert_stats().unwrap().bytes_in, read);
+        let e = eng.forward(&[1], 1).expect_err("no sequence is left");
+        assert_eq!(e.status, Status::Invalid, "{e}");
+        let reset = traffic(&mut eng, "implement");
+        eprintln!("{what}: {first:?} first, {again:?} again, {reset:?} after set_tunables");
+        assert!(
+            same(&first, &reset),
+            "{what}: {first:?} first, {reset:?} after"
+        );
+    }
 }
 
 /// If the experts of the RAM or the VRAM tier cannot be read again, `set_tunables` fails with no read left
@@ -2246,6 +2280,7 @@ fn qwen4exp_expert_stats_add_up() {
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(2 << 30));
     let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
     let pf = eng.prefill(prompt, 0, &[], false).expect("prefill");
+    let after_prompt = eng.expert_stats().expect("expert_stats");
     let next = eng.forward(&[pf.first], prompt.len()).expect("forward 1");
     let _ = eng
         .forward(&[next[0]], prompt.len() + 1)
@@ -2275,9 +2310,16 @@ fn qwen4exp_expert_stats_add_up() {
     assert!(stats.hits[2] > 0, "expected FILE tier hits: {stats:?}");
     assert!(stats.bytes_in[1] > 0 && stats.bytes_in[2] > 0);
     assert!(stats.stall_ms > 0.0);
-    // The two decode steps computed their misses on the CPU, the prompt's were copied.
-    assert!(stats.cpu_uses > 0 && stats.cpu_ms > 0.0, "{stats:?}");
-    assert!(stats.cpu_uses <= 2 * 8 * 40, "{stats:?}");
+    // The prompt copied some of its misses and computed others on the CPU, the two decode steps computed theirs.
+    let on_cpu = after_prompt.cpu_uses;
+    assert!(on_cpu > 0 && on_cpu < 8 * 40 * prompt.len() as u64);
+    assert!(after_prompt.bytes_in[1] > 0, "{after_prompt:?}");
+    let decoding = stats.cpu_uses - on_cpu;
+    assert!(
+        decoding > 0 && stats.cpu_ms > after_prompt.cpu_ms,
+        "{stats:?}"
+    );
+    assert!(decoding <= 2 * 8 * 40, "{stats:?}");
     assert!(stats.promoted <= 2 * 64, "{stats:?}");
 }
 
@@ -2411,6 +2453,138 @@ fn qwen4exp_long_prefill_is_chunk_independent() {
             sha, &shas[0].1,
             "write tests prefill logits at pf_cols={pf_cols} differ from pf_cols={}",
             shas[0].0
+        );
+    }
+}
+
+/// SHA-256 of the prefill logits of the first n tokens of all reference prompts, one after the other, as
+/// the engine gave them when a prompt was read in passes that copied every missing expert.
+#[cfg(feature = "cuda")]
+const PROMPT_SHAS: [(usize, &str); 4] = [
+    (
+        17,
+        "dc822b4b976b1ea8949bd70a9dbc2767bb32a2c3b8cdf3b057a09484a1082496",
+    ),
+    (
+        96,
+        "395019d15c50ec8f852346da92e1d6a4fa1bd925c97999f9fb692a84d3251f40",
+    ),
+    (
+        1000,
+        "4bff44687ff45ec452b6677f83b4b81245380e1bc2cbea0ca3a039b9cafd7606",
+    ),
+    (
+        5000,
+        "9337b39bb65655520a30f6ec33e21a48b2974333ed844511ad69f6bda87c5be5",
+    ),
+];
+
+#[cfg(feature = "cuda")]
+fn all_prompts() -> Vec<i32> {
+    load_reference()
+        .into_iter()
+        .flat_map(|t| t.prompt_tokens)
+        .collect()
+}
+
+/// How a prompt is cut into passes and blocks, and where its experts are computed, changes no bit.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prompt_passes_do_not_depend_on_their_shape() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    for (pf_cols, pf_block) in [(64, 64), (1024, 64), (1024, 1024), (4096, 64), (4096, 1024)] {
+        let shape = [("pf_cols", pf_cols), ("pf_block", pf_block)];
+        let pl = planned_placement(&desc, 8192, &shape, None);
+        let mut eng = create_with_placement(&desc, 8192, &shape, &pl);
+        for pf_split in [1, 0, 2] {
+            let mut set = shape.to_vec();
+            set.push(("pf_split", pf_split));
+            eng.set_tunables(&tunables(&desc, &set)).expect("pf_split");
+            for (n, want) in PROMPT_SHAS {
+                // 79 passes of 64 columns that copy, or compute on the CPU, every expert take minutes.
+                if pf_cols == 64 && pf_split != 1 && n > 96 {
+                    continue;
+                }
+                let before = eng.expert_stats().expect("stats").cpu_uses;
+                assert_eq!(
+                    prefill_sha(&mut eng, &tokens[..n]),
+                    want,
+                    "{n} tokens at pf_cols {pf_cols}, pf_block {pf_block}, pf_split {pf_split}"
+                );
+                let on_cpu = eng.expert_stats().expect("stats").cpu_uses - before;
+                match pf_split {
+                    // The last pass of 1000 and 5000 tokens in passes of 64 or 1024 may be a narrow one.
+                    0 if n <= 96 => assert_eq!(on_cpu, 0, "{n} tokens"),
+                    2 => assert!(on_cpu > 0, "{n} tokens"),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// A VRAM cache with room for a fraction of a layer: blocks take slots from each other, and the CPU computes
+/// more than one buffer of outputs holds.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prompt_passes_make_do_with_few_slots() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let mut pl = planned_placement(&desc, 8192, &[], None);
+    pl.vram_expert_bytes = 48 * LARGEST_EXPERT;
+    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    for pf_split in [1, 0] {
+        eng.set_tunables(&tunables(&desc, &[("pf_split", pf_split)]))
+            .expect("pf_split");
+        for (n, want) in PROMPT_SHAS {
+            assert_eq!(
+                prefill_sha(&mut eng, &tokens[..n]),
+                want,
+                "{n} tokens at pf_split {pf_split}"
+            );
+        }
+    }
+}
+
+/// Reading a prompt leaves the VRAM cache as useful to decoding as it was: 16 tokens find as many experts in
+/// VRAM right after the whole prompt was read once more as they do without that.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prompt_passes_keep_the_vram_cache() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let pl = planned_placement(&desc, 8192, &[], None);
+    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    for n in [96, 1000, 5000] {
+        let decoded = greedy(&mut eng, &tokens[..n], 48);
+        // From here on 32 tokens of decoding have shaped the cache.
+        let (shaping, next) = decoded.split_at(32);
+        let seq = [&tokens[..n], shaping].concat();
+        let hits = |eng: &mut NativeEngine| {
+            let before = eng.expert_stats().expect("stats").hits[0];
+            for (i, &t) in next.iter().enumerate() {
+                eng.forward(&[t], seq.len() + i).expect("forward");
+            }
+            eng.expert_stats().expect("stats").hits[0] - before
+        };
+        greedy(&mut eng, &tokens[..n], 33);
+        let without = hits(&mut eng);
+        greedy(&mut eng, &tokens[..n], 33);
+        eng.prefill(&seq, 0, &[], false).expect("prefill");
+        let with = hits(&mut eng);
+        assert!(
+            with >= without && without > 0,
+            "{n} tokens: {with} experts found in VRAM after the prompt was read again, {without} without"
+        );
+        println!(
+            "{n} tokens: {with} experts found in VRAM after the prompt was read again, {without} without"
         );
     }
 }
