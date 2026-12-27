@@ -122,7 +122,7 @@ std::string describe_give_up(const Q4Engine& e) {
     if (hy.at.posted) {
         std::snprintf(host, sizeof(host), "at layer %d, posted %.0f ms before", hy.at.layer, since);
     } else if (hy.at.layer < e.m.cfg.n_layers) {
-        std::snprintf(host, sizeof(host), "at layer %d, not posted for %.0f ms", hy.at.layer, since);
+        std::snprintf(host, sizeof(host), "at layer %d, its post not seen for %.0f ms", hy.at.layer, since);
     } else {
         std::snprintf(host, sizeof(host), "done with all layers for %.0f ms", since);
     }
@@ -530,9 +530,12 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
         run_jobs(hy);
     }
     hand_store(h.outputs, number);
-    if (!gave_up(e)) hy.awaits_files = false;
     ++hp.served;
-    hy.at = {hp.served, false, std::chrono::steady_clock::now()};
+    // If the GPU gave up meanwhile, the message is about this layer, though the host is done with it.
+    if (!gave_up(e)) {
+        hy.awaits_files = false;
+        hy.at = {hp.served, false, std::chrono::steady_clock::now()};
+    }
     *out = {layer, layer_tick, std::move(missed)};
     return AK_OK;
 }

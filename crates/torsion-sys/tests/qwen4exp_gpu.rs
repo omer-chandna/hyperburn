@@ -1527,16 +1527,12 @@ fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
 #[cfg(feature = "cuda")]
 const SLOW_STEPS: &str = "TORSION_TEST_SLOW_STEPS";
 
-/// A decode step or round that needs experts which come later than the GPU waits is taken back and runs
-/// again: the same tokens and logits as without the delay. The log says what the host was doing.
+/// Runs `child`, whose steps meet slow reads, in a process of its own: only so can its stderr be read, where
+/// the engine logs. What it logged of each pass that ran again; the child says how many there were.
 #[cfg(feature = "cuda")]
-#[test]
-#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
-fn qwen4exp_steps_survive_slow_reads() {
-    let _g = gpu();
-    // The engine logs to stderr, which only a process of its own lets us read.
+fn slow_steps_log(child: &str) -> Vec<String> {
     let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "--nocapture", "slow_steps_child"])
+        .args(["--ignored", "--exact", "--nocapture", child])
         .env(SLOW_STEPS, "1")
         .output()
         .expect("run the child");
@@ -1548,35 +1544,127 @@ fn qwen4exp_steps_survive_slow_reads() {
         .expect("the child ran")
         .parse()
         .unwrap();
-    let log: Vec<&str> = text.lines().filter(|l| l.contains("runs again")).collect();
+    let log: Vec<String> = text
+        .lines()
+        .filter(|l| l.contains("runs again"))
+        .map(str::to_string)
+        .collect();
     assert_eq!(log.len(), slow, "{text}");
-    // The number after `before`, which the message must have.
-    let after = |line: &str, before: &str| -> i64 {
-        let at = line
-            .find(before)
-            .unwrap_or_else(|| panic!("no {before:?}: {line}"));
-        let rest = &line[at + before.len()..];
-        let digits = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        rest[..digits]
-            .parse()
-            .unwrap_or_else(|_| panic!("{before:?}: {line}"))
-    };
-    for line in log {
+    for line in &log {
         println!("{line}");
         assert!(line.contains("took longer than 1.0 s"), "{line}");
+    }
+    log
+}
+
+/// The number after `before` in `line`, which must be there.
+#[cfg(feature = "cuda")]
+fn number_after(line: &str, before: &str) -> i64 {
+    let at = line
+        .find(before)
+        .unwrap_or_else(|| panic!("no {before:?}: {line}"));
+    let rest = &line[at + before.len()..];
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits]
+        .parse()
+        .unwrap_or_else(|_| panic!("{before:?}: {line}"))
+}
+
+/// A decode step or round that needs experts which come later than the GPU waits is taken back and runs
+/// again: the same tokens and logits as without the delay. The log says what the host was doing.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_steps_survive_slow_reads() {
+    let _g = gpu();
+    for line in &slow_steps_log("slow_steps_child") {
         assert_eq!(
-            after(line, "gave up at layer "),
-            after(line, "the host was at layer ")
+            number_after(line, "gave up at layer "),
+            number_after(line, "the host was at layer ")
         );
-        assert!((900..3000).contains(&after(line, "posted ")), "{line}");
-        assert!(after(line, "reads under way: ") > 0, "{line}");
         assert!(
-            (900..3000).contains(&after(line, "the oldest for ")),
+            (900..3000).contains(&number_after(line, "posted ")),
+            "{line}"
+        );
+        assert!(number_after(line, "reads under way: ") > 0, "{line}");
+        assert!(
+            (900..3000).contains(&number_after(line, "the oldest for ")),
             "{line}"
         );
     }
+}
+
+/// The host may notice that the GPU gave up only once it is done with the layer, for example when the
+/// layer's last read was the slow one. The log still says where it was held up, and for how long.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_the_log_names_the_layer_that_held_the_host_up() {
+    let _g = gpu();
+    for line in &slow_steps_log("slow_last_read_child") {
+        assert_eq!(
+            number_after(line, "gave up at layer "),
+            number_after(line, "the host was at layer "),
+            "{line}"
+        );
+        assert!(
+            (1400..3000).contains(&number_after(line, "posted ")),
+            "{line}"
+        );
+    }
+}
+
+/// The child of `qwen4exp_the_log_names_the_layer_that_held_the_host_up`; does nothing by itself.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "run by qwen4exp_the_log_names_the_layer_that_held_the_host_up"]
+fn slow_last_read_child() {
+    if std::env::var_os(SLOW_STEPS).is_none() {
+        return;
+    }
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    // Without a RAM tier, a step reads every expert that is not in VRAM directly, in three parts each, layer by
+    // layer. So short a prompt is a narrow pass, which copies nothing to VRAM here: the caches stay as they are.
+    let prompt = &task.prompt_tokens[..12];
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let set = tunables(&desc, &[("promote_max", 0), ("lookahead", 0)]);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    // The token that the first step chooses, and the experts that each of its layers reads.
+    let mut step = |slow: Option<i64>| -> (i32, Vec<i64>) {
+        eng.set_tunables(&set).expect("cold caches");
+        let first = eng.prefill(prompt, 0, &[], false).expect("prefill").first;
+        let a = eng.expert_stats().unwrap().layer_hits;
+        if let Some(nth) = slow {
+            io.arm_delay(nth, 1500);
+        }
+        let next = eng.forward(&[first], prompt.len());
+        io.disarm();
+        let b = eng.expert_stats().unwrap().layer_hits;
+        let reads = b.iter().zip(&a).map(|(b, a)| (b[2] - a[2]) as i64);
+        (next.expect("forward")[0], reads.collect())
+    };
+    let (token, reads) = step(None);
+    let layers: Vec<usize> = (0..reads.len()).filter(|&l| reads[l] > 0).collect();
+    // The last part that a layer reads is slow: of the first one that reads, one in the middle, and the last.
+    let slow = [
+        layers[0],
+        layers[layers.len() / 2],
+        layers[layers.len() - 1],
+    ];
+    for l in slow {
+        let nth = 3 * reads[..=l].iter().sum::<i64>();
+        println!("layer {l}: the last of {} experts comes late", reads[l]);
+        assert_eq!(step(Some(nth)).0, token, "layer {l}");
+    }
+    println!("child done, slow steps: {}", slow.len());
 }
 
 /// The child of `qwen4exp_steps_survive_slow_reads`; does nothing by itself.
