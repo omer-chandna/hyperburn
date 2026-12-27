@@ -695,7 +695,7 @@ static void one_gemv(const uint8_t* W, const int8_t* xq, const float* xd, float*
 template <int code, int R, int C, int part>
 static void expert_tiles(const std::vector<int>& experts, const std::vector<int>& at, const uint8_t* pool,
                          size_t stride, size_t off0, size_t off1, const int8_t* xq, const float* xd, float* y0,
-                         float* y1, int rows, int K) {
+                         float* y1, int rows) {
     std::vector<q4x::ExpertTile> tiles;
     for (int u = 0; u < static_cast<int>(experts.size()); ++u) {
         if (u == 0 || experts[u] != experts[u - 1] || tiles.back().n == C) {
@@ -705,10 +705,10 @@ static void expert_tiles(const std::vector<int>& experts, const std::vector<int>
     }
     q4x::ExpertTile* dtiles = to_dev(tiles);
     int* duses = to_dev(at);
-    const int per_block = akd::qgemm_ll_rows_per_block(K);
+    const int per_block = akd::qgemm_ll_rows_per_block(q4x::expert_tile_K(part));
     const dim3 grid(tiles.size(), (part == q4x::kGateUp ? 2 : 1) * ((rows + per_block - 1) / per_block));
     q4x::k_expert_tiles<code, R, C, part><<<grid, akd::qgemm_ll_threads(R)>>>(dtiles, duses, off0, off1, xq, xd, y0, y1,
-                                                                             rows, K);
+                                                                             rows);
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
     CK(cudaFree(dtiles));
@@ -795,13 +795,11 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
             float *g = dev_n<float>(mf), *u = dev_n<float>(mf), *g1 = dev_n<float>(mf), *sd = dev_n<float>(mf / 32),
                   *y = dev_n<float>(ny), *y1 = dev_n<float>(ny);
             int8_t* sq = dev_n<int8_t>(mf);
-            expert_tiles<code, TR, TC, q4x::kGateUp>(of_expert, at, dpool, stride, 0, ou, dcq, dcd, g, u, q4x::kFf,
-                                                     R::kD);
+            expert_tiles<code, TR, TC, q4x::kGateUp>(of_expert, at, dpool, stride, 0, ou, dcq, dcd, g, u, q4x::kFf);
             expert_tiles<code, TR, TC, q4x::kOneIn>(of_expert, at, dpool, stride, ou, 0, dcq, dcd, g1, nullptr,
-                                                    q4x::kFf, R::kD);
+                                                    q4x::kFf);
             q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(g, u, sq, sd, q4x::kFf);
-            expert_tiles<code, TR, TC, q4x::kDown>(of_expert, at, dpool, stride, od, 0, sq, sd, y, nullptr, R::kD,
-                                                   q4x::kFf);
+            expert_tiles<code, TR, TC, q4x::kDown>(of_expert, at, dpool, stride, od, 0, sq, sd, y, nullptr, R::kD);
             const std::string tile = what + " tile " + std::to_string(TR) + "x" + std::to_string(TC);
             same(tile + " up alone", g1, u, mf);
             same(tile + " ybuf", y, dwant, ny);
@@ -829,7 +827,7 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
             }
         };
         using std::integral_constant;
-        check_tiles(integral_constant<int, 2>{}, integral_constant<int, 4>{});
+        check_tiles(integral_constant<int, 8>{}, integral_constant<int, 4>{});
         check_tiles(integral_constant<int, 8>{}, integral_constant<int, 8>{});
         check_tiles(integral_constant<int, 8>{}, integral_constant<int, 16>{});
 
@@ -1237,10 +1235,10 @@ static void check_moe(std::mt19937& rng) {
               *desd = dev_n<float>(P * q4x::kFf / 32), *dout = dev_n<float>(M * R::kD);
         int8_t* desq = dev_n<int8_t>(P * q4x::kFf);
         expert_tiles<akd::kQtIQ4_XS, 8, 8, q4x::kGateUp>(of_expert, at, dpool, slot_sz, 0, sg_sz, dcq, dcd, deg, deu,
-                                                         q4x::kFf, R::kD);
+                                                         q4x::kFf);
         q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, P), 256>>>(deg, deu, desq, desd, q4x::kFf);
         expert_tiles<akd::kQtQ5_K, 8, 8, q4x::kDown>(of_expert, at, dpool, slot_sz, 2 * sg_sz, 0, desq, desd, dybuf,
-                                                     nullptr, R::kD, q4x::kFf);
+                                                     nullptr, R::kD);
         q4x::k_moe_reduce<<<dim3(R::kD / 256, M), 256>>>(dybuf, dwts, dsh, dsg, dout);
         CK(cudaGetLastError());
         const std::vector<float> got = to_host(dout, M * R::kD);
@@ -1646,15 +1644,16 @@ struct GemmBufs {
     unsigned* count;
 };
 
-// Every number of columns and rows, with tiles of R x C. Compares the whole of y, so that nothing may be written past
+// Many numbers of columns and rows, with tiles of R x C. Compares the whole of y, so that nothing may be written past
 // the last row or column either.
-template <int code, int R, int C>
-static void check_gemm_tile(const std::string& what, const uint8_t* W, int max_rows, int K, const GemmBufs& b) {
+template <int code, int R, int C, int K>
+static void check_gemm_tile(const std::string& what, const uint8_t* W, int max_rows, const GemmBufs& b) {
     constexpr bool is_float = code == akd::kQtF32 || code == akd::kQtBF16;
     unsigned bad = 0;
     size_t values = 0;
     for (const int rows : {1, 7, 16, max_rows}) {
-        for (const int ncols : {1, 2, 3, 7, 8, 9, 31, kGemmMaxCols}) {
+        for (const int ncols : {1, 2, 3, 7, 8, 9, 16, 31, 1000, 1024, kGemmMaxCols}) {
+            if (!akd::qgemm_ll_fits(R, C, rows, ncols)) continue;
             const int stride = rows + 3;
             const size_t n = static_cast<size_t>(ncols + 1) * stride;
             const dim3 grid = akd::qgemm_ll_grid(C, rows, K, ncols);
@@ -1669,13 +1668,13 @@ static void check_gemm_tile(const std::string& what, const uint8_t* W, int max_r
             if constexpr (is_float) {
                 q4x::k_fgemv<code, 8><<<dim3((rows + 3) / 4, (ncols + 7) / 8), 128>>>(W, b.x, b.want, stride, rows, K,
                                                                                      ncols);
-                akd::k_fgemm<code, R, C><<<grid, threads>>>(W, b.x, b.y, stride, rows, K, ncols);
+                akd::k_fgemm<code, R, C, K><<<grid, threads>>>(W, b.x, b.y, stride, rows, ncols);
                 compare();
             } else {
                 const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
                 q4x::k_gemv_ll<code, 8><<<dim3((rows + per_block - 1) / per_block, (ncols + 7) / 8), 128>>>(
                     W, b.xq, b.xd, b.want, stride, rows, K, ncols);
-                akd::k_qgemm_ll<code, R, C><<<grid, threads>>>(W, b.xq, b.xd, b.y, stride, rows, K, ncols);
+                akd::k_qgemm_ll<code, R, C, K><<<grid, threads>>>(W, b.xq, b.xd, b.y, stride, rows, ncols);
                 compare();
             }
             CK(cudaGetLastError());
@@ -1689,26 +1688,35 @@ static void check_gemm_tile(const std::string& what, const uint8_t* W, int max_r
     g_bad += bad;
 }
 
+// WR x WC: the wide tiles.
+template <int code, int K, int WC = (K <= 512 ? 16 : 8), int WR = 128 / WC>
+static void check_gemm_K(const std::string& what, const GemmBufs& random, const GemmBufs& extreme, std::mt19937& rng) {
+    constexpr bool is_float = code == akd::kQtF32 || code == akd::kQtBF16;
+    // Rows that leave a block and a tile of it unfinished.
+    const int max_rows = akd::qgemm_ll_rows_per_block(K) + 21;
+    const auto check = [&](const std::string& of, const std::vector<uint8_t>& weights, const GemmBufs& b) {
+        uint8_t* W = to_dev(weights);
+        check_gemm_tile<code, 2, 4, K>(of, W, max_rows, b);
+        check_gemm_tile<code, 8, 4, K>(of, W, max_rows, b);
+        check_gemm_tile<code, WR, WC, K>(of, W, max_rows, b);
+        CK(cudaFree(W));
+    };
+    if constexpr (is_float) {
+        check(what, random_float_weights(code, max_rows, K, rng), random);
+    } else {
+        check(what, random_quant(code, max_rows, K, rng), random);
+        check(what + " extremes", extreme_quant(code, max_rows, K, rng), extreme);
+    }
+}
+
 template <int code>
 static void check_gemm(const char* name, const GemmBufs& random, const GemmBufs& extreme, std::mt19937& rng) {
-    constexpr bool is_float = code == akd::kQtF32 || code == akd::kQtBF16;
-    constexpr int C = code == akd::kQtBF16 ? 16 : 8;
     const std::string what = std::string("gemm ") + name;
-    for (const int K : {256, 512, 2048, 4096, 8192}) {
-        // Rows that leave a block and a tile of it unfinished.
-        const int max_rows = akd::qgemm_ll_rows_per_block(K) + 21;
-        uint8_t* W = to_dev(is_float ? random_float_weights(code, max_rows, K, rng)
-                                     : random_quant(code, max_rows, K, rng));
-        check_gemm_tile<code, 2, 4>(what, W, max_rows, K, random);
-        check_gemm_tile<code, 8, C>(what, W, max_rows, K, random);
-        CK(cudaFree(W));
-        if constexpr (!is_float) {
-            W = to_dev(extreme_quant(code, max_rows, K, rng));
-            check_gemm_tile<code, 2, 4>(what + " extremes", W, max_rows, K, extreme);
-            check_gemm_tile<code, 8, C>(what + " extremes", W, max_rows, K, extreme);
-            CK(cudaFree(W));
-        }
-    }
+    check_gemm_K<code, 256>(what, random, extreme, rng);
+    check_gemm_K<code, 512>(what, random, extreme, rng);
+    check_gemm_K<code, 2048>(what, random, extreme, rng);
+    check_gemm_K<code, 4096>(what, random, extreme, rng);
+    check_gemm_K<code, 8192>(what, random, extreme, rng);
 }
 
 static void check_gemms(std::mt19937& rng) {

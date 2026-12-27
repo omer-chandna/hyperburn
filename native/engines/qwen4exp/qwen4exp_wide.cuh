@@ -56,23 +56,24 @@ using namespace q4x;
 // ---- Launching them
 
 using TilesFn = void (*)(const ExpertTile*, int, const int*, size_t, size_t, const int8_t*, const float*, float*,
-                         float*, int, int, cudaStream_t);
+                         float*, int, cudaStream_t);
 
 template <int code, int R, int C, int part>
 void tiles_launch(const ExpertTile* tiles, int n, const int* uses, size_t off0, size_t off1, const int8_t* xq,
-                  const float* xd, float* y0, float* y1, int rows, int K, cudaStream_t s) {
-    const int per_block = akd::qgemm_ll_rows_per_block(K);
+                  const float* xd, float* y0, float* y1, int rows, cudaStream_t s) {
+    const int per_block = akd::qgemm_ll_rows_per_block(expert_tile_K(part));
     const dim3 grid(n, (part == kGateUp ? 2 : 1) * ((rows + per_block - 1) / per_block));
     k_expert_tiles<code, R, C, part><<<grid, akd::qgemm_ll_threads(R), 0, s>>>(tiles, uses, off0, off1, xq, xd, y0, y1,
-                                                                             rows, K);
+                                                                             rows);
 }
 
-// The columns of the tiles, by measurement: 8 x 16 takes 10% less time than 8 x 8 where experts have many uses.
+// The columns of the tiles, all of 8 rows: by measurement, 16 columns take 10% less time than twice 8, and the fewest
+// uses take no longer than reading the weights.
 constexpr std::array<int, 3> kTileCols = {16, 8, 4};
 
 template <int code, int part>
 constexpr std::array<TilesFn, kTileCols.size()> kTilesFns = {
-    &tiles_launch<code, 8, 16, part>, &tiles_launch<code, 8, 8, part>, &tiles_launch<code, 2, 4, part>};
+    &tiles_launch<code, 8, 16, part>, &tiles_launch<code, 8, 8, part>, &tiles_launch<code, 8, 4, part>};
 
 // By the tile's columns, for one format and part. nullptr: no kernels for the format.
 template <int part>
@@ -507,18 +508,18 @@ ak_status launch_wave(Q4Engine& e, WidePass& wp, int b, const std::vector<int>& 
         move_words(h.uses, d.uses, sizeof(int) * n, s);
         move_words(h.tiles, d.tiles, sizeof(ExpertTile) * static_cast<size_t>(end - h.tiles), s);
         auto run = [&](const std::array<TilesFn, kTileCols.size()>& fns, size_t off0, size_t off1, const int8_t* xq,
-                       const float* xd, float* y0, float* y1, int rows, int K) {
+                       const float* xd, float* y0, float* y1, int rows) {
             const ExpertTile* at_kind = d.tiles;
             for (size_t kind = 0; kind < fns.size(); ++kind) {
                 const int count = static_cast<int>(tiles[kind].size());
-                if (count) fns[kind](at_kind, count, d.uses, off0, off1, xq, xd, y0, y1, rows, K, s);
+                if (count) fns[kind](at_kind, count, d.uses, off0, off1, xq, xd, y0, y1, rows, s);
                 at_kind += count;
             }
         };
-        run(*gate, 0, lay.up, d.cq, d.cd, d.eg, d.eu, kFf, kD);
-        if (!fused) run(*up, lay.up, 0, d.cq, d.cd, d.eu, nullptr, kFf, kD);
+        run(*gate, 0, lay.up, d.cq, d.cd, d.eg, d.eu, kFf);
+        if (!fused) run(*up, lay.up, 0, d.cq, d.cd, d.eu, nullptr, kFf);
         k_swiglu_expert<<<dim3(kFf / 256, n), 256, 0, s>>>(d.eg, d.eu, d.esq, d.esd, kFf);
-        run(*down, lay.down, 0, d.esq, d.esd, d.ybuf, nullptr, kD, kFf);
+        run(*down, lay.down, 0, d.esq, d.esd, d.ybuf, nullptr, kD);
         TRY(ck(cudaEventRecord(ended, s)));
         w.wave = wave;
         // Not before: if a launch fails, the next wave gets this number.

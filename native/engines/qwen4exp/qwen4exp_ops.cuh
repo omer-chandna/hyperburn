@@ -1201,29 +1201,38 @@ enum ExpertPart {
 // uses[u] is a use of an expert: column * 8 + k, its k-th choice. A tile computes uses[first .. first + n). In kGateUp
 // and kOneIn, a use's input is its column of xq, xd, and its output goes to y[u * rows]. In kDown, its input is column
 // u and its output goes to y[uses[u] * rows]. Matrix m of an expert lies at w + off_m; off1 and y1 are for kGateUp's
-// up. The values are those of k_gemv_ll. grid (tiles, matrices * blocks of qgemm_ll_rows_per_block(K) rows),
-// qgemm_ll_threads(R) threads.
+// up. The values are those of k_gemv_ll. rows is a multiple of R. grid (tiles, matrices * blocks of
+// qgemm_ll_rows_per_block(K) rows), qgemm_ll_threads(R) threads.
+__host__ __device__ constexpr int expert_tile_K(int part) { return part == kDown ? kFf : kD; }
+
 template <int code, int R, int C, int part>
 __global__ void __launch_bounds__(akd::qgemm_ll_threads(R))
     k_expert_tiles(const ExpertTile* tiles, const int* uses, size_t off0, size_t off1, const int8_t* xq,
-                   const float* xd, float* y0, float* y1, int rows, int K) {
+                   const float* xd, float* y0, float* y1, int rows) {
+    constexpr int K = expert_tile_K(part);
+    constexpr int per_block = akd::qgemm_ll_rows_per_block(K);
+    constexpr size_t row_bytes = K / akd::QgTile<code>::kGroup * akd::QgTile<code>::kGroupBytes;
     const ExpertTile tile = tiles[blockIdx.x];
-    const int per_block = akd::qgemm_ll_rows_per_block(K);
     const int blocks = (rows + per_block - 1) / per_block;
     const bool second = part == kGateUp && static_cast<int>(blockIdx.y) >= blocks;
-    int col[C];
+    // The columns from n on repeat the last one: what they give is not stored.
+    akd::QgPick<akd::QgActQ8, C> cols;
 #pragma unroll
     for (int c = 0; c < C; ++c) {
         const int u = tile.first + min(c, tile.n - 1);
-        col[c] = (part == kDown ? u : uses[u] / kNUsed) * K;
+        cols.x[c] = akd::QgActQ8{xq, xd}.at(static_cast<size_t>(part == kDown ? u : uses[u] / kNUsed) * K);
     }
-    akd::qgemm_ll_tile<code, R, C>(
-        tile.w + (second ? off1 : off0), {xq, xd}, col, tile.n, second ? y1 : y0,
-        [=](int c) {
+    const int begin = (static_cast<int>(blockIdx.y) - (second ? blocks : 0)) * per_block;
+    const int end = min(rows, begin + per_block);
+    float* y = second ? y1 : y0;
+    for (int row0 = begin + static_cast<int>(threadIdx.x >> 5) * R; row0 < end; row0 += 16) {
+        const uint8_t* w = tile.w + (second ? off1 : off0) + static_cast<size_t>(row0) * row_bytes;
+        akd::qgemm_ll_tile<code, R, K>([=](int r) { return w + r * row_bytes; }, cols, [=](int r, int c, float v) {
+            if (c >= tile.n) return;
             const int u = tile.first + c;
-            return static_cast<size_t>(part == kDown ? uses[u] : u) * rows;
-        },
-        (static_cast<int>(blockIdx.y) - (second ? blocks : 0)) * per_block, rows, K);
+            y[static_cast<size_t>(part == kDown ? uses[u] : u) * rows + row0 + r] = v;
+        });
+    }
 }
 
 // Copies n words between VRAM and pinned memory. For what the compute stream needs at once: a copy command would queue

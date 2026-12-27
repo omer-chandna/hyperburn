@@ -255,7 +255,7 @@ uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// GEMV dispatch: weight code x tile (one column, 2 x 4, wide)
+// GEMV dispatch: weight code and row length x tile
 // ------------------------------------------------------------------------------------------------
 
 using LlFn = void (*)(const uint8_t*, const int8_t*, const float*, float*, int, int, int, int, cudaStream_t);
@@ -274,8 +274,8 @@ const void* kernel_of(void (*k)(A...)) {
 }
 
 // The kernels of a matrix product: per column, or in tiles of rows by columns (qgemm_ll.cuh). The bits are the same.
-// kTileWide is 8 x 8, for BF16 8 x 16.
-enum Tile { kColumn, kTile2x4, kTileWide, kTiles };
+// The wide tiles are 16 x 8, for short rows 8 x 16.
+enum Tile { kColumn, kTile2x4, kTile8x4, kTileWide, kTiles };
 
 template <int code>
 void ll_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int ystride, int rows, int K, int ncols,
@@ -285,11 +285,11 @@ void ll_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, in
     k_gemv_ll<code, 1><<<grid, 128, 0, s>>>(W, xq, xd, y, ystride, rows, K, ncols);
 }
 
-template <int code, int R, int C>
-void ll_tile_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int ystride, int rows, int K,
+template <int code, int R, int C, int K>
+void ll_tile_launch(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int ystride, int rows, int,
                     int ncols, cudaStream_t s) {
-    akd::k_qgemm_ll<code, R, C><<<akd::qgemm_ll_grid(C, rows, K, ncols), akd::qgemm_ll_threads(R), 0, s>>>(
-        W, xq, xd, y, ystride, rows, K, ncols);
+    akd::k_qgemm_ll<code, R, C, K><<<akd::qgemm_ll_grid(C, rows, K, ncols), akd::qgemm_ll_threads(R), 0, s>>>(
+        W, xq, xd, y, ystride, rows, ncols);
 }
 
 using GroupFn = void (*)(const uint8_t* const*, size_t, size_t, int, const int8_t*, const float*, float*, float*, int,
@@ -307,49 +307,74 @@ void f_launch(const uint8_t* W, const float* x, float* y, int ystride, int rows,
     k_fgemv<code, 1><<<dim3((rows + 3) / 4, ncols), 128, 0, s>>>(W, x, y, ystride, rows, K, ncols);
 }
 
-template <int code, int R, int C>
-void f_tile_launch(const uint8_t* W, const float* x, float* y, int ystride, int rows, int K, int ncols,
+template <int code, int R, int C, int K>
+void f_tile_launch(const uint8_t* W, const float* x, float* y, int ystride, int rows, int, int ncols,
                    cudaStream_t s) {
-    akd::k_fgemm<code, R, C><<<akd::qgemm_ll_grid(C, rows, K, ncols), akd::qgemm_ll_threads(R), 0, s>>>(
-        W, x, y, ystride, rows, K, ncols);
+    akd::k_fgemm<code, R, C, K><<<akd::qgemm_ll_grid(C, rows, K, ncols), akd::qgemm_ll_threads(R), 0, s>>>(
+        W, x, y, ystride, rows, ncols);
 }
 
 // By Tile.
 template <class Fn>
 using TileFns = std::array<Launcher<Fn>, kTiles>;
 
-template <int code>
-const TileFns<LlFn>* ll_table() {
-    static const TileFns<LlFn> t = {{{&ll_launch<code>, kernel_of(k_gemv_ll<code, 1>)},
-                                     {&ll_tile_launch<code, 2, 4>, kernel_of(akd::k_qgemm_ll<code, 2, 4>)},
-                                     {&ll_tile_launch<code, 8, 8>, kernel_of(akd::k_qgemm_ll<code, 8, 8>)}}};
-    return &t;
-}
+constexpr int wide_cols(int K) { return K <= 512 ? 16 : 8; }
 
-template <int code>
-const TileFns<FFn>* f_table() {
-    constexpr int C = code == akd::kQtBF16 ? 16 : 8;
-    static const TileFns<FFn> t = {{{&f_launch<code>, kernel_of(k_fgemv<code, 1>)},
-                                    {&f_tile_launch<code, 2, 4>, kernel_of(akd::k_fgemm<code, 2, 4>)},
-                                    {&f_tile_launch<code, 8, C>, kernel_of(akd::k_fgemm<code, 8, C>)}}};
-    return &t;
-}
+struct LlTable {
+    using Fn = LlFn;
+    template <int code, int K>
+    static const TileFns<Fn>* of() {
+        constexpr int C = wide_cols(K), R = 128 / C;
+        static const TileFns<Fn> t = {
+            {{&ll_launch<code>, kernel_of(k_gemv_ll<code, 1>)},
+             {&ll_tile_launch<code, 2, 4, K>, kernel_of(akd::k_qgemm_ll<code, 2, 4, K>)},
+             {&ll_tile_launch<code, 8, 4, K>, kernel_of(akd::k_qgemm_ll<code, 8, 4, K>)},
+             {&ll_tile_launch<code, R, C, K>, kernel_of(akd::k_qgemm_ll<code, R, C, K>)}}};
+        return &t;
+    }
+};
 
-const TileFns<LlFn>* ll_fns(int code) {
-    switch (code) {
-        case akd::kQtQ8_0: return ll_table<akd::kQtQ8_0>();
-        case akd::kQtQ4_K: return ll_table<akd::kQtQ4_K>();
-        case akd::kQtQ5_K: return ll_table<akd::kQtQ5_K>();
-        case akd::kQtQ6_K: return ll_table<akd::kQtQ6_K>();
-        case akd::kQtIQ4_XS: return ll_table<akd::kQtIQ4_XS>();
+struct FTable {
+    using Fn = FFn;
+    template <int code, int K>
+    static const TileFns<Fn>* of() {
+        constexpr int C = wide_cols(K), R = 128 / C;
+        static const TileFns<Fn> t = {{{&f_launch<code>, kernel_of(k_fgemv<code, 1>)},
+                                       {&f_tile_launch<code, 2, 4, K>, kernel_of(akd::k_fgemm<code, 2, 4, K>)},
+                                       {&f_tile_launch<code, 8, 4, K>, kernel_of(akd::k_fgemm<code, 8, 4, K>)},
+                                       {&f_tile_launch<code, R, C, K>, kernel_of(akd::k_fgemm<code, R, C, K>)}}};
+        return &t;
+    }
+};
+
+// The row lengths of the model's matrices. nullptr: no kernels for this one.
+template <class Table, int code>
+const TileFns<typename Table::Fn>* fns_of(int K) {
+    switch (K) {
+        case 256: return Table::template of<code, 256>();
+        case 512: return Table::template of<code, 512>();
+        case 2048: return Table::template of<code, 2048>();
+        case 4096: return Table::template of<code, 4096>();
+        case 8192: return Table::template of<code, 8192>();
         default: return nullptr;
     }
 }
 
-const TileFns<FFn>* f_fns(int code) {
+const TileFns<LlFn>* ll_fns(int code, int K) {
     switch (code) {
-        case akd::kQtF32: return f_table<akd::kQtF32>();
-        case akd::kQtBF16: return f_table<akd::kQtBF16>();
+        case akd::kQtQ8_0: return fns_of<LlTable, akd::kQtQ8_0>(K);
+        case akd::kQtQ4_K: return fns_of<LlTable, akd::kQtQ4_K>(K);
+        case akd::kQtQ5_K: return fns_of<LlTable, akd::kQtQ5_K>(K);
+        case akd::kQtQ6_K: return fns_of<LlTable, akd::kQtQ6_K>(K);
+        case akd::kQtIQ4_XS: return fns_of<LlTable, akd::kQtIQ4_XS>(K);
+        default: return nullptr;
+    }
+}
+
+const TileFns<FFn>* f_fns(int code, int K) {
+    switch (code) {
+        case akd::kQtF32: return fns_of<FTable, akd::kQtF32>(K);
+        case akd::kQtBF16: return fns_of<FTable, akd::kQtBF16>(K);
         default: return nullptr;
     }
 }
@@ -522,24 +547,31 @@ ak_status stall_mark(Q4Engine& e, int* at) {
 //
 // Every kernel launched from here on in a pass of up to kMaxCols columns must be in load_kernels.
 
-// The kernels for a launch of ncols columns; gemv_cols limits them. By timing on an RTX 4060, with weights
-// that come from VRAM: a few columns take as long as reading the weights, and small tiles read more of them at once.
-Tile gemv_tile(const Q4Engine& e, int ncols) {
+// The kernels for a launch of ncols columns; gemv_cols limits them. By timing on an RTX 4060, with weights that come
+// from VRAM: a few columns take as long as reading the weights, and a tile of few columns wastes nothing on the rest.
+Tile gemv_tile(const Q4Engine& e, const Mat& m, int ncols) {
     if (ncols == 1 || e.gemv_nc < 4) return kColumn;
-    return ncols <= 12 || e.gemv_nc < 8 ? kTile2x4 : kTileWide;
+    if (ncols > kMaxCols && m.rows >= 16 && e.gemv_nc >= 8) return kTileWide;
+    return ncols >= 4 && m.rows >= 8 ? kTile8x4 : kTile2x4;
 }
 
 ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* xd, float* y, int ystride, int ncols) {
-    const TileFns<LlFn>* t = ll_fns(m.code);
-    if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d", m.code);
-    (*t)[gemv_tile(e, ncols)].launch(m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
+    const TileFns<LlFn>* t = ll_fns(m.code, m.K);
+    if (!t) {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d, rows of %d", m.code,
+                            m.K);
+    }
+    (*t)[gemv_tile(e, m, ncols)].launch(m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream);
     return AK_OK;
 }
 
 ak_status fgemv(const Q4Engine& e, const Mat& m, const float* x, float* y, int ystride, int ncols) {
-    const TileFns<FFn>* t = f_fns(m.code);
-    if (!t) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no f32-activation GEMV for weight code %d", m.code);
-    (*t)[gemv_tile(e, ncols)].launch(m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
+    const TileFns<FFn>* t = f_fns(m.code, m.K);
+    if (!t) {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no f32-activation GEMV for weight code %d, rows of %d",
+                            m.code, m.K);
+    }
+    (*t)[gemv_tile(e, m, ncols)].launch(m.w, x, y, ystride, m.rows, m.K, ncols, e.stream);
     return AK_OK;
 }
 
@@ -1442,10 +1474,10 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
     return hybrid ? serve(e, hp, 0) : AK_OK;
 }
 
-// Loads the kernels a hybrid pass can launch; codes: the formats of the dense matrices. CUDA loads a kernel when it is
-// first used, and that may wait for the GPU to be idle (NVIDIA's "Lazy Loading" guide). While a kernel waits for the
-// host, the GPU never is: the host would sit in the launch until the wait is given up.
-ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
+// Loads the kernels a hybrid pass can launch; shapes: format and row length of the dense matrices. CUDA loads a kernel
+// when it is first used, and that may wait for the GPU to be idle (NVIDIA's "Lazy Loading" guide). While a kernel waits
+// for the host, the GPU never is: the host would sit in the launch until the wait is given up.
+ak_status load_kernels(const Q4Engine& e, const std::set<std::pair<int, int>>& shapes) {
     std::vector<const void*> kernels = {
         e.m.embd_code == akd::kQtQ5_K ? kernel_of(k_embed<akd::kQtQ5_K>) : kernel_of(k_embed<akd::kQtQ6_K>),
         // PLE
@@ -1469,10 +1501,10 @@ ak_status load_kernels(const Q4Engine& e, const std::set<int>& codes) {
         // Output
         kernel_of(k_argmax), kernel_of(k_argmax_final),
     };
-    for (const int code : codes) {
-        for (int tile = 0; tile < kTiles; ++tile) {
-            if (const auto* t = ll_fns(code)) kernels.push_back((*t)[tile].kernel);
-            if (const auto* t = f_fns(code)) kernels.push_back((*t)[tile].kernel);
+    for (const auto& [code, K] : shapes) {
+        for (int tile = 0; tile < kTileWide; ++tile) {
+            if (const auto* t = ll_fns(code, K)) kernels.push_back((*t)[tile].kernel);
+            if (const auto* t = f_fns(code, K)) kernels.push_back((*t)[tile].kernel);
         }
     }
     for (const Layer& L : e.m.layers) {
@@ -1720,10 +1752,10 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     WeightPlan wp;
     TRY(describe(pl->h, &e->m, &wp));
     TRY(load_weights(e.get(), wp));
-    std::set<int> codes;
+    std::set<std::pair<int, int>> shapes;
     auto bind = [&](Mat& mm) {
         mm.w = e->wblob + mm.off;
-        codes.insert(mm.code);
+        shapes.insert({mm.code, mm.K});
     };
     for (Layer& L : e->m.layers) {
         for (Mat* mm : {&L.hc_attn_norm, &L.hc_attn_di, &L.hc_attn_up, &L.hc_ffn_norm, &L.hc_ffn_di, &L.hc_ffn_up,
@@ -1769,7 +1801,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
         e->look.h = static_cast<Prediction*>(q);
         TRY(ck(cudaMemsetAsync(e->b.predicted, 0, sizeof(int) * kMaxLookahead, e->stream)));
-        TRY(load_kernels(*e, codes));
+        TRY(load_kernels(*e, shapes));
     }
     apply_tunables(*e, t);
     TRY(ck(cudaStreamSynchronize(e->stream)));
