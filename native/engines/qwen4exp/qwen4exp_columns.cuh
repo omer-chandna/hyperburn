@@ -1,7 +1,8 @@
 #pragma once
 
 // Kernels for many columns: the values of kernels of qwen4exp_ops.cuh, bit for bit (native/tools/qwen4exp_check
-// compares them), with less work or fewer trips to VRAM. For a few columns those are as fast or faster.
+// compares them), with less work or fewer trips to VRAM. For a few columns those are as fast or faster, except for
+// sparse attention.
 
 #include <cstdint>
 
@@ -93,6 +94,165 @@ __global__ void __launch_bounds__(kHcMixThreads)
         const float v = hc_mean<true>(x, gate);
         cur[c * kD + i] = v;
         akd::q8_1_ll_lane(v, cq + c * kD + i0, cd + (c * kD + i0) / 32, lane);
+    }
+}
+
+// ---- Attention: k_attn for all query heads of a KV head at once. As there, warp w takes keys w, w + 8, ..., but
+// kAttnKeys of them at a time: their dots with all heads are summed over the lanes together, and every lane computes
+// the softmax step of one dot (for 32 dots 31 shuffles and 2 exponentials a lane, not 160 and 64).
+constexpr int kAttnHeads = kHq / kHkv;
+constexpr int kAttnKeys = 32 / kAttnHeads;
+
+// The 8 fp16 values in raw.
+__device__ __forceinline__ void half8(const uint4& raw, float* f) {
+    const __half2* h = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 v = __half22float2(h[j]);
+        f[2 * j] = v.x;
+        f[2 * j + 1] = v.y;
+    }
+}
+
+// SPARSE: the keys are the cells of the column's kIdxTopBlocks blocks in sel, then those after the last whole block;
+// otherwise sel is not read. grid (Hkv, T), 256 threads.
+template <bool SPARSE>
+__global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __half* kc, const __half* vc,
+                                                      const float* qg, const int* sel, float* y, int pos0) {
+    constexpr int H = kAttnHeads, K = kAttnKeys;
+    constexpr int kMerged = 4;  // heads whose warps' sums are merged at a time: shared memory has no room for all
+    __shared__ float sm_m[8][H];
+    __shared__ float sm_l[8][H];
+    __shared__ float sm_o[8][kMerged][kHd];
+    __shared__ __align__(8) float2 step[8][H * K];
+    const int g = blockIdx.x;
+    const int c = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int seen = pos0 + c + 1;
+    const int tail = seen & (kIdxPool - 1);  // cells after the last pooled block
+    const int n_cells = SPARSE ? kIdxTopK + tail : seen;
+    const int* sel_c = sel + static_cast<size_t>(c) * kIdxTopBlocks;
+    const auto cell = [&](int u) {  // where the u-th key and value lie
+        int t = u;
+        if (SPARSE) t = u < kIdxTopK ? sel_c[u >> 2] * kIdxPool + (u & 3) : seen - tail + (u - kIdxTopK);
+        return (static_cast<size_t>(t) * kHkv + g) * kHd + lane * 8;
+    };
+    float qr[H][8], acc[H][8], l[H], dots[H * K];
+#pragma unroll
+    for (int r = 0; r < H; ++r) {
+        l[r] = 0.f;
+        const float* qh = q + (static_cast<size_t>(c) * kHq + g * H + r) * kHd + lane * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            qr[r][j] = qh[j] * 0.0625f;  // 1/sqrt(256), exact
+            acc[r][j] = 0.f;
+        }
+    }
+    const auto dot = [&](const float* k, int r) {
+        float d = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) d = __fmaf_rn(qr[r][j], k[j], d);
+        return d;
+    };
+    // The online softmax takes one more value v: corr rescales what it has, p is the value's weight.
+    const auto take = [&](int r, float corr, float p, const float* v) {
+        l[r] = __fmaf_rn(corr, l[r], p);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[r][j] = __fmaf_rn(corr, acc[r][j], __fmul_rn(p, v[j]));
+    };
+    const int k = lane % K;  // this lane's dot is that of head lane / K and key k
+    float head_max = -1.0e30f;  // of the keys taken so far, for this lane's head
+    int u = warp;
+#pragma unroll 1
+    for (; u + 8 * (K - 1) < n_cells; u += 8 * K) {
+        uint4 vraw[K];
+#pragma unroll
+        for (int i = 0; i < K; ++i) {
+            const size_t at = cell(u + 8 * i);
+            vraw[i] = *reinterpret_cast<const uint4*>(vc + at);
+            float kf[8];
+            half8(*reinterpret_cast<const uint4*>(kc + at), kf);
+#pragma unroll
+            for (int r = 0; r < H; ++r) dots[r * K + i] = dot(kf, r);
+        }
+        akd::qg_tile_sum<H * K, 16>(dots, lane);
+        // The maximum before key k: over the head's keys before it, by doubling, and all earlier ones.
+        float before = __shfl_up_sync(0xffffffff, dots[0], 1);
+        if (k == 0) before = -1.0e30f;
+#pragma unroll
+        for (int d = 1; d < K; d *= 2) {
+            const float more = __shfl_up_sync(0xffffffff, before, d);
+            if (k >= d) before = fmaxf(before, more);
+        }
+        before = fmaxf(head_max, before);
+        const float mn = fmaxf(before, dots[0]);
+        step[warp][lane] = make_float2(g_exp(before - mn), g_exp(dots[0] - mn));
+        head_max = __shfl_sync(0xffffffff, mn, lane | (K - 1));
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < K; ++i) {
+            float vf[8];
+            half8(vraw[i], vf);
+#pragma unroll
+            for (int r = 0; r < H; ++r) {
+                const float2 s = step[warp][r * K + i];
+                take(r, s.x, s.y, vf);
+            }
+        }
+        __syncwarp();
+    }
+    float m[H];
+#pragma unroll
+    for (int r = 0; r < H; ++r) m[r] = __shfl_sync(0xffffffff, head_max, r * K);
+#pragma unroll 1
+    for (; u < n_cells; u += 8) {  // the last keys, one by one
+        const size_t at = cell(u);
+        float kf[8], vf[8];
+        half8(*reinterpret_cast<const uint4*>(kc + at), kf);
+        half8(*reinterpret_cast<const uint4*>(vc + at), vf);
+#pragma unroll
+        for (int r = 0; r < H; ++r) {
+            const float d = akd::qg_warp_sum(dot(kf, r));
+            const float mn = fmaxf(m[r], d);
+            take(r, g_exp(m[r] - mn), g_exp(d - mn), vf);
+            m[r] = mn;
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < H; ++r) {
+            sm_m[warp][r] = m[r];
+            sm_l[warp][r] = l[r];
+        }
+    }
+#pragma unroll
+    for (int r0 = 0; r0 < H; r0 += kMerged) {
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < kMerged; ++r) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sm_o[warp][r][lane * 8 + j] = acc[r0 + r][j];
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int r = 0; r < kMerged; ++r) {
+            const int d = threadIdx.x;
+            float M = -1.0e30f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) M = fmaxf(M, sm_m[w][r0 + r]);
+            float L = 0.f, o = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const float e = sm_l[w][r0 + r] > 0.f ? g_exp(sm_m[w][r0 + r] - M) : 0.f;
+                L += sm_l[w][r0 + r] * e;
+                o += sm_o[w][r][d] * e;
+            }
+            const int h = g * H + r0 + r;
+            const float val = o / L;
+            const float gate = qg[static_cast<size_t>(c) * kHq * 2 * kHd + h * 2 * kHd + kHd + d];
+            y[static_cast<size_t>(c) * kHq * kHd + h * kHd + d] = __fmul_rn(g_sigmoid(gate), val);
+        }
     }
 }
 

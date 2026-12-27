@@ -992,6 +992,67 @@ static void check_mix(const char* name, std::mt19937& rng) {
     }
 }
 
+// k_attn_columns against k_attn, bitwise: on the first ranks, which have fewer keys than a warp takes at a time, up to
+// the last dense rank (2050), and sparse from the next one on, against k_attn on a cache of only the cells chosen.
+static void check_attn_columns(std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    const int first_sparse = kIdxTopK + kIdxPool - 1, cells = first_sparse + 1024;
+    const size_t n_cache = static_cast<size_t>(cells) * kHkv * kHd;
+    const auto half = [&] {
+        const std::vector<float> f = randn(n_cache, rng);
+        std::vector<__half> h(n_cache);
+        for (size_t i = 0; i < n_cache; ++i) h[i] = __float2half(f[i]);
+        return h;
+    };
+    const std::vector<__half> hk = half(), hv = half();
+    const __half *kc = m.to(hk), *vc = m.to(hv);
+    const size_t cell = static_cast<size_t>(kHkv) * kHd, block = kIdxPool * cell;
+    std::vector<__half> chosen((kIdxTopK + kIdxPool) * cell);
+    __half *kc1 = m.n<__half>(chosen.size()), *vc1 = m.n<__half>(chosen.size());
+    for (const int T : kColumns) {
+        Pool t;
+        const size_t n = static_cast<size_t>(T + 1) * kHq * kHd;
+        const float *q = t.to(randn(static_cast<size_t>(T) * kHq * kHd, rng));
+        const float *qg = t.to(randn(static_cast<size_t>(T) * kHq * 2 * kHd, rng));
+        for (const int pos0 : {0, 500, first_sparse - T}) {
+            float *want = t.n<float>(n), *got = t.n<float>(n);
+            k_attn<<<dim3(kHq / kAttnNr, T), 256>>>(q, kc, vc, qg, want, pos0);
+            k_attn_columns<false><<<dim3(kHkv, T), 256>>>(q, kc, vc, qg, nullptr, got, pos0);
+            CK(cudaGetLastError());
+            expect_same("attn_columns dense, ranks " + std::to_string(pos0) + ".." + std::to_string(pos0 + T - 1), got,
+                        want, n);
+        }
+        std::vector<int> sel(static_cast<size_t>(T) * kIdxTopBlocks);
+        for (int c = 0; c < T; ++c) {  // blocks that the column sees, ascending
+            std::vector<int> all((first_sparse + c + 1) / kIdxPool);
+            for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int>(i);
+            std::shuffle(all.begin(), all.end(), rng);
+            std::sort(all.begin(), all.begin() + kIdxTopBlocks);
+            std::copy(all.begin(), all.begin() + kIdxTopBlocks, sel.begin() + static_cast<size_t>(c) * kIdxTopBlocks);
+        }
+        const int* dsel = t.to(sel);
+        float *want = t.n<float>(n), *got = t.n<float>(n);
+        for (int c = 0; c < T; ++c) {
+            const int seen = first_sparse + c + 1, tail = seen % kIdxPool;
+            for (const auto& [from, to] : {std::make_pair(&hk, kc1), std::make_pair(&hv, vc1)}) {
+                for (int i = 0; i < kIdxTopBlocks; ++i) {
+                    const size_t b = sel[static_cast<size_t>(c) * kIdxTopBlocks + i];
+                    std::copy_n(from->begin() + b * block, block, chosen.begin() + i * block);
+                }
+                std::copy_n(from->begin() + (seen - tail) * cell, tail * cell, chosen.begin() + kIdxTopK * cell);
+                CK(cudaMemcpy(to, chosen.data(), chosen.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            }
+            const size_t at = static_cast<size_t>(c) * kHq * kHd;
+            k_attn<<<dim3(kHq / kAttnNr, 1), 256>>>(q + at, kc1, vc1, qg + 2 * at, want + at, kIdxTopK + tail - 1);
+            CK(cudaDeviceSynchronize());  // before the next column's cells
+        }
+        k_attn_columns<true><<<dim3(kHkv, T), 256>>>(q, kc, vc, qg, dsel, got, first_sparse);
+        CK(cudaGetLastError());
+        expect_same("attn_columns sparse, ranks 2051.." + std::to_string(first_sparse + T - 1), got, want, n);
+    }
+}
+
 // k_router_post and k_hand_finish: the kernels at both ends of a layer's handoff, here with a host that has already
 // answered (or, given_up, with a pass that was given up).
 static void check_fused_handoff(std::mt19937& rng) {
@@ -1609,7 +1670,7 @@ static void check_qsa(std::mt19937& rng) {
                 int* dsel = dev_n<int>(R::kIdxTopBlocks);
                 q4x::k_idx_score<<<dim3((n_vis + 7) / 8, 1), 256>>>(diq, dpool1, dsc, n_vis, rank, inv_sqrt_hd);
                 q4x::k_idx_topk<<<1, q4x::kIdxTopBlocks>>>(dsc, n_vis, dsel, rank);
-                q4x::k_attn_sparse<<<dim3(R::kHq / q4x::kAttnNr, 1), 256>>>(dq, dkc, dvc, dqg, dsel, dy, rank);
+                q4x::k_attn_columns<true><<<dim3(R::kHkv, 1), 256>>>(dq, dkc, dvc, dqg, dsel, dy, rank);
                 CK(cudaGetLastError());
 
                 // Check scoring & top-k against CPU ref.
@@ -1844,6 +1905,7 @@ int main() {
     check_fused_hc(rng);
     check_mix<akd::kQtQ8_0>("Q8_0", rng);
     check_mix<akd::kQtQ6_K>("Q6_K", rng);
+    check_attn_columns(rng);
     check_fused_handoff(rng);
     check_prediction(rng);
     check_fused_experts<akd::kQtQ8_0>("Q8_0", rng);

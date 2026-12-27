@@ -691,7 +691,11 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
     constexpr int kSparseFirstRank = kIdxTopBlocks * kIdxPool + (kIdxPool - 1);  // 2051
     const int c_dense = std::min(T, std::max(0, kSparseFirstRank - pos0));
     if (c_dense > 0) {
-        k_attn<<<dim3(kHq / kAttnNr, c_dense), 256, 0, s>>>(qf, L.kc, L.vc, qg, ya, pos0);
+        if (T > kMaxCols) {
+            k_attn_columns<false><<<dim3(kHkv, c_dense), 256, 0, s>>>(qf, L.kc, L.vc, qg, nullptr, ya, pos0);
+        } else {
+            k_attn<<<dim3(kHq / kAttnNr, c_dense), 256, 0, s>>>(qf, L.kc, L.vc, qg, ya, pos0);
+        }
     }
     const int n_sparse = T - c_dense;
     if (n_sparse > 0) {
@@ -709,7 +713,7 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
                 idx_q + static_cast<size_t>(c0) * kIdxHq * kIdxHd, L.idx_k_pool, b.idx_scores, score_stride, bp,
                 inv_sqrt_hd);
             k_idx_topk<<<bn, kIdxTopBlocks, 0, s>>>(b.idx_scores, score_stride, b.idx_sel, bp);
-            k_attn_sparse<<<dim3(kHq / kAttnNr, bn), 256, 0, s>>>(
+            k_attn_columns<true><<<dim3(kHkv, bn), 256, 0, s>>>(
                 qf + static_cast<size_t>(c_dense + c0) * kHq * kHd, L.kc, L.vc,
                 qg + static_cast<size_t>(c_dense + c0) * kHq * 2 * kHd, b.idx_sel,
                 ya + static_cast<size_t>(c_dense + c0) * kHq * kHd, bp);
@@ -1549,7 +1553,7 @@ ak_status load_kernels(const Q4Engine& e, const std::set<std::pair<int, int>>& s
         kernel_of(k_gdn_conv), kernel_of(k_gdn), kernel_of(k_gdn_gated_norm),
         // Attention, dense and sparse
         kernel_of(k_idx_store_raw), kernel_of(k_idx_pool), kernel_of(k_attn_prep), kernel_of(k_attn),
-        kernel_of(k_idx_q_prep), kernel_of(k_idx_score), kernel_of(k_idx_topk), kernel_of(k_attn_sparse),
+        kernel_of(k_idx_q_prep), kernel_of(k_idx_score), kernel_of(k_idx_topk), kernel_of(k_attn_columns<true>),
         kernel_of(k_quant),
         // MoE and handoff
         kernel_of(k_router), kernel_of(k_swiglu), kernel_of(k_swiglu_expert_group), kernel_of(k_moe_reduce),
