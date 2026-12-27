@@ -165,8 +165,9 @@ typedef struct {
  * layers) of `layer_hits` and `expert_uses` (NULL = no detail) and `n_experts` to the experts per layer
  * of `expert_uses`. The engine always sets both to its real counts and fills min(capacity, count) layers
  * of the arrays that are not NULL; expert_uses only if `n_experts` was its real count.
- * A prefill may read its prompt a second time if experts took too long to come. The counts of uses (hits, layer_hits,
- * cpu_uses, expert_uses) are then those of the second time alone; all others are of what was really done. */
+ * A pass of any call (prefill, forward, round) may run a second time if experts took too long to come. The counts of
+ * uses (hits, layer_hits, cpu_uses, expert_uses) are then those of the second time alone; all others are of what was
+ * really done. */
 typedef struct {
     /* By the tier the expert was found in (TORSION_TIER_*), wherever it was then computed. hits counts uses, one per
      * column and chosen expert. bytes_in[RAM] was copied to VRAM, bytes_in[FILE] was read from the files. */
@@ -211,8 +212,10 @@ typedef struct torsion_engine_desc {
      * tunables: one value per entry of `tunables` above, or NULL for the defaults.
      * placement, io: NULL for engines without experts (qwen35, toy) and for a plain load. vram_bytes
      * reports the VRAM the engine needs besides placement->vram_expert_bytes.
-     * A greedy-only engine reports has_mtp = 0 and n_snapshot_slots = 0; its round, commit, snapshot,
-     * restore and drop_slot return TORSION_ERR_UNSUPPORTED and the host decodes with forward. */
+     * An engine that makes no drafts itself reports has_mtp = 0. It may still verify the caller's: then
+     * round takes LOOKUP and refuses the other kinds. If it cannot, round and commit return
+     * TORSION_ERR_UNSUPPORTED. An engine that reports n_snapshot_slots = 0 returns that from snapshot,
+     * restore and drop_slot. Every engine decodes with forward. */
     torsion_status (*vram_bytes)(const char *gguf, int32_t max_seq, const int32_t *tunables,
                                  const torsion_placement *placement, uint64_t *out);
     torsion_status (*create)(const char *gguf, int32_t max_seq, const int32_t *tunables,
