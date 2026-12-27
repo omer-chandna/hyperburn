@@ -30,8 +30,9 @@
 // left by an earlier pass, finished or failed, releases nothing.
 //
 // Giving up: `aborted` holds the number of the pass that was given up, by the host after an error or by a kernel that
-// waited kHandWaitNs. Every wait of that pass then returns at once. A wait A that ends so leaves a table of nulls, and
-// the later kernels only read and write the engine's own buffers: the pass runs to its end, with useless results.
+// waited kHandWaitNs (WaitClock). Every wait of that pass then returns at once. A wait A that ends so leaves a table of
+// nulls, and the later kernels only read and write the engine's own buffers: the pass runs to its end, with useless
+// results.
 
 #include <atomic>
 #include <cstdint>
@@ -43,11 +44,17 @@ namespace q4x {
 constexpr int kMaxCols = 16;                  // widest forward pass; up to this width the experts run in groups
 constexpr int kMaxPairs = kMaxCols * kNUsed;  // (column, expert) pairs of such a pass, per layer
 constexpr unsigned long long kHandWaitNs = 1000000000ull;  // Windows resets a GPU that hangs for 2 s
+// A wait looks at the timer every 3 to 20 us. The GPU's work for the display may come between two looks and take some
+// ms. What is longer was no wait.
+constexpr unsigned long long kLongestLookNs = 10000000ull;
 
 // A flag has a cache line of its own: one side polls it while the other writes elsewhere.
 struct alignas(64) HandFlag {
     unsigned long long value;
-    unsigned long long by;  // of `aborted`: the layer whose wait was given up
+    // Of `aborted`, set by a kernel: the layer whose wait was given up, how often that wait looked at the timer, and
+    // the longest step from one look to the next.
+    unsigned long long by, looks;
+    long long longest_ns;
 };
 
 struct Handoff {
@@ -56,6 +63,8 @@ struct Handoff {
     HandFlag outputs;  // host -> GPU: out of this layer is written
     HandFlag aborted;  // either: this pass is given up
     alignas(64) unsigned long long idle_ns[2];  // GPU -> host: time spent in waits A and B since create
+    unsigned long long jumps;  // GPU -> host: jumps in these waits (WaitClock), and the last of them
+    long long jump_ns;
 
     // GPU -> host.
     alignas(64) int ids[kMaxPairs];        // column * 8 + k
@@ -64,6 +73,37 @@ struct Handoff {
     // Host -> GPU, by pair.
     alignas(64) const uint8_t* ptrs[kMaxPairs];  // the expert's weights in VRAM, null = computed on the CPU
     alignas(64) float out[kMaxPairs * kD];       // the outputs of the null pairs
+};
+
+// Adds up how long a wait lasts from what the timer shows at each look. NVIDIA promises nothing about the timer, and a
+// wait was once given up after 1 ms by the host's clock. Windows may also suspend the GPU for seconds, while it moves
+// video memory for another program and the host goes on. So no step counts for more than kLongestLookNs, neither a jump
+// of the timer, forwards or backwards, nor a suspension.
+struct WaitClock {
+    unsigned long long last;  // what the timer showed
+    unsigned long long waited = 0, looks = 0;
+    long long longest = 0;         // the longest step, negative if backwards
+    unsigned long long jumps = 0;  // steps that no wait has: beyond kLongestLookNs, or backwards
+    long long jump = 0;            // the last of them
+
+    __host__ __device__ explicit WaitClock(unsigned long long now) : last(now) {}
+
+    __host__ __device__ static unsigned long long size(long long step) {
+        return step < 0 ? 0ull - static_cast<unsigned long long>(step) : static_cast<unsigned long long>(step);
+    }
+
+    __host__ __device__ void look(unsigned long long now) {
+        const long long step = static_cast<long long>(now - last);
+        const unsigned long long ns = size(step);
+        last = now;
+        ++looks;
+        if (ns > size(longest)) longest = step;
+        if (step < 0 || ns > kLongestLookNs) {
+            ++jumps;
+            jump = step;
+        }
+        waited += ns < kLongestLookNs ? ns : kLongestLookNs;
+    }
 };
 
 // ---- Host side
@@ -92,35 +132,41 @@ __device__ __forceinline__ unsigned long long global_ns() {
     return t;
 }
 
-// Spins until flag holds `layer`; false if the pass was given up. One thread of a block. idle: this wait's running
-// total in device memory, copied to idle_out; null if another block of the kernel keeps it.
-__device__ bool hand_wait(const HandFlag& flag, unsigned long long layer, HandFlag& aborted, unsigned long long pass,
-                          unsigned long long* idle, unsigned long long* idle_out) {
+// Spins until `flag` of h holds `layer`; false if the pass was given up. One thread of a block. idle: the running total
+// of wait `which` in device memory, copied to idle_ns; null if another block of the kernel keeps it.
+__device__ bool hand_wait(Handoff* h, const HandFlag& flag, unsigned long long layer, unsigned long long pass,
+                          unsigned long long* idle, int which) {
     const volatile unsigned long long* f = &flag.value;
-    volatile unsigned long long* stop = &aborted.value;
-    const unsigned long long t0 = global_ns();
+    volatile HandFlag* aborted = &h->aborted;
+    WaitClock clock(global_ns());
     bool ok = true;
     for (unsigned round = 1; *f != layer; ++round) {
         // Each access to host memory takes about 1 us, so look for the flag more often than for the rest.
         if (round % 4 != 1) continue;
-        if (*stop == pass) {
+        if (aborted->value == pass) {
             ok = false;
             break;
         }
-        if (global_ns() - t0 > kHandWaitNs) {
-            // The time may have passed with the GPU suspended: Windows does that for seconds while it moves video
-            // memory for another program. The host went on, so look again.
-            if (*f == layer) break;
-            *static_cast<volatile unsigned long long*>(&aborted.by) = layer;
+        clock.look(global_ns());
+        if (clock.waited > kHandWaitNs) {
+            aborted->by = layer;
+            aborted->looks = clock.looks;
+            aborted->longest_ns = clock.longest;
             __threadfence_system();
-            *stop = pass;
+            aborted->value = pass;
             ok = false;
             break;
         }
     }
     if (idle) {
-        *idle += global_ns() - t0;
-        *static_cast<volatile unsigned long long*>(idle_out) = *idle;
+        clock.look(global_ns());
+        idle[which] += clock.waited;
+        volatile Handoff* out = h;
+        out->idle_ns[which] = idle[which];
+        if (clock.jumps > 0) {
+            out->jump_ns = clock.jump;
+            out->jumps = out->jumps + clock.jumps;
+        }
     }
     __threadfence_system();
     return ok;
@@ -174,7 +220,7 @@ __global__ void __launch_bounds__(kMaxPairs)
     k_hand_table(Handoff* h, const uint8_t** ptrs, int pairs, unsigned long long layer, unsigned long long pass,
                  unsigned long long* idle) {
     __shared__ bool ok;
-    if (threadIdx.x == 0) ok = hand_wait(h->table, layer, h->aborted, pass, idle, h->idle_ns);
+    if (threadIdx.x == 0) ok = hand_wait(h, h->table, layer, pass, idle, 0);
     __syncthreads();
     const int p = threadIdx.x;
     if (p >= pairs) return;
@@ -183,7 +229,7 @@ __global__ void __launch_bounds__(kMaxPairs)
 
 // Wait B. One thread.
 __global__ void k_hand_wait(Handoff* h, unsigned long long layer, unsigned long long pass, unsigned long long* idle) {
-    (void)hand_wait(h->outputs, layer, h->aborted, pass, idle + 1, h->idle_ns + 1);
+    (void)hand_wait(h, h->outputs, layer, pass, idle, 1);
 }
 
 // The CPU's outputs into ybuf, for the pairs whose pointer is null. grid (kD / 256, pairs), 256 threads.
@@ -201,7 +247,7 @@ __global__ void __launch_bounds__(256)
                   const float* sg, const float* inj, float* R, unsigned long long layer, unsigned long long pass,
                   unsigned long long* idle) {
     if (threadIdx.x == 0) {
-        (void)hand_wait(h->outputs, layer, h->aborted, pass, blockIdx.x == 0 ? idle + 1 : nullptr, h->idle_ns + 1);
+        (void)hand_wait(h, h->outputs, layer, pass, blockIdx.x == 0 ? idle : nullptr, 1);
     }
     __syncthreads();
     const int i = blockIdx.x * 256 + threadIdx.x;

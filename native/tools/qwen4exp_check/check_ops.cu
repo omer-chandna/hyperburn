@@ -28,6 +28,7 @@
 #include "torsion/cpu.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1114,6 +1115,61 @@ static void check_fused_handoff(std::mt19937& rng) {
     for (Handoff* x : h) CK(cudaFreeHost(x));
 }
 
+// How a wait counts its time: steps as they are, except those no wait can have between two looks. Then a real wait for
+// a host that never answers.
+static void check_wait_clock() {
+    using namespace q4x;
+    const auto report = [](const char* what, bool ok, const std::string& text) {
+        std::printf("%-52s %s%s\n", what, text.c_str(), ok ? "" : "  FAILED");
+        if (!ok) ++g_bad;
+    };
+    const auto expect = [&](const char* what, const WaitClock& c, uint64_t waited, int64_t longest, uint64_t jumps) {
+        const bool ok = c.waited == waited && c.longest == longest && c.jumps == jumps;
+        report(what, ok, "waited " + std::to_string(c.waited) + " ns, longest step " + std::to_string(c.longest) +
+                         ", " + std::to_string(c.jumps) + " jumps");
+    };
+    constexpr uint64_t kStart = 1ull << 60, kStep = 5000, kTwoSeconds = 2000000000;
+    // 1000 looks, with a jump before the 501st.
+    const auto wait = [&](int64_t jump) {
+        uint64_t now = kStart;
+        WaitClock c(now);
+        for (int i = 0; i < 1000; ++i) c.look(now += i == 500 ? static_cast<uint64_t>(jump) : kStep);
+        return c;
+    };
+    const int64_t forwards = kTwoSeconds, backwards = -forwards;
+    expect("wait clock: steady looks", wait(kStep), 1000 * kStep, kStep, 0);
+    expect("wait clock: a jump of 2 s", wait(forwards), 999 * kStep + kLongestLookNs, forwards, 1);
+    expect("wait clock: a jump of 2 s backwards", wait(backwards), 999 * kStep + kLongestLookNs, backwards, 1);
+    expect("wait clock: 1 us backwards", wait(-1000), 999 * kStep + 1000, kStep, 1);
+    expect("wait clock: 9 ms between two looks", wait(9000000), 999 * kStep + 9000000, 9000000, 0);
+    {
+        uint64_t now = kStart;
+        WaitClock c(now);
+        while (c.waited <= kHandWaitNs && now - kStart < kTwoSeconds) c.look(now += kStep);
+        expect("wait clock: a second is a second", c, kHandWaitNs + kStep, kStep, 0);
+        report("wait clock: and ends the wait", now - kStart == kHandWaitNs + kStep,
+               std::to_string(now - kStart) + " ns");
+    }
+
+    Pool m;
+    Handoff* h = nullptr;
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&h), sizeof(Handoff), cudaHostAllocDefault));
+    std::memset(static_cast<void*>(h), 0, sizeof(Handoff));
+    unsigned long long* idle = m.to(std::vector<unsigned long long>(2, 0));
+    const auto t0 = std::chrono::steady_clock::now();
+    k_hand_wait<<<1, 1>>>(h, 7, 5, idle);
+    CK(cudaDeviceSynchronize());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double counted = static_cast<double>(h->idle_ns[1]) * 1e-6;
+    char text[200];
+    std::snprintf(text, sizeof(text), "%.0f ms, counted %.0f, %llu looks, at most %.3f ms apart, %llu jumps", ms,
+                  counted, h->aborted.looks, static_cast<double>(h->aborted.longest_ns) * 1e-6, h->jumps);
+    const bool ended = h->aborted.value == 5 && h->aborted.by == 7 && h->aborted.looks > 10000;
+    report("a wait for nothing ends after 1 s", ended && ms > 990 && ms < 1500 && counted > 1000 && counted < 1100,
+           text);
+    CK(cudaFreeHost(h));
+}
+
 // k_predict: the experts with the highest logits, likeliest first, for every target layer and however many are asked
 // for. Nothing depends on its last bits, so the reference is computed in double.
 static void check_prediction(std::mt19937& rng) {
@@ -2089,6 +2145,7 @@ int main() {
     check_mix<akd::kQtQ6_K>("Q6_K", rng);
     check_attn_columns(rng);
     check_fused_handoff(rng);
+    check_wait_clock();
     check_prediction(rng);
     check_fused_experts<akd::kQtQ8_0>("Q8_0", rng);
     check_fused_experts<akd::kQtQ4_K>("Q4_K", rng);

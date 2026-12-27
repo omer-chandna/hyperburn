@@ -123,11 +123,26 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// Which layer's wait was given up, and what the host was doing.
+// Notes the jumps of the GPU's timer (WaitClock) and logs the first of the process. For a pass that has ended.
+void note_jumps(Q4Engine& e) {
+    if (!e.hy.h) return;
+    const volatile Handoff& h = *e.hy.h;
+    if (h.jumps == e.hy.jumps) return;
+    e.hy.jumps = h.jumps;
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true)) return;
+    std::fprintf(stderr,
+                 "qwen4exp: the GPU's timer went on by %.6f ms between two looks of a wait: it jumped, or the GPU was "
+                 "suspended. That is harmless and logged only once\n",
+                 static_cast<double>(h.jump_ns) * 1e-6);
+}
+
+// Which layer's wait was given up, and what the host was doing. The longest step and the number of looks tell whether
+// the GPU really waited: 50,000 looks or more, some us apart.
 std::string describe_give_up(const Q4Engine& e) {
     const Hybrid& hy = e.hy;
-    const int by =
-        hy.base + static_cast<int>(static_cast<const volatile unsigned long long&>(hy.h->aborted.by) - hy.pass);
+    const volatile HandFlag& aborted = hy.h->aborted;
+    const int by = hy.base + static_cast<int>(aborted.by - hy.pass);
     const double since = ms_since(hy.at.since);
     char host[96];
     if (hy.at.posted) {
@@ -143,10 +158,13 @@ std::string describe_give_up(const Q4Engine& e) {
     }
     char reads[64] = "";
     if (e.reads.under_way()) std::snprintf(reads, sizeof(reads), ", the oldest for %.0f ms", oldest);
-    char text[320];
+    char text[448];
     std::snprintf(text, sizeof(text),
-                  "the GPU gave up at layer %d; the host was %s; reads under way: %llu%s; read directly: %d in %.0f ms",
-                  by, host, static_cast<unsigned long long>(e.reads.count()), reads, hy.at.direct, hy.at.direct_ms);
+                  "the GPU gave up at layer %d; the host was %s; reads under way: %llu%s; read directly: %d in "
+                  "%.0f ms; the GPU looked %llu times, at most %.3f ms apart; jumps of its timer so far: %llu",
+                  by, host, static_cast<unsigned long long>(e.reads.count()), reads, hy.at.direct, hy.at.direct_ms,
+                  static_cast<unsigned long long>(aborted.looks), static_cast<double>(aborted.longest_ns) * 1e-6,
+                  static_cast<unsigned long long>(static_cast<const volatile Handoff*>(hy.h)->jumps));
     return text;
 }
 

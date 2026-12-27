@@ -163,6 +163,7 @@ struct Hybrid {
     bool awaits_files = false;
     bool timed_out = false;  // the running call failed because a wait was given up, and not for another reason
     uint64_t repeated = 0;   // passes run again after that
+    uint64_t jumps = 0;      // of the GPU's timer, seen so far (note_jumps)
     int base = 0, end = 0;  // the layers of the running or last pass
     // What the host is doing for the running pass, for the message of a wait that was given up.
     struct Progress {

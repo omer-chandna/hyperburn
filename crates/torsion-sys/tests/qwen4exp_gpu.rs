@@ -1678,6 +1678,8 @@ fn qwen4exp_steps_survive_slow_reads() {
             number_after(line, "gave up at layer "),
             number_after(line, "the host was at layer ")
         );
+        // It really waited: a look takes a few us.
+        assert!(number_after(line, "the GPU looked ") > 10_000, "{line}");
         assert!(
             (900..3000).contains(&number_after(line, "posted ")),
             "{line}"

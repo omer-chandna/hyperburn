@@ -1865,6 +1865,7 @@ ak_status fetch(Q4Engine& e, int n_out, int32_t* argmax, float* last_logits, int
                                cudaMemcpyDeviceToHost, e.stream)));
     }
     TRY(ck(cudaStreamSynchronize(e.stream)));
+    note_jumps(e);
     if (gave_up(e)) return fail_gave_up(e);
     return flush_stall(e);
 }
