@@ -1155,6 +1155,7 @@ static void check_wait_clock() {
     Handoff* h = nullptr;
     CK(cudaHostAlloc(reinterpret_cast<void**>(&h), sizeof(Handoff), cudaHostAllocDefault));
     std::memset(static_cast<void*>(h), 0, sizeof(Handoff));
+    h->jumps = 3;  // of earlier waits
     unsigned long long* idle = m.to(std::vector<unsigned long long>(2, 0));
     const auto t0 = std::chrono::steady_clock::now();
     k_hand_wait<<<1, 1>>>(h, 7, 5, idle);
@@ -1163,8 +1164,10 @@ static void check_wait_clock() {
     const double counted = static_cast<double>(h->idle_ns[1]) * 1e-6;
     char text[200];
     std::snprintf(text, sizeof(text), "%.0f ms, counted %.0f, %llu looks, at most %.3f ms apart, %llu jumps", ms,
-                  counted, h->aborted.looks, static_cast<double>(h->aborted.longest_ns) * 1e-6, h->jumps);
-    const bool ended = h->aborted.value == 5 && h->aborted.by == 7 && h->aborted.looks > 10000;
+                  counted, h->aborted.looks, static_cast<double>(h->aborted.longest_ns) * 1e-6, h->aborted.jumps);
+    // What it says of the jumps is what they add up to in the end.
+    const bool ended = h->aborted.value == 5 && h->aborted.by == 7 && h->aborted.looks > 10000 &&
+                       h->aborted.jumps == h->jumps && h->jumps >= 3;
     report("a wait for nothing ends after 1 s", ended && ms > 990 && ms < 1500 && counted > 1000 && counted < 1100,
            text);
     CK(cudaFreeHost(h));

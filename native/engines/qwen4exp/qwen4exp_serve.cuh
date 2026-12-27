@@ -164,7 +164,7 @@ std::string describe_give_up(const Q4Engine& e) {
                   "%.0f ms; the GPU looked %llu times, at most %.3f ms apart; jumps of its timer so far: %llu",
                   by, host, static_cast<unsigned long long>(e.reads.count()), reads, hy.at.direct, hy.at.direct_ms,
                   static_cast<unsigned long long>(aborted.looks), static_cast<double>(aborted.longest_ns) * 1e-6,
-                  static_cast<unsigned long long>(static_cast<const volatile Handoff*>(hy.h)->jumps));
+                  static_cast<unsigned long long>(aborted.jumps));
     return text;
 }
 

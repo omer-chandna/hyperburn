@@ -51,10 +51,11 @@ constexpr unsigned long long kLongestLookNs = 10000000ull;
 // A flag has a cache line of its own: one side polls it while the other writes elsewhere.
 struct alignas(64) HandFlag {
     unsigned long long value;
-    // Of `aborted`, set by a kernel: the layer whose wait was given up, how often that wait looked at the timer, and
-    // the longest step from one look to the next.
+    // Of `aborted`, set by a kernel: the layer whose wait was given up, how often that wait looked at the timer, the
+    // longest step from one look to the next, and Handoff::jumps, to which the wait's own are yet to be added.
     unsigned long long by, looks;
     long long longest_ns;
+    unsigned long long jumps;
 };
 
 struct Handoff {
@@ -149,9 +150,11 @@ __device__ bool hand_wait(Handoff* h, const HandFlag& flag, unsigned long long l
         }
         clock.look(global_ns());
         if (clock.waited > kHandWaitNs) {
+            if (*f == layer) break;  // the host may have come since the look before the timer's
             aborted->by = layer;
             aborted->looks = clock.looks;
             aborted->longest_ns = clock.longest;
+            aborted->jumps = static_cast<volatile Handoff*>(h)->jumps + clock.jumps;
             __threadfence_system();
             aborted->value = pass;
             ok = false;
