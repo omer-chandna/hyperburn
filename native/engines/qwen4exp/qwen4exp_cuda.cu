@@ -576,6 +576,12 @@ Tile gemv_tile(const Q4Engine& e, const Mat& m, int ncols) {
     return ncols >= 4 && m.rows >= 8 ? kTile8x4 : kTile2x4;
 }
 
+ak_status check_tile(Tile tile, const Mat& m, int ncols) {
+    if (tile_fits(tile, m.rows, m.K, ncols)) return AK_OK;
+    return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no room for tile %d in a product of %d x %d by %d columns",
+                        static_cast<int>(tile), m.rows, m.K, ncols);
+}
+
 ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* xd, float* y, int ystride, int ncols) {
     const TileFns<LlFn>* t = ll_fns(m.code, m.K);
     if (!t) {

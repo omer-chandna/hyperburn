@@ -1505,7 +1505,8 @@ fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
         assert!(want.logits == got.logits, "after read {nth} failed");
     }
 
-    // Reads later than the 1 s that the GPU waits are ended, and the step reads its experts directly.
+    // The step gives up reads that are later than the 1 s that the GPU waits, which here ends the delay too, and runs
+    // again. It does not wait for them, and leaves none under way.
     eng.prefill(&task.prompt_tokens, 0, &[], false)
         .expect("prefill");
     io.delay_experts(Duration::from_secs(20));
@@ -1593,7 +1594,6 @@ fn qwen4exp_steps_survive_slow_reads() {
             (900..3000).contains(&number_after(line, "the oldest for ")),
             "{line}"
         );
-    }
         assert_eq!(number_after(line, "read directly: "), 0, "{line}");
     }
 }
