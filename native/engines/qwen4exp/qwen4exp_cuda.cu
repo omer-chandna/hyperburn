@@ -1500,13 +1500,13 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
     }
     if (T > kMaxCols) {
         TRY(flush_replay(e));
+        TRY(nothing_due(e));
         return wide_pass(e, tokens, T, pos0, n_out);
     }
     TRY(embed_block(e, tokens, 0, T));
     TRY(submit_ple_rows(e, tokens, T, pos0));
     HybridPass hp;
     std::optional<Running> running;
-        TRY(nothing_due(e));
     if (hybrid) {
         hp = begin_hybrid(e, T);
         running.emplace(e, hp);
@@ -1670,13 +1670,13 @@ ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int
     std::copy(std::begin(e.hits), std::end(e.hits), before.hits);
     before.layer_hits = e.layer_hits;
     before.cpu_uses = e.hy.cpu_uses;
+    before.since.clear();
     const auto run = [&]() -> ak_status {
         TRY(pass(e, tokens, T, pos0, n_out, call.may_wait));
         return fetch(e, n_out, argmax, last_logits);
     };
     const ak_status st = run();
     if (st == AK_OK || !call.start_over()) return st;
-    before.since.clear();
     std::copy(std::begin(before.hits), std::end(before.hits), e.hits);
     e.layer_hits = before.layer_hits;
     for (const size_t key : before.since) --e.ex.uses[key];
@@ -1824,6 +1824,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->vram = pl->total;
     e->layer_hits.assign(static_cast<size_t>(e->m.cfg.n_layers) * 3, 0);
     e->due.gdn.assign(e->m.cfg.n_layers, 0);
+    e->before.since.reserve(static_cast<size_t>(e->m.cfg.n_layers) * kMaxPairs);
     TRY(ck(cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking)));
     TRY(ck(cudaStreamCreateWithFlags(&e->copy_stream, cudaStreamNonBlocking)));
     TRY(ck(cudaEventCreateWithFlags(&e->ev_ids, cudaEventDisableTiming)));
@@ -1842,8 +1843,6 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         for (Mat* mm : {&L.hc_attn_norm, &L.hc_attn_di, &L.hc_attn_up, &L.hc_ffn_norm, &L.hc_ffn_di, &L.hc_ffn_up,
                         &L.qkvz, &L.ba, &L.conv_w, &L.dt_bias, &L.ssm_a, &L.ssm_norm, &L.ssm_out, &L.q, &L.k, &L.v,
                         &L.o, &L.q_norm, &L.k_norm, &L.idx_q_proj, &L.idx_k_proj, &L.idx_q_norm, &L.idx_k_norm,
-    e->before.since.reserve(static_cast<size_t>(e->m.cfg.n_layers) * kMaxPairs);
-    e->before.since.reserve(static_cast<size_t>(e->m.cfg.n_layers) * kMaxPairs);
                         &L.router, &L.sh_gate_inp, &L.sh_gate, &L.sh_up, &L.sh_down}) {
             if (mm->code >= 0) bind(*mm);
         }

@@ -102,7 +102,8 @@ HybridPass begin_hybrid(Q4Engine& e, int T) {
     hp.predicts = e.look.layers > 0 && T == 1;
     hy.last_layer += static_cast<uint64_t>(e.m.cfg.n_layers);
     hy.pass = hp.first;
-    hy.at = {0, false, std::chrono::steady_clock::now()};
+    hy.at = {};
+    hy.at.since = std::chrono::steady_clock::now();
     return hp;
 }
 
@@ -132,14 +133,17 @@ std::string describe_give_up(const Q4Engine& e) {
     }
     char reads[64] = "";
     if (e.reads.under_way()) std::snprintf(reads, sizeof(reads), ", the oldest for %.0f ms", oldest);
-    char text[256];
-    std::snprintf(text, sizeof(text), "the GPU gave up at layer %d; the host was %s; reads under way: %llu%s", by, host,
-                  static_cast<unsigned long long>(e.reads.count()), reads);
+    char text[320];
+    std::snprintf(text, sizeof(text),
+                  "the GPU gave up at layer %d; the host was %s; reads under way: %llu%s; read directly: %d in %.0f ms",
+                  by, host, static_cast<unsigned long long>(e.reads.count()), reads, hy.at.direct, hy.at.direct_ms);
     return text;
 }
 
 // The error of a call one of whose waits was given up. A drive that is too slow is no fault of the device: a server
-// throws the model away after one, and would load it again from the same drive.
+// throws the model away after one, and would load it again from the same drive. The pass runs again (narrow_pass), so a
+// caller gets this error only if the GPU does not end the first try (Call::start_over). If it is stuck, the next call
+// fails with TORSION_ERR_DEVICE.
 ak_status fail_gave_up(Q4Engine& e) {
     e.hy.timed_out = true;
     constexpr double kSeconds = static_cast<double>(kHandWaitNs) * 1e-9;
@@ -382,7 +386,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
     const uint64_t number = hp.first + static_cast<uint64_t>(layer);
     const int pairs = hp.T * kNUsed;
     const uint64_t layer_tick = ex.lfu_tick + 1;
-    hy.at = {layer, true, std::chrono::steady_clock::now()};
+    hy.at = {layer, true, std::chrono::steady_clock::now(), 0, 0};
 
     constexpr int kUnseen = -2;
     std::array<int, kNExp> slot;      // of each expert used here, -1 = not in VRAM
@@ -415,11 +419,11 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
         const int place = ex.ram.place_of[key];  // where it is in RAM, or is being read to
         if (slot[x] == kUnseen) {
             ex.touch(key, e.lfu_age);
+            e.before.since.push_back(key);
             slot[x] = ex.slot_of[key];
             if (slot[x] >= 0 && ex.slot_copying[slot[x]]) slot[x] = -1;
             if (slot[x] >= 0) {
                 ex.slot_last[slot[x]] = ex.lfu_tick;
-            e.before.since.push_back(key);
             } else {
                 missed.push_back({x, -1});
             }
@@ -525,7 +529,10 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
             TRY(read_expert(e.io, L, x, ex.h_fstage[fi]));
             w = ex.h_fstage[fi];
         }
-        e.file_wait_ms += ms_since(t0);
+        const double took = ms_since(t0);
+        ++hy.at.direct;
+        hy.at.direct_ms += took;
+        e.file_wait_ms += took;
         e.bytes_in[TORSION_TIER_FILE] += eb;
         add_jobs(x, w);
         run_jobs(hy);
@@ -535,7 +542,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
     // If the GPU gave up meanwhile, the message is about this layer, though the host is done with it.
     if (!gave_up(e)) {
         hy.awaits_files = false;
-        hy.at = {hp.served, false, std::chrono::steady_clock::now()};
+        hy.at = {hp.served, false, std::chrono::steady_clock::now(), 0, 0};
     }
     *out = {layer, layer_tick, std::move(missed)};
     return AK_OK;

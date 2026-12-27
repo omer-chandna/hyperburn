@@ -16,7 +16,7 @@
 #include "qwen4exp_model.cuh"
 #include "qwen4exp_ops.cuh"
 
-#include <cassert>
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -24,13 +24,13 @@ namespace {
 // Where the caller puts beta and alpha of a layer's T columns: after those that k_gdn_conv fills in.
 float* gdn_ba(const Q4Engine& e, int layer) { return e.b.ba + static_cast<size_t>(e.due.gdn[layer]) * 2 * kHv; }
 
-// The conv and the delta rule of a linear layer, over what is due and T columns of b.qkvz: b.o.
+// The conv and the delta rule of a linear layer, over what is due and T columns of b.qkvz: b.o. Without `save` nothing
+// may be due (nothing_due).
 void launch_gdn_state(Q4Engine& e, int layer, int T, bool save) {
     const Layer& L = e.m.layers[layer];
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     int& due = e.due.gdn[layer];
-    assert(save || due == 0);
     const auto f = [](const Mat& m) { return reinterpret_cast<const float*>(m.w); };
     const float eps = e.m.cfg.eps / static_cast<float>(kDk), scale = 1.0f / std::sqrt(static_cast<float>(kDk));
     const int channels = save ? kGdnSaved : kConvC;
@@ -44,7 +44,6 @@ void launch_gdn_state(Q4Engine& e, int layer, int T, bool save) {
 // PLE's conv over what is due and T columns of b.ple_nv, and its addition to b.R.
 void launch_ple_state(Q4Engine& e, int T, bool save) {
     const Bufs& b = e.b;
-    assert(save || e.due.ple == 0);
     k_ple_conv_add<<<kDH / 128, 128, 0, e.stream>>>(b.ple_nv, b.ple_gv, b.ple_conv_state,
                                                     reinterpret_cast<const __half*>(e.m.ple_conv1d.w), b.R, T,
                                                     b.ple_saved, e.due.ple, save);
@@ -58,6 +57,13 @@ ak_status flush_replay(Q4Engine& e) {
     }
     if (e.due.ple > 0) launch_ple_state(e, 0, true);
     return ck(cudaGetLastError());
+}
+
+// What a pass that writes the states directly requires: the kernels would leave out columns that are due.
+ak_status nothing_due(const Q4Engine& e) {
+    const auto& gdn = e.due.gdn;
+    if (e.due.ple == 0 && std::all_of(gdn.begin(), gdn.end(), [](int n) { return n == 0; })) return AK_OK;
+    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the recurrent state lacks columns of the last pass");
 }
 
 // The first n columns that the last pass computed, of up to kMaxCols, belong to the sequence.
