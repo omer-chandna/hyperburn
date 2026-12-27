@@ -19,6 +19,7 @@
 #include "qwen4exp_fused.cuh"
 #include "qwen4exp_hybrid.cuh"
 #include "qwen4exp_lookahead.cuh"
+#include "qwen4exp_mtp.cuh"
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_ref.h"
 #include "quant_ref.h"
@@ -248,32 +249,37 @@ static void check_pow() {
     CK(cudaFree(db));
 }
 
-// ---- 2. Embedding rows (Q5_K, ggml's dequantize_row_q5_K) into the four streams.
+// ---- 2. Embedding rows (Q5_K or Q6_K, ggml's dequantize_row_q{5,6}_K) into the four streams.
 
-static void check_embed(std::mt19937& rng) {
+template <int code>
+static void check_embed(const std::string& type, std::mt19937& rng) {
     const int T = 3;
-    const size_t rb = akd::qt_bytes(akd::kQtQ5_K, R::kD);
+    const size_t rb = akd::qt_bytes(code, R::kD), bb = akd::qt_block_bytes(code);
     std::vector<uint8_t> rows(rb * T);
     std::uniform_int_distribution<int> byte(0, 255);
     for (auto& b : rows) b = static_cast<uint8_t>(byte(rng));
-    for (size_t blk = 0; blk < rows.size() / 176; ++blk) {  // finite fp16 d and dmin
+    for (size_t blk = 0; blk < rows.size() / bb; ++blk) {  // finite fp16 d and dmin
         const __half d = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -10 - byte(rng) % 8));
+        if (code == akd::kQtQ6_K) {  // has no dmin
+            std::memcpy(&rows[blk * bb + 208], &d, 2);
+            continue;
+        }
         const __half dm = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -12 - byte(rng) % 8));
-        std::memcpy(&rows[blk * 176], &d, 2);
-        std::memcpy(&rows[blk * 176 + 2], &dm, 2);
+        std::memcpy(&rows[blk * bb], &d, 2);
+        std::memcpy(&rows[blk * bb + 2], &dm, 2);
     }
     uint8_t* dr = to_dev(rows);
     float* dR = dev_n<float>(static_cast<size_t>(T) * R::kDH);
-    q4x::k_embed<akd::kQtQ5_K><<<T, 256>>>(dr, rb, dR);
+    q4x::k_embed<code><<<T, 256>>>(dr, rb, dR);
     CK(cudaGetLastError());
     const std::vector<float> got = to_host(dR, static_cast<size_t>(T) * R::kDH);
     std::vector<float> want(static_cast<size_t>(T) * R::kDH);
     for (int c = 0; c < T; ++c) {
         std::vector<float> row(R::kD);
-        akd::ref::dequant_row(akd::kQtQ5_K, rows.data() + c * rb, row.data(), R::kD);
+        akd::ref::dequant_row(code, rows.data() + c * rb, row.data(), R::kD);
         for (int s = 0; s < R::kHc; ++s) std::copy(row.begin(), row.end(), want.begin() + c * R::kDH + s * R::kD);
     }
-    expect_bits("embed Q5_K rows x 4 streams", got.data(), want.data(), got.size());
+    expect_bits("embed " + type + " rows x 4 streams", got.data(), want.data(), got.size());
     CK(cudaFree(dr));
     CK(cudaFree(dR));
 }
@@ -1993,6 +1999,67 @@ static void check_rounds(std::mt19937& rng) {
     }
 }
 
+// ---- The draft layer's own kernels (§3.10). The whole layer, on real weights: check_draft.cu.
+template <int code>
+static void check_draft_input(const std::string& type, std::mt19937& rng) {
+    constexpr int T = 3, kIn = R::kHc * 2 * R::kD;
+    const float eps = 1e-6f;
+    const size_t row = akd::qt_bytes(code, R::kD);
+    const std::vector<uint8_t> rows = random_quant(code, T, R::kD, rng);
+    const std::vector<float> enorm = randn(R::kD, rng, 0.2f, 1.f), hnorm = randn(R::kDH, rng, 0.2f, 1.f);
+    // h of the first column comes from elsewhere than that of the others.
+    std::vector<float> h0 = randn(R::kDH, rng, 3.f), h = randn(static_cast<size_t>(T) * R::kDH, rng, 3.f);
+    for (int i = 0; i < R::kD; ++i) h[i] *= 100.f;  // streams of unequal size: one norm for all of them
+    uint8_t* d_rows = to_dev(rows);
+    float *d_h0 = to_dev(h0), *d_h = to_dev(h), *d_en = to_dev(enorm), *d_hn = to_dev(hnorm);
+    int8_t* xq = dev_n<int8_t>(static_cast<size_t>(T) * kIn);
+    float* xd = dev_n<float>(static_cast<size_t>(T) * kIn / 32);
+    q4x::k_mtp_in<code><<<T, 256>>>(d_rows, row, d_h0, d_h, d_en, d_hn, xq, xd, eps);
+    CK(cudaGetLastError());
+    const std::vector<int8_t> q = to_host(xq, static_cast<size_t>(T) * kIn);
+    const std::vector<float> d = to_host(xd, static_cast<size_t>(T) * kIn / 32);
+    std::vector<float> want(q.size());
+    for (int c = 0; c < T; ++c) {
+        std::vector<float> emb(R::kD);
+        akd::ref::dequant_row(code, rows.data() + c * row, emb.data(), R::kD);
+        R::mtp_in(emb.data(), c == 0 ? h0.data() : &h[static_cast<size_t>(c - 1) * R::kDH], enorm.data(), hnorm.data(),
+                  &want[static_cast<size_t>(c) * kIn], eps);
+    }
+    // The two norms differ in their last bits, so a value may round the other way: it is at most half a step off.
+    std::vector<float> step(d.size()), off(q.size()), zero(q.size());
+    for (size_t i = 0; i < q.size(); ++i) step[i / 32] = std::fmax(step[i / 32], std::fabs(want[i]) / 127.f);
+    for (size_t i = 0; i < q.size(); ++i) off[i] = static_cast<float>(q[i]) - want[i] / step[i / 32];
+    for (float& s : step) s = __half2float(__float2half(s));
+    expect_close("draft input " + type + ", scales", d.data(), step.data(), d.size(), 1e-3, 6e-5);
+    expect_close("draft input " + type + ", steps off", off.data(), zero.data(), off.size(), 0.501, 1.0);
+    for (float* p : {d_h0, d_h, d_en, d_hn, xd}) CK(cudaFree(p));
+    CK(cudaFree(d_rows));
+    CK(cudaFree(xq));
+}
+
+// k_attn_keys writes the cache that k_attn_prep writes.
+static void check_draft_keys(std::mt19937& rng) {
+    constexpr int T = 5, kPos = 3;
+    constexpr size_t kKv = R::kHkv * R::kHd;
+    const float theta_scale = std::pow(1e7f, -2.0f / 64.0f);
+    float* qg = to_dev(randn(static_cast<size_t>(T) * R::kHq * 2 * R::kHd, rng, 2.f));
+    float *k = to_dev(randn(T * kKv, rng, 2.f)), *v = to_dev(randn(T * kKv, rng, 1.f));
+    float *qw = to_dev(randn(R::kHd, rng, 0.2f, 1.f)), *kw = to_dev(randn(R::kHd, rng, 0.2f, 1.f));
+    float* q = dev_n<float>(static_cast<size_t>(T) * R::kHq * R::kHd);
+    __half* cache[4];
+    for (auto& c : cache) c = dev_n<__half>((T + kPos + 1) * kKv);
+    q4x::k_attn_prep<<<dim3((R::kHq + R::kHkv + 7) / 8, T), 256>>>(qg, k, v, qw, kw, q, cache[0], cache[1], kPos, 1e-6f,
+                                                                    theta_scale);
+    q4x::k_attn_keys<<<T, 32 * R::kHkv>>>(k, v, kw, cache[2], cache[3], kPos, 1e-6f, theta_scale);
+    CK(cudaGetLastError());
+    std::vector<uint16_t> got[4];
+    for (int i = 0; i < 4; ++i) got[i] = to_host(reinterpret_cast<uint16_t*>(cache[i]), (T + kPos + 1) * kKv);
+    expect_bits("draft fill, keys = attention's", got[2].data(), got[0].data(), got[0].size());
+    expect_bits("draft fill, values = attention's", got[3].data(), got[1].data(), got[1].size());
+    for (float* p : {qg, k, v, qw, kw, q}) CK(cudaFree(p));
+    for (__half* p : cache) CK(cudaFree(p));
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -2004,7 +2071,7 @@ int main() {
     }
     check_fns();
     check_pow();
-    check_embed(rng);
+    check_embed<akd::kQtQ5_K>("Q5_K", rng);
     check_hc(rng);
     check_gdn(rng);
     check_attn(rng);
@@ -2030,6 +2097,10 @@ int main() {
     check_fused_experts<akd::kQtIQ4_XS>("IQ4_XS", rng);
     check_gemms(rng);
     check_rounds(rng);
+    check_draft_input<akd::kQtQ5_K>("Q5_K", rng);
+    check_draft_input<akd::kQtQ6_K>("Q6_K", rng);
+    check_embed<akd::kQtQ6_K>("Q6_K", rng);
+    check_draft_keys(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

@@ -16,8 +16,8 @@
 // The ops between the products are qwen4exp_ops.cuh, compiled with --use_fast_math to reproduce llama.cpp's arithmetic
 // (rulings PF4 / PF5; CMake sets the flag on this file only).
 //
-// Rounds verify the caller's drafts (qwen4exp_state.cuh). Not yet here: the MTP layer, which makes drafts (layer 40 is
-// not loaded).
+// Rounds verify the caller's drafts (qwen4exp_state.cuh). The model's own draft layer (§3.10, qwen4exp_mtp.cuh) is run,
+// but no round asks it yet: has_mtp is 0.
 //
 // Passes of up to kMaxCols columns compute the experts missing in VRAM on the CPU while the kernels of the whole token
 // are queued (qwen4exp_hybrid.cuh). Wider passes, which read prompts, copy the most used of them to VRAM
@@ -26,17 +26,18 @@
 // Memory: dense trunk weights in VRAM (one allocation), expert VRAM slot cache (LFU with aging, or full preload),
 // chunked RAM expert tier (pinned memory, then ordinary memory), token_embd (Q5_K, 1408 B per row) in pinned host
 // memory with one row copied per token, an fp16 KV cache and fp16 raw + pooled QSA indexer caches for the ten attention
-// layers, f32 GDN states, and a 9-token PLE conv history. Snapshots of the last two are in pinned memory
-// (qwen4exp_state.cuh). Everything is read through torsion_host_io from the shards placement->files names, a pass's
-// n-gram rows through its queue and the rest with read_at; the model is never mapped.
+// layers and the draft layer, f32 GDN states, a 9-token PLE conv history, and the residual that the draft layer goes on
+// from. Snapshots of the last three are in pinned memory (qwen4exp_state.cuh). Everything is read through
+// torsion_host_io from the shards placement->files names, a pass's n-gram rows through its queue and the rest with
+// read_at; the model is never mapped.
 //
 // This file and the headers of its folder are one translation unit: qwen4exp_model.cuh (GGUF headers, model
 // description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_lookahead.cuh (predicting experts),
 // qwen4exp_engine.cuh (the engine's state), qwen4exp_state.cuh (the recurrent state and what is due to it),
 // qwen4exp_hybrid.cuh and qwen4exp_serve.cuh (GPU and host side of the hybrid pass), qwen4exp_wide.cuh (the experts of
-// a wide pass), qwen4exp_ops.cuh (kernels), qwen4exp_fused.cuh (kernels that do several of those kernels' work, for
-// decode; two more, which also exchange data with the host, are in qwen4exp_hybrid.cuh), qwen4exp_columns.cuh (kernels
-// for many columns).
+// a wide pass), qwen4exp_mtp.cuh (the draft layer), qwen4exp_ops.cuh (kernels), qwen4exp_fused.cuh (kernels that do
+// several of those kernels' work, for decode; two more, which also exchange data with the host, are in
+// qwen4exp_hybrid.cuh), qwen4exp_columns.cuh (kernels for many columns).
 
 #include "qwen4exp_columns.cuh"
 #include "qwen4exp_engine.cuh"
@@ -44,6 +45,7 @@
 #include "qwen4exp_fused.cuh"
 #include "qwen4exp_hybrid.cuh"
 #include "qwen4exp_model.cuh"
+#include "qwen4exp_mtp.cuh"
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_serve.cuh"
 #include "qwen4exp_state.cuh"
@@ -97,6 +99,7 @@ constexpr int kLookaheadDefault = 1;
 constexpr int kLookaheadExtraDefault = 0;
 constexpr int kCpuThreadsDefault = 4;   // more do not help: they share the RAM's bandwidth
 constexpr int kSnapshotSlotsDefault = 4;  // as many as the prefix cache uses for one agent
+constexpr int kDraftVocabDefault = 65536;
 constexpr int kFlushLayers = 4;         // Windows holds launches back until something flushes them
 constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime, as qwen35
 constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dense weights
@@ -106,7 +109,8 @@ constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dens
 // ------------------------------------------------------------------------------------------------
 
 enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTRamMargin,
-       kTRamAvailable, kTRefuseVram, kTLookahead, kTLookaheadExtra, kTPfBlock, kTPfSplit, kTSnapshotSlots, kTCount };
+       kTRamAvailable, kTRefuseVram, kTLookahead, kTLookaheadExtra, kTPfBlock, kTPfSplit, kTSnapshotSlots,
+       kTDraftVocab, kTDraftTest, kTCount };
 
 // pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pf_block: the most columns that a pass of more than kMaxCols computes at a time (qwen4exp_wide.cuh). Larger blocks
@@ -131,6 +135,11 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // expert has a place in RAM, or if there is no RAM tier to read into. Neither changes a bit of the output.
 // snapshot_slots: 63 MiB of pinned RAM each, which the experts then lack: 8 cost 1 % of the decoding speed and up to
 // 3.5 % of the reading speed. With too little RAM there are fewer.
+// draft_vocab: drafts are chosen among this many tokens from the start of the vocabulary, the common ones. The draft
+// layer never guesses one beyond; the trunk decides among all of them as ever.
+// draft_test is a test hook: after every prefill, a chain of that many drafts begins with the token it predicted. The
+// drafts' logits, draft_vocab of each, take the place of the prompt's, one draft's after the other's, as many as fit
+// there; 0 fills the rest. If a draft fails, the call fails, but the sequence can go on.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a drive too slow for that a prefill from position 0 runs again as with
@@ -151,6 +160,8 @@ const torsion_tunable kTunables[kTCount] = {
     {"pf_block", 0, 64, 8192, kPfBlockDefault, nullptr},
     {"pf_split", 0, 0, 2, kPfSplitDefault, nullptr},
     {"snapshot_slots", 0, 0, 16, kSnapshotSlotsDefault, nullptr},
+    {"draft_vocab", 0, 1024, 1 << 20, kDraftVocabDefault, nullptr},
+    {"draft_test", 0, 0, kMaxCols - 1, 0, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -242,6 +253,10 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, Bufs* b, std::
     b->ple_nv = b->conv;
     b->ple_conv_state = a.take<float>(static_cast<uint64_t>(kPleHist) * kDH);
     b->ple_saved = a.take<float>(static_cast<uint64_t>(kMaxCols) * kDH);
+    if (m.cfg.draft_layer) {
+        b->mtp_h = a.take<float>(kDH);
+        b->mtp_next = a.take<float>(kDH);
+    }
     b->idx_scores = a.take<float>(static_cast<uint64_t>(kIdxBatch) * (max_seq / kIdxPool));
     b->idx_sel = a.take<int>(static_cast<uint64_t>(kIdxBatch) * kIdxTopBlocks);
     b->logits = a.take<float>(static_cast<uint64_t>(kMaxCols) * m.cfg.vocab);
@@ -615,35 +630,37 @@ ak_status fgemv(const Q4Engine& e, const Mat& m, const float* x, float* y, int y
 
 const float* fp(const Mat& m) { return reinterpret_cast<const float*>(m.w); }
 
-// hc_mix (facts §3.2) on T <= kMaxCols columns of R: cur (f32 + q8_1) and, for a trunk module, inj.
-ak_status hc_mix(const Q4Engine& e, const float* R, const Mat& norm, const Mat& di, const Mat& up, bool head, int T) {
+// hc_mix (facts §3.2) on T <= kMaxCols columns of R: cur (f32 + q8_1) and, unless null, inj. fused: how the streams are
+// averaged (hc_mean); all mixers but the trunk's output head do it so.
+ak_status hc_mix(const Q4Engine& e, const float* R, const Mat& norm, const Mat& di, const Mat& up, bool fused,
+                 float* inj, int T) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     k_hc_norm<<<dim3(kHc, T), 256, 0, s>>>(R, fp(norm), b.xn, b.xq, b.xd, e.m.cfg.eps);
     TRY(gemv(e, di, b.xq, b.xd, b.y, di.rows, T));
     if (T == 1 && up.code == kTrunkCode) {
-        if (head) {
-            k_hc_up_pre<false><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, up.w, b.xn, b.cur, b.cq, b.cd, nullptr);
+        if (fused) {
+            k_hc_up_pre<true><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, up.w, b.xn, b.cur, b.cq, b.cd, inj);
         } else {
-            k_hc_up_pre<true><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, up.w, b.xn, b.cur, b.cq, b.cd, b.inj);
+            k_hc_up_pre<false><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, up.w, b.xn, b.cur, b.cq, b.cd, inj);
         }
         return AK_OK;
     }
-    k_hc_lo<<<T, 256, 0, s>>>(b.y, di.rows, b.loq, b.lod, head ? nullptr : b.inj);
+    k_hc_lo<<<T, 256, 0, s>>>(b.y, di.rows, b.loq, b.lod, inj);
     TRY(gemv(e, up, b.loq, b.lod, b.g, kDH, T));
-    if (head) {
-        k_hc_pre<false><<<dim3(kD / 256, T), 256, 0, s>>>(b.xn, b.g, b.cur, b.cq, b.cd);
-    } else {
+    if (fused) {
         k_hc_pre<true><<<dim3(kD / 256, T), 256, 0, s>>>(b.xn, b.g, b.cur, b.cq, b.cd);
+    } else {
+        k_hc_pre<false><<<dim3(kD / 256, T), 256, 0, s>>>(b.xn, b.g, b.cur, b.cq, b.cd);
     }
     return AK_OK;
 }
 
-using HcMixFn = void (*)(const Bufs&, const Mat& norm, const Mat& up, int T, cudaStream_t);
+using HcMixFn = void (*)(const Bufs&, const float* R, const Mat& norm, const Mat& up, int T, cudaStream_t);
 
 template <int code>
-void hc_mix_launch(const Bufs& b, const Mat& norm, const Mat& up, int T, cudaStream_t s) {
-    k_hc_mix<code><<<hc_mix_grid(T), kHcMixThreads, 0, s>>>(b.R, b.inv, fp(norm), up.w, b.loq, b.lod, b.cur, b.cq, b.cd,
+void hc_mix_launch(const Bufs& b, const float* R, const Mat& norm, const Mat& up, int T, cudaStream_t s) {
+    k_hc_mix<code><<<hc_mix_grid(T), kHcMixThreads, 0, s>>>(R, b.inv, fp(norm), up.w, b.loq, b.lod, b.cur, b.cq, b.cd,
                                                             T);
 }
 
@@ -658,8 +675,8 @@ HcMixFn hc_mix_fn(int code) {
     }
 }
 
-// hc_mix of a trunk module on more columns. combine: first, k_hc_post of the module before, whose output is in b.blk.
-ak_status hc_mix_many(const Q4Engine& e, bool combine, const Mat& norm, const Mat& di, const Mat& up, int T) {
+// hc_mix of a layer's module on more columns. combine: first, k_hc_post of the module before, whose output is in b.blk.
+ak_status hc_mix_many(const Q4Engine& e, float* R, bool combine, const Mat& norm, const Mat& di, const Mat& up, int T) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     const HcMixFn mix = hc_mix_fn(up.code);
@@ -668,14 +685,14 @@ ak_status hc_mix_many(const Q4Engine& e, bool combine, const Mat& norm, const Ma
                             up.code, up.K);
     }
     if (combine) {
-        k_hc_add_norm<true><<<dim3(kHc, T), 256, 0, s>>>(b.R, b.blk, b.inj, fp(norm), b.inv, b.xq, b.xd, e.m.cfg.eps);
+        k_hc_add_norm<true><<<dim3(kHc, T), 256, 0, s>>>(R, b.blk, b.inj, fp(norm), b.inv, b.xq, b.xd, e.m.cfg.eps);
     } else {
-        k_hc_add_norm<false><<<dim3(kHc, T), 256, 0, s>>>(b.R, nullptr, nullptr, fp(norm), b.inv, b.xq, b.xd,
+        k_hc_add_norm<false><<<dim3(kHc, T), 256, 0, s>>>(R, nullptr, nullptr, fp(norm), b.inv, b.xq, b.xd,
                                                           e.m.cfg.eps);
     }
     TRY(gemv(e, di, b.xq, b.xd, b.y, di.rows, T));
     k_hc_lo<<<T, 256, 0, s>>>(b.y, di.rows, b.loq, b.lod, b.inj);
-    mix(b, norm, up, T, s);
+    mix(b, R, norm, up, T, s);
     return AK_OK;
 }
 
@@ -694,6 +711,23 @@ ak_status gdn_block(Q4Engine& e, int layer, int T, bool save, const Snaps& snaps
     return gemv(e, L.ssm_out, b.oq, b.od, b.blk, kD, T);
 }
 
+// §3.8: the QSA indexer's keys of T columns, whose mixed input is in b.cur: always computed and cached from token 0 on.
+// The blocks of 4 tokens that they complete are pooled. raw: scratch [T][kIdxHd].
+ak_status indexer_keys(const Q4Engine& e, const Layer& L, int T, int pos0, float* raw) {
+    cudaStream_t s = e.stream;
+    TRY(fgemv(e, L.idx_k_proj, e.b.cur, raw, kIdxHd, T));
+    const size_t n = static_cast<size_t>(T) * kIdxHd;
+    k_idx_store_raw<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(raw, L.idx_k_raw, pos0, T);
+    const int b_start = pos0 / kIdxPool;
+    const int b_end = (pos0 + T) / kIdxPool;
+    if (b_end > b_start) {
+        const int nb = b_end - b_start;
+        k_idx_pool<<<(nb + 3) / 4, 128, 0, s>>>(L.idx_k_raw, fp(L.idx_k_norm), L.idx_k_pool, b_start, nb,
+                                                e.m.cfg.eps, e.m.cfg.theta_scale);
+    }
+    return AK_OK;
+}
+
 ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
@@ -706,18 +740,7 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
     float* qf = b.o;
     float* ya = b.conv;
 
-    // §3.8 QSA indexer keys: always computed and cached from token 0; completed 4-token blocks are pooled.
-    TRY(fgemv(e, L.idx_k_proj, b.cur, idx_kraw, kIdxHd, T));
-    const size_t n_kraw = static_cast<size_t>(T) * kIdxHd;
-    k_idx_store_raw<<<static_cast<unsigned>((n_kraw + 255) / 256), 256, 0, s>>>(idx_kraw, L.idx_k_raw, pos0, T);
-    const int b_start = pos0 / kIdxPool;
-    const int b_end = (pos0 + T) / kIdxPool;
-    if (b_end > b_start) {
-        const int nb = b_end - b_start;
-        k_idx_pool<<<(nb + 3) / 4, 128, 0, s>>>(L.idx_k_raw, fp(L.idx_k_norm), L.idx_k_pool, b_start, nb,
-                                                e.m.cfg.eps, e.m.cfg.theta_scale);
-    }
-
+    TRY(indexer_keys(e, L, T, pos0, idx_kraw));
     TRY(gemv(e, L.q, b.cq, b.cd, qg, kHq * 2 * kHd, T));
     TRY(gemv(e, L.k, b.cq, b.cd, kin, kHkv * kHd, T));
     TRY(gemv(e, L.v, b.cq, b.cd, vin, kHkv * kHd, T));
@@ -893,6 +916,40 @@ ak_status launch_shared_expert(const Q4Engine& e, const Layer& L, int T) {
     return launch_shared_products(e, L, T);
 }
 
+// The experts of one column that are too large for the VRAM cache (slot_bytes). They are copied for this column alone,
+// behind its outputs in ybuf.
+ak_status uncached_experts(Q4Engine& e, const Layer& L, int layer, const std::vector<int>& used) {
+    ExpertManager& ex = e.ex;
+    const uint64_t eb = layer_expert_bytes(L), outputs = sizeof(float) * kNUsed * kD;
+    if (outputs + used.size() * eb > outputs * e.bc) {
+        return torsion_fail(TORSION_ERR_OOM, "qwen4exp: no room in VRAM for the experts of layer %d; "
+                            "a larger pf_block makes some", layer);
+    }
+    std::array<const uint8_t*, kNExp> weights{};
+    uint8_t* dst = reinterpret_cast<uint8_t*>(e.b.ybuf) + outputs;
+    for (const int x : used) {
+        const size_t key = ExpertManager::key(layer, x);
+        ex.touch(key, e.lfu_age);
+        const uint8_t* ram = ex.ram.find(key);
+        const int tier = ram ? TORSION_TIER_RAM : TORSION_TIER_FILE;
+        const int fi = ex.fstage_next;
+        ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
+        TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
+        if (ram) {
+            stage_ram(ex, key, eb, fi);
+        } else {
+            TRY(read_expert(e.io, L, x, ex.h_fstage[fi]));
+        }
+        TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, e.stream)));
+        TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], e.stream)));
+        weights[x] = dst;
+        dst += eb;
+        count_uses(e, layer, tier, 1);
+        e.bytes_in[tier] += eb;
+    }
+    return expert_group(e, L, 1, 0, weights);
+}
+
 // MoE + shared expert (facts §3.9) of a pass of up to kMaxCols columns with every expert on the GPU: VRAM slot cache
 // (LFU with aging) + RAM tier + file-tier reads, all H2D copies on copy_stream with event sync before the experts'
 // GEMVs. The experts run in groups (expert_group).
@@ -932,6 +989,12 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             count_uses(e, layer, TORSION_TIER_VRAM, static_cast<uint64_t>(count[x]));
         }
         TRY(expert_group(e, L, T, 0, weights));
+        launch_moe_out(e, T);
+        return AK_OK;
+    }
+
+    if (!ex.cacheable(eb)) {  // in the draft layer, which computes one column
+        TRY(uncached_experts(e, L, layer, used));
         launch_moe_out(e, T);
         return AK_OK;
     }
@@ -1075,7 +1138,7 @@ void launch_prediction(Q4Engine& e, const HybridPass& hp, int layer) {
         targets.at[d] = {fp(to.hc_ffn_norm), fp(to.router), e.look.h + d};
     }
     k_predict<<<dim3(kPredictBlocks, n), 256, 0, e.stream>>>(e.b.R, targets, e.look.experts, e.b.rlog, e.b.predicted,
-                                                             hp.first + static_cast<uint64_t>(layer));
+                                                             hp.number(layer));
 }
 
 // The launches of a hybrid MoE layer. Its kernels, like all others of a hybrid pass, are loaded by load_kernels.
@@ -1084,7 +1147,7 @@ ak_status launch_moe_hybrid(Q4Engine& e, const Layer& L, const HybridPass& hp, i
     cudaStream_t s = e.stream;
     Handoff* h = e.hy.h;
     const int pairs = hp.T * kNUsed;
-    const uint64_t number = hp.first + static_cast<uint64_t>(layer);
+    const uint64_t number = hp.number(layer);
     ExpertGroup g;
     TRY(expert_group_of(L, &g));
     const bool one = hp.T == 1;
@@ -1188,12 +1251,19 @@ ak_status ple_block(Q4Engine& e, int c0, int T, bool save, const Snaps& snaps = 
     return AK_OK;
 }
 
+// The token_embd rows of columns [c0, c0 + T) of the pass, from h_rows to b.rows.
+ak_status upload_rows(const Q4Engine& e, int c0, int T) {
+    const uint64_t erb = e.m.embd_row_bytes;
+    return ck(cudaMemcpyAsync(e.b.rows, e.h_rows + static_cast<size_t>(c0) * erb, static_cast<size_t>(T) * erb,
+                              cudaMemcpyHostToDevice, e.stream));
+}
+
 // §3.1: the token_embd rows of columns [c0, c0 + T) of the pass (pinned host) -> four streams.
 ak_status embed_block(const Q4Engine& e, const int32_t* tokens, int c0, int T) {
     const uint64_t erb = e.m.embd_row_bytes;
     uint8_t* rows = e.h_rows + static_cast<size_t>(c0) * erb;
     for (int c = 0; c < T; ++c) std::memcpy(rows + static_cast<size_t>(c) * erb, e.embd.row(tokens[c0 + c]), erb);
-    TRY(ck(cudaMemcpyAsync(e.b.rows, rows, static_cast<size_t>(T) * erb, cudaMemcpyHostToDevice, e.stream)));
+    TRY(upload_rows(e, c0, T));
     if (e.m.embd_code == akd::kQtQ5_K) {
         k_embed<akd::kQtQ5_K><<<T, 256, 0, e.stream>>>(e.b.rows, erb, e.b.R);
     } else {
@@ -1210,28 +1280,85 @@ ak_status layer_trunk(Q4Engine& e, int layer, int T, int pos, bool save, bool co
     const Bufs& b = e.b;
     const bool many = T > kMaxCols;
     if (many) {
-        TRY(hc_mix_many(e, combine, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, T));
+        TRY(hc_mix_many(e, b.R, combine, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, T));
     } else {
-        TRY(hc_mix(e, b.R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, false, T));
+        TRY(hc_mix(e, b.R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, true, b.inj, T));
     }
     if (L.linear) {
         TRY(gdn_block(e, layer, T, save, snaps));
     } else {
         TRY(attn_block(e, L, T, pos));
     }
-    if (many) return hc_mix_many(e, true, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, T);
+    if (many) return hc_mix_many(e, b.R, true, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, T);
     k_hc_post<<<dim3(kDH / 256, T), 256, 0, e.stream>>>(b.R, b.blk, b.inj);
-    return hc_mix(e, b.R, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, false, T);
+    return hc_mix(e, b.R, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, true, b.inj, T);
+}
+
+// The logits of the first `vocab` tokens for the n columns mixed by an output head, and their argmax.
+ak_status lm_head(const Q4Engine& e, int n, int vocab) {
+    const Bufs& b = e.b;
+    Mat output = e.m.output;
+    output.rows = vocab;
+    TRY(gemv(e, output, b.cq, b.cd, b.logits, vocab, n));
+    k_argmax<<<dim3((vocab + 4095) / 4096, n), 256, 0, e.stream>>>(b.logits, vocab, b.best);
+    k_argmax_final<<<1, 32, 0, e.stream>>>(b.best, b.arg, n);
+    return ck(cudaGetLastError());
 }
 
 // §3.5: output head mixer, LM head and argmax for the last n_out of T columns (logits[0..n_out)).
 ak_status output_head(const Q4Engine& e, int T, int n_out) {
+    const float* Rl = e.b.R + static_cast<size_t>(T - n_out) * kDH;
+    TRY(hc_mix(e, Rl, e.m.out_hc_norm, e.m.out_hc_down, e.m.out_hc_up, false, nullptr, n_out));
+    return lm_head(e, n_out, e.m.cfg.vocab);
+}
+
+// ---- The draft layer (§3.10, qwen4exp_mtp.cuh)
+
+// The residual with which n columns enter the layer, into R. Their token_embd rows are in b.rows. h0, h: see k_mtp_in.
+ak_status draft_input(const Q4Engine& e, const float* h0, const float* h, int n, float* R) {
     const Bufs& b = e.b;
-    const float* Rl = b.R + static_cast<size_t>(T - n_out) * kDH;
-    TRY(hc_mix(e, Rl, e.m.out_hc_norm, e.m.out_hc_down, e.m.out_hc_up, true, n_out));
-    TRY(gemv(e, e.m.output, b.cq, b.cd, b.logits, e.m.cfg.vocab, n_out));
-    k_argmax<<<dim3((e.m.cfg.vocab + 4095) / 4096, n_out), 256, 0, e.stream>>>(b.logits, e.m.cfg.vocab, b.best);
-    k_argmax_final<<<1, 32, 0, e.stream>>>(b.best, b.arg, n_out);
+    const DraftMats& d = e.m.draft;
+    constexpr int kIn = kHc * 2 * kD;  // values of a column
+    static_assert(kNUsed * kD * sizeof(float) >= kDH * sizeof(float) + kIn + kIn / 32 * sizeof(float),
+                  "b.ybuf holds a residual and the inputs of its projection");
+    float* xd = b.ybuf + static_cast<size_t>(n) * kDH;
+    int8_t* xq = reinterpret_cast<int8_t*>(xd + static_cast<size_t>(n) * (kIn / 32));
+    if (e.m.embd_code == akd::kQtQ5_K) {
+        k_mtp_in<akd::kQtQ5_K><<<n, 256, 0, e.stream>>>(b.rows, e.m.embd_row_bytes, h0, h, fp(d.enorm), fp(d.hnorm), xq,
+                                                        xd, e.m.cfg.eps);
+    } else {
+        k_mtp_in<akd::kQtQ6_K><<<n, 256, 0, e.stream>>>(b.rows, e.m.embd_row_bytes, h0, h, fp(d.enorm), fp(d.hnorm), xq,
+                                                        xd, e.m.cfg.eps);
+    }
+    return gemv(e, d.eh_proj, xq, xd, R, kD, n * kHc);  // a column per stream
+}
+
+// Fills the layer's caches for the T columns from position pos0 on that the trunk has just computed: their residuals
+// are in b.R, their token_embd rows in h_rows and, of a narrow pass, in b.rows. b.mtp_h is that of position pos0 - 1.
+ak_status mtp_fill(const Q4Engine& e, int T, int pos0) {
+    if (!e.m.cfg.draft_layer) return AK_OK;
+    const Layer& L = *e.m.draft_layer();
+    const Bufs& b = e.b;
+    cudaStream_t s = e.stream;
+    for (int c0 = 0; c0 < T; c0 += e.bc) {
+        const int n = std::min(e.bc, T - c0);
+        const float* h = b.R + static_cast<size_t>(c0) * kDH;
+        float* R = b.ybuf;
+        if (T > kMaxCols) TRY(upload_rows(e, c0, n));
+        TRY(draft_input(e, c0 == 0 ? b.mtp_h : h - kDH, h, n, R));
+        if (n > kMaxCols) {
+            TRY(hc_mix_many(e, R, false, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, n));
+        } else {
+            TRY(hc_mix(e, R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, true, nullptr, n));
+        }
+        float* kin = b.qkvz;
+        float* vin = kin + static_cast<size_t>(n) * kHkv * kHd;
+        TRY(indexer_keys(e, L, n, pos0 + c0, vin + static_cast<size_t>(n) * kHkv * kHd));
+        TRY(gemv(e, L.k, b.cq, b.cd, kin, kHkv * kHd, n));
+        TRY(gemv(e, L.v, b.cq, b.cd, vin, kHkv * kHd, n));
+        k_attn_keys<<<n, 32 * kHkv, 0, s>>>(kin, vin, fp(L.k_norm), L.kc, L.vc, pos0 + c0, e.m.cfg.eps,
+                                            e.m.cfg.theta_scale);
+    }
     return ck(cudaGetLastError());
 }
 
@@ -1449,7 +1576,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
     return AK_OK;
 }
 
-// A pass of more than kMaxCols columns. After it, the residual of all of them is in b.R.
+// A pass of more than kMaxCols columns.
 ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, const Snaps& snaps) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
@@ -1498,8 +1625,38 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
     }
     TRY(ck(cudaGetLastError()));
     if (n_out > 0) TRY(output_head(e, T, n_out));
+    if (e.m.cfg.draft_layer) {
+        TRY(mtp_fill(e, T, pos0));
+        const auto keep = [&](int pos, float* to) {
+            move_words(e.b.R + static_cast<size_t>(pos - 1) * kDH, to, sizeof(float) * kDH, e.stream);
+        };
+        for (const torsion_snap& s : snaps) keep(s.pos, h_in_slot(e, s.slot));
+        keep(T, e.b.mtp_h);
+        if (!ex.full_preload) age_draft_experts(e, T);
+        // The next pass fills h_rows, from which mtp_fill copies.
+        TRY(ck(cudaStreamSynchronize(e.stream)));
+    }
     guard.done = true;
     return AK_OK;
+}
+
+// The MoE of a layer of a narrow pass: hybrid, or copying what is missing in VRAM.
+ak_status narrow_moe(Q4Engine& e, HybridPass& hp, bool hybrid, int layer, int T) {
+    const Layer& L = e.m.layers[layer];
+    if (!hybrid) return moe_block(e, L, layer, T);
+    TRY(serve(e, hp, kMaxLead));  // here too, so that a posted layer does not wait for a whole one's launches
+    // Before its launches: the GPU may post the layer, and wait, while one of them blocks.
+    hp.launched = layer + 1;
+    if (hp.predicts && layer + 1 < e.m.cfg.n_layers) ++e.look.runs;
+    {
+        const Away away(e);
+        TRY(launch_moe_hybrid(e, L, hp, layer));
+    }
+    if (layer % kFlushLayers == 0) {
+        TRY(flush(e, e.stream));
+        hp.flushed = hp.launched;
+    }
+    return serve(e, hp, kMaxLead);
 }
 
 // T columns at positions pos0.. through the trunk; the output head on the last `n_out` columns (logits[0..n_out)).
@@ -1516,6 +1673,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
         // need not know of theirs: a narrow pass ends with the compute stream empty (narrow_pass).
         TRY(finish_promotions(e, true));
     }
+    settle_h(e);
     if (T > kMaxCols) {
         TRY(flush_replay(e));
         TRY(nothing_due(e));
@@ -1526,7 +1684,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
     HybridPass hp;
     std::optional<Running> running;
     if (hybrid) {
-        hp = begin_hybrid(e, T);
+        hp = begin_hybrid(e, T, 0, e.m.cfg.n_layers);
         running.emplace(e, hp);
     }
     for (int l = 0; l < e.m.cfg.n_layers; ++l) {
@@ -1535,33 +1693,51 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
             const Away away(e);
             TRY(ple_block(e, 0, T, true));
         }
-        const Layer& L = e.m.layers[l];
         {
             const Away away(e);
             TRY(layer_trunk(e, l, T, pos0, true));
         }
-        if (hybrid) {
-            TRY(serve(e, hp, kMaxLead));  // here too, so that a posted layer does not wait for a whole one's launches
-            // Before its launches: the GPU may post the layer, and wait, while one of them blocks.
-            hp.launched = l + 1;
-            if (hp.predicts && l + 1 < e.m.cfg.n_layers) ++e.look.runs;
-            {
-                const Away away(e);
-                TRY(launch_moe_hybrid(e, L, hp, l));
-            }
-            if (l % kFlushLayers == 0) {
-                TRY(flush(e, e.stream));
-                hp.flushed = hp.launched;
-            }
-            TRY(serve(e, hp, kMaxLead));
-        } else {
-            TRY(moe_block(e, L, l, T));
-        }
+        TRY(narrow_moe(e, hp, hybrid, l, T));
     }
     TRY(ck(cudaGetLastError()));
-    if (n_out > 0) {
+    {
         const Away away(e);
-        TRY(output_head(e, T, n_out));
+        if (n_out > 0) TRY(output_head(e, T, n_out));
+        TRY(mtp_fill(e, T, pos0));
+    }
+    return hybrid ? serve(e, hp, 0) : AK_OK;
+}
+
+// The rows of the output matrix that drafts are taken from.
+int draft_rows(const Q4Engine& e) { return std::min(e.draft_vocab, e.m.cfg.vocab); }
+
+// One column through the whole draft layer: `token` at position pos, with h. Its residual goes to b.R, its logits and
+// their argmax to b.logits and b.arg. may_wait: as for pass.
+ak_status draft_pass(Q4Engine& e, const float* h, int32_t token, int pos, bool may_wait) {
+    const int layer = e.m.cfg.n_layers;
+    const DraftMats& d = e.m.draft;
+    const bool hybrid = may_wait && e.hy.on;
+    if (hybrid) {
+        e.hy.pool->begin();
+    } else {
+        TRY(finish_promotions(e, true));  // as in pass
+    }
+    std::memcpy(e.h_rows, e.embd.row(token), e.m.embd_row_bytes);
+    TRY(upload_rows(e, 0, 1));
+    TRY(draft_input(e, h, nullptr, 1, e.b.R));
+    TRY(layer_trunk(e, layer, 1, pos, true));
+    HybridPass hp;
+    std::optional<Running> running;
+    if (hybrid) {
+        hp = begin_hybrid(e, 1, layer, layer + 1);
+        running.emplace(e, hp);
+    }
+    TRY(narrow_moe(e, hp, hybrid, layer, 1));
+    TRY(ck(cudaGetLastError()));
+    {
+        const Away away(e);
+        TRY(hc_mix(e, e.b.R, d.head_norm, d.head_down, d.head_up, true, nullptr, 1));
+        TRY(lm_head(e, 1, draft_rows(e)));
     }
     return hybrid ? serve(e, hp, 0) : AK_OK;
 }
@@ -1576,6 +1752,9 @@ ak_status load_kernels(const Q4Engine& e, const std::set<std::pair<int, int>>& s
         e.m.ple_code == akd::kQtIQ4_NL ? kernel_of(k_ple_dequant<akd::kQtIQ4_NL>)
                                        : kernel_of(k_ple_dequant<akd::kQtQ8_0>),
         kernel_of(k_ple_gate_norm), kernel_of(k_ple_conv_add),
+        // The draft layer's own
+        e.m.embd_code == akd::kQtQ5_K ? kernel_of(k_mtp_in<akd::kQtQ5_K>) : kernel_of(k_mtp_in<akd::kQtQ6_K>),
+        kernel_of(k_attn_keys), kernel_of(k_move_words),
         // Hyper-connections
         kernel_of(k_hc_norm), kernel_of(k_hc_lo), kernel_of(k_hc_pre<false>), kernel_of(k_hc_pre<true>),
         kernel_of(k_hc_post), kernel_of(k_hc_up_pre<false>), kernel_of(k_hc_up_pre<true>),
@@ -1598,6 +1777,11 @@ ak_status load_kernels(const Q4Engine& e, const std::set<std::pair<int, int>>& s
             if (const auto* t = ll_fns(code, K)) kernels.push_back((*t)[tile].kernel);
             if (const auto* t = f_fns(code, K)) kernels.push_back((*t)[tile].kernel);
         }
+    }
+    // Its input has a column per stream, so up to four times as many as the pass.
+    if (e.m.cfg.draft_layer) {
+        const Mat& in = e.m.draft.eh_proj;
+        if (const auto* t = ll_fns(in.code, in.K)) kernels.push_back((*t)[kTileWide].kernel);
     }
     for (const Layer& L : e.m.layers) {
         ExpertGroup g;
@@ -1632,7 +1816,8 @@ ak_status init_wide(Q4Engine& e, bool cpu) {
     w.slot_copy.assign(ex.n_slots, 0);
     w.worth.assign(ex.freq.size(), 0.f);
     // Of several copies the last is timed: the first may find the link asleep.
-    const uint64_t bytes = std::min<uint64_t>(e.eset, static_cast<uint64_t>(e.bc) * kNUsed * kD * sizeof(float));
+    const uint64_t ybuf = static_cast<uint64_t>(e.bc) * kNUsed * kD * sizeof(float);
+    const uint64_t bytes = std::min(ex.slot_stride, ybuf);
     double began = 0;
     for (int i = 0; i < 4; ++i) {
         began = now_ms();
@@ -1661,15 +1846,14 @@ void set_lookahead(Q4Engine& e, int layers, int experts) {
     e.look.experts = experts;
 }
 
-// Takes the results of a pass: the argmax of its n_out columns and, unless null, the logits of the last. Waits for the
-// GPU and checks that it waited for nothing in vain. Background copies may go on.
-ak_status fetch(Q4Engine& e, int n_out, int32_t* argmax, float* last_logits) {
+// Takes the results of a pass: the argmax of its n_out columns and, unless null, the logits of the last, over `vocab`
+// tokens. Waits for the GPU and checks that it waited for nothing in vain. Background copies may go on.
+ak_status fetch(Q4Engine& e, int n_out, int32_t* argmax, float* last_logits, int vocab) {
     if (n_out > 0) {
         TRY(ck(cudaMemcpyAsync(argmax, e.b.arg, sizeof(int32_t) * n_out, cudaMemcpyDeviceToHost, e.stream)));
     }
     if (n_out > 0 && last_logits) {
-        const size_t vocab = static_cast<size_t>(e.m.cfg.vocab);
-        TRY(ck(cudaMemcpyAsync(last_logits, e.b.logits + (n_out - 1) * vocab, sizeof(float) * vocab,
+        TRY(ck(cudaMemcpyAsync(last_logits, e.b.logits + static_cast<size_t>(n_out - 1) * vocab, sizeof(float) * vocab,
                                cudaMemcpyDeviceToHost, e.stream)));
     }
     TRY(ck(cudaStreamSynchronize(e.stream)));
@@ -1677,22 +1861,17 @@ ak_status fetch(Q4Engine& e, int n_out, int32_t* argmax, float* last_logits) {
     return flush_stall(e);
 }
 
-// A narrow pass, the argmax of its last n_out columns and, if wanted, the logits of the last of them, once the GPU has
-// ended. If the GPU gave up a wait, most likely because the drive needs more than 1 s for the experts of a layer, the
-// pass runs once more without that limit: how long the caller waits is then up to the drive. It can, since a narrow
-// pass leaves the recurrent state as it was. What the first try replayed into the state belongs there, and is no longer
-// due; what it wrote by position is written again.
-ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int pos0, int n_out, int32_t* argmax,
-                      float* last_logits) {
+// Runs a pass of up to kMaxCols columns, or a draft, and takes its results: run(). If the GPU gave up a wait, most
+// likely because the drive needs more than 1 s for the experts of a layer, it runs once more without that limit
+// (call.may_wait): how long the caller waits is then up to the drive. It can, since neither changes what the first try
+// found (narrow_pass, mtp_draft). what: names it in the message.
+template <class Run>
+ak_status try_twice(Q4Engine& e, Call& call, const std::string& what, const Run& run) {
     UseCounts& before = e.before;
     std::copy(std::begin(e.hits), std::end(e.hits), before.hits);
     before.layer_hits = e.layer_hits;
     before.cpu_uses = e.hy.cpu_uses;
     before.since.clear();
-    const auto run = [&]() -> ak_status {
-        TRY(pass(e, tokens, T, pos0, n_out, call.may_wait));
-        return fetch(e, n_out, argmax, last_logits);
-    };
     const ak_status st = run();
     if (st == AK_OK || !call.start_over()) return st;
     std::copy(std::begin(before.hits), std::end(before.hits), e.hits);
@@ -1700,9 +1879,49 @@ ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int
     for (const size_t key : before.since) --e.ex.uses[key];
     e.hy.cpu_uses = before.cpu_uses;
     ++e.hy.repeated;
-    std::fprintf(stderr, "%s; the pass of %d tokens at %d runs again (%llu so far)\n", torsion_last_error(), T, pos0,
+    std::fprintf(stderr, "%s; %s runs again (%llu so far)\n", torsion_last_error(), what.c_str(),
                  static_cast<unsigned long long>(e.hy.repeated));
     return run();
+}
+
+// A narrow pass, the argmax of its last n_out columns and, if wanted, the logits of the last of them, once the GPU has
+// ended. It can run a second time, since it leaves the recurrent state as it was. What the first try replayed into the
+// state belongs there, and is no longer due; what it wrote by position is written again.
+ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int pos0, int n_out, int32_t* argmax,
+                      float* last_logits) {
+    const std::string what = "the pass of " + std::to_string(T) + " tokens at " + std::to_string(pos0);
+    return try_twice(e, call, what, [&]() -> ak_status {
+        TRY(pass(e, tokens, T, pos0, n_out, call.may_wait));
+        return fetch(e, n_out, argmax, last_logits, e.m.cfg.vocab);
+    });
+}
+
+// §3.10: what the draft layer takes for the token after `token`, which is at position pos. h: that of the position
+// before, b.mtp_h, or b.mtp_next if `token` is itself the draft made last. logits: of draft_rows tokens, may be null.
+// It can run a second time, since h stays as it is until the draft is there.
+ak_status mtp_draft(Q4Engine& e, Call& call, const float* h, int32_t token, int pos, int32_t* out, float* logits) {
+    TRY(try_twice(e, call, "the draft at " + std::to_string(pos), [&]() -> ak_status {
+        TRY(draft_pass(e, h, token, pos, call.may_wait));
+        return fetch(e, 1, out, logits, draft_rows(e));
+    }));
+    move_words(e.b.R, e.b.mtp_next, sizeof(float) * kDH, e.stream);
+    return ck(cudaGetLastError());
+}
+
+// k drafts for what follows `token`, which itself follows the sequence. logits: as many drafts' as fit into a
+// vocabulary's, may be null. The sequence stays as it is, also if a draft fails: what drafts write lies behind it.
+ak_status draft_chain(Q4Engine& e, int32_t token, int k, int32_t* out, float* logits) {
+    if (!e.m.cfg.draft_layer) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: this model has no draft layer");
+    e.seq_tokens.resize(static_cast<size_t>(e.p));  // a restore leaves more, which the drafts overwrite
+    Call call(e);
+    settle_h(e);
+    const int rows = draft_rows(e);
+    for (int i = 0; i < k; ++i) {
+        float* to = logits && (i + 1) * rows <= e.m.cfg.vocab ? logits + static_cast<size_t>(i) * rows : nullptr;
+        TRY(mtp_draft(e, call, i == 0 ? e.b.mtp_h : e.b.mtp_next, i == 0 ? token : out[i - 1], e.p + i, &out[i], to));
+    }
+    call.ok = true;
+    return AK_OK;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1786,6 +2005,8 @@ void apply_tunables(Q4Engine& e, const std::array<int32_t, kTCount>& t) {
     e.tunables.assign(t.begin(), t.end());
     e.lfu_age = t[kTLfuAge];
     e.pf_split = t[kTPfSplit];
+    e.draft_vocab = t[kTDraftVocab];
+    e.draft_test = t[kTDraftTest];
     Hybrid& hy = e.hy;
     if (!hy.h) return;
     const int threads = t[kTCpuThreads] > 0 ? t[kTCpuThreads]
@@ -1840,7 +2061,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->tc = pass_cols(t);
     e->bc = block_cols(t);
     e->vram = pl->total;
-    e->layer_hits.assign(static_cast<size_t>(e->m.cfg.n_layers) * 3, 0);
+    e->layer_hits.assign(static_cast<size_t>(e->m.expert_layers()) * 3, 0);
     e->due.gdn.assign(e->m.cfg.n_layers, 0);
     e->before.since.reserve(static_cast<size_t>(e->m.cfg.n_layers) * kMaxPairs);
     TRY(ck(cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking)));
@@ -1869,6 +2090,10 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
                     &e->m.ple_conv1d, &e->m.out_hc_norm, &e->m.out_hc_down, &e->m.out_hc_up, &e->m.output}) {
         bind(*mm);
     }
+    if (e->m.cfg.draft_layer) {
+        DraftMats& d = e->m.draft;
+        for (Mat* mm : {&d.enorm, &d.hnorm, &d.eh_proj, &d.head_norm, &d.head_down, &d.head_up}) bind(*mm);
+    }
     // Buffers, caches, states.
     const uint64_t bb = buffer_bytes(e->m, e->tc, e->bc, max_seq);
     TRY(alloc_vram(bb, &e->arena, t[kTRefuseVram] == 2));
@@ -1877,7 +2102,6 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
     // Pinned host memory + expert tiers.
     TRY(load_embd(e.get()));
-    e->eset = expert_set_bytes(e->m);
     void* q = nullptr;
     TRY(pin(static_cast<uint64_t>(e->tc) * e->m.embd_row_bytes, "embedding rows", &q));
     e->h_rows = static_cast<uint8_t*>(q);
@@ -1887,8 +2111,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->h_ids = static_cast<int*>(q);
     TRY(pin(sizeof(const uint8_t*) * kMaxGroups * kMaxPairs, "expert pair tables", &q));
     e->h_pair_ptrs = static_cast<const uint8_t**>(q);
-    TRY(init_experts(e->ex, e->m, e->io, placement, e->eset, e->copy_stream, free_b, total_b,
-                     t[kTRefuseVram] == 3));
+    TRY(init_experts(e->ex, e->m, e->io, placement, e->copy_stream, free_b, total_b, t[kTRefuseVram] == 3));
     e->vram = pl->total + e->ex.vram_bytes;
     TRY(init_wide(*e, t[kTExpertCompute] != 0));
     if (t[kTExpertCompute] != 0 && !e->ex.full_preload) {  // a full preload misses nothing
@@ -2054,7 +2277,7 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
             for (; next != snaps + n_snaps && next->pos <= c0 + T; ++next) here.push_back({next->pos - c0, next->slot});
             if (T > kMaxCols) {
                 TRY(pass(e, tokens + c0, T, c0, last ? 1 : 0, true, here));
-                if (last) TRY(fetch(e, 1, &f0, last_logits));
+                if (last) TRY(fetch(e, 1, &f0, last_logits, e.m.cfg.vocab));
             } else {
                 TRY(narrow_pass(e, call, tokens + c0, T, c0, last ? 1 : 0, &f0, last_logits));
                 TRY(accept_with_snaps(e, T, here));
@@ -2069,7 +2292,10 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         e.ready = true;
         e.restored = false;
         *first = f0;
-        return TORSION_OK;
+        if (e.draft_test == 0) return TORSION_OK;
+        if (last_logits) std::fill_n(last_logits, e.m.cfg.vocab, 0.f);
+        std::array<int32_t, kMaxCols> drafts{};
+        return draft_chain(e, f0, std::min(e.draft_test, e.max_seq - n), drafts.data(), last_logits);
     });
 }
 
@@ -2119,7 +2345,10 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
             // About layers that miss an expert: with all of them in VRAM these change nothing.
             const bool hybrid = i == kTExpertCompute || i == kTCpuThreads || i == kTPromoteMax ||
                                 i == kTLookahead || i == kTLookaheadExtra;
-            if (i == kTLfuAge || i == kTPfSplit || (hybrid && (e.hy.h || e.ex.full_preload))) continue;
+            if (i == kTLfuAge || i == kTPfSplit || i == kTDraftVocab || i == kTDraftTest ||
+                (hybrid && (e.hy.h || e.ex.full_preload))) {
+                continue;
+            }
             return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: this engine cannot change %s after create",
                                 kTunables[i].name);
         }
@@ -2134,7 +2363,7 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
     });
 }
 
-// Verifies lookup drafts. Rounds with drafts of the MTP head come with that layer.
+// Verifies lookup drafts. Rounds with drafts of the draft layer are yet to come.
 torsion_status q_round(torsion_engine* eng, const torsion_round_in* in, torsion_round_out* out) {
     return torsion_guard([&]() -> torsion_status {
         if (!eng || !in || !out) return torsion_fail(TORSION_ERR_INVALID, "round: NULL argument");
@@ -2278,12 +2507,12 @@ torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
     st->file_wait_ms = e.file_wait_ms;
     st->ram_pinned_bytes = e.ex.pinned_bytes;
     st->ram_pageable_bytes = e.ex.ordinary_bytes;
-    const int32_t n = std::max(0, std::min(st->n_layers, e.m.cfg.n_layers));
+    const int32_t n = std::max(0, std::min(st->n_layers, e.m.expert_layers()));
     if (st->layer_hits) std::copy_n(e.layer_hits.begin(), static_cast<size_t>(n) * 3, st->layer_hits);
     if (st->expert_uses && st->n_experts == kNExp) {
         std::copy_n(e.ex.uses.begin(), static_cast<size_t>(n) * kNExp, st->expert_uses);
     }
-    st->n_layers = e.m.cfg.n_layers;
+    st->n_layers = e.m.expert_layers();
     st->n_experts = kNExp;
     return TORSION_OK;
 }

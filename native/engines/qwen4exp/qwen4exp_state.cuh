@@ -12,6 +12,9 @@
 //
 // That a pass changes no state by itself also allows one that failed to be run again.
 //
+// The draft layer (qwen4exp_mtp.cuh) needs the trunk's residual one position back. For the first column of a pass, that
+// is a state as well: the residual of the last column that counts, which stays in b.R until something needs it.
+//
 // A snapshot is a copy of the recurrent states after a prefix, in pinned memory. The attention caches are not in it:
 // restore() asks whether they still hold the prefix. That goes for the indexer's pooled keys too, whatever was written
 // after the prefix: the block of four tokens that is open at its end is pooled again by the pass that completes it, from
@@ -72,6 +75,15 @@ void launch_ple_state(Q4Engine& e, int c0, int T, bool save, int from = 0) {
     e.due.ple = 0;
 }
 
+// Keeps the residual of the last column that is due, before b.R is written again. from: as below.
+void settle_h(Q4Engine& e, int from = 0) {
+    if (e.due.h > 0) {
+        const int last = from + e.due.h - 1;
+        move_words(e.b.R + static_cast<size_t>(last) * kDH, e.b.mtp_h, sizeof(float) * kDH, e.stream);
+    }
+    e.due.h = 0;
+}
+
 // Puts what is due into the states. They alone describe the committed sequence then. from: the first saved column that
 // is due, if those before it are in the states already.
 ak_status flush_replay(Q4Engine& e, int from = 0) {
@@ -79,13 +91,15 @@ ak_status flush_replay(Q4Engine& e, int from = 0) {
         if (e.due.gdn[l] > 0) launch_gdn_state(e, l, 0, 0, true, from);
     }
     if (e.due.ple > 0) launch_ple_state(e, 0, 0, true, from);
+    settle_h(e, from);
     return ck(cudaGetLastError());
 }
 
 // What a pass that writes the states directly requires: the kernels would leave out columns that are due.
 ak_status nothing_due(const Q4Engine& e) {
     const auto& gdn = e.due.gdn;
-    if (e.due.ple == 0 && std::all_of(gdn.begin(), gdn.end(), [](int n) { return n == 0; })) return AK_OK;
+    const bool none = std::all_of(gdn.begin(), gdn.end(), [](int n) { return n == 0; });
+    if (none && e.due.ple == 0 && e.due.h == 0) return AK_OK;
     return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the recurrent state lacks columns of the last pass");
 }
 
@@ -93,6 +107,7 @@ ak_status nothing_due(const Q4Engine& e) {
 void accept_columns(Q4Engine& e, int n) {
     for (int l = 0; l < e.m.cfg.n_layers; ++l) e.due.gdn[l] = e.m.layers[l].linear ? n : 0;
     e.due.ple = n;
+    e.due.h = e.m.cfg.draft_layer ? n : 0;
 }
 
 // The state before the first token.
@@ -102,6 +117,7 @@ ak_status reset_state(Q4Engine& e) {
         TRY(ck(cudaMemsetAsync(L.conv_state, 0, sizeof(float) * kLinearState, e.stream)));
     }
     TRY(ck(cudaMemsetAsync(e.b.ple_conv_state, 0, sizeof(float) * kPleHist * kDH, e.stream)));
+    if (e.m.cfg.draft_layer) TRY(ck(cudaMemsetAsync(e.b.mtp_h, 0, sizeof(float) * kDH, e.stream)));
     accept_columns(e, 0);
     e.round = 0;
     e.seq_tokens.clear();
@@ -110,16 +126,16 @@ ak_status reset_state(Q4Engine& e) {
 
 // ---- Snapshots
 //
-// A slot holds the states of the linear layers, one after the other, and then PLE's history. Behind that is the place for
-// what the attention caches may one day no longer keep, such as the indexer's raw keys of the open block (design 4.7).
-// The planner counts SNAPSHOT_SLOT_BYTES for a slot, 0.9 MiB more than it has now.
+// A slot holds the states of the linear layers, one after the other, then PLE's history and the draft layer's residual.
+// Behind that is the place for what the attention caches may one day no longer keep, such as the indexer's raw keys of
+// the open block (design 4.7). The planner counts SNAPSHOT_SLOT_BYTES for a slot, 0.9 MiB more than it has now.
 
 // Snapshots a pass takes: at column `pos` of what it computes, counted from 1 on, into `slot`.
 using Snaps = std::vector<torsion_snap>;
 
 uint64_t slot_floats(const Model& m) {
     const auto linear = std::count_if(m.layers.begin(), m.layers.end(), [](const Layer& L) { return L.linear; });
-    return static_cast<uint64_t>(linear) * kLinearState + kPleHist * kDH;
+    return static_cast<uint64_t>(linear) * kLinearState + kPleHist * kDH + (m.cfg.draft_layer ? kDH : 0);
 }
 
 // Where a slot has the state of a layer, or for n_layers PLE's.
@@ -128,6 +144,8 @@ float* in_slot(const Q4Engine& e, int slot, int layer) {
     const auto before = std::count_if(layers.begin(), layers.begin() + layer, [](const Layer& L) { return L.linear; });
     return e.slots.state[slot] + static_cast<size_t>(before) * kLinearState;
 }
+
+float* h_in_slot(const Q4Engine& e, int slot) { return in_slot(e, slot, e.m.cfg.n_layers) + kPleHist * kDH; }
 
 // Pins as many slots as were asked for and fit beside `margin` bytes of available RAM. available: as in RamLimits.
 void make_slots(Q4Engine& e, int asked, uint64_t margin, uint64_t available) {
@@ -164,18 +182,20 @@ ak_status save_states(const Q4Engine& e, int slot) {
         if (e.m.layers[l].linear) save_state(e, slot, l);
     }
     save_state(e, slot, e.m.cfg.n_layers);
+    if (e.m.cfg.draft_layer) move_words(e.b.mtp_h, h_in_slot(e, slot), sizeof(float) * kDH, e.stream);
     return ck(cudaGetLastError());
 }
 
 // And back.
 ak_status load_states(const Q4Engine& e, int slot) {
-    const auto load = [&](float* to, int layer, size_t n) {
-        return ck(cudaMemcpyAsync(to, in_slot(e, slot, layer), n * sizeof(float), cudaMemcpyHostToDevice, e.stream));
+    const auto load = [&](float* to, const float* from, size_t n) {
+        return ck(cudaMemcpyAsync(to, from, n * sizeof(float), cudaMemcpyHostToDevice, e.stream));
     };
     for (int l = 0; l < e.m.cfg.n_layers; ++l) {
-        if (e.m.layers[l].linear) TRY(load(e.m.layers[l].conv_state, l, kLinearState));
+        if (e.m.layers[l].linear) TRY(load(e.m.layers[l].conv_state, in_slot(e, slot, l), kLinearState));
     }
-    return load(e.b.ple_conv_state, e.m.cfg.n_layers, kPleHist * kDH);
+    if (e.m.cfg.draft_layer) TRY(load(e.b.mtp_h, h_in_slot(e, slot), kDH));
+    return load(e.b.ple_conv_state, in_slot(e, slot, e.m.cfg.n_layers), kPleHist * kDH);
 }
 
 // Launches the kernels of a state for T columns without saving them: launch(c0, n) up to each snapshot, whose copy

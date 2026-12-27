@@ -49,14 +49,18 @@ void count_uses(Q4Engine& e, int layer, int tier, uint64_t n) {
     e.layer_hits[static_cast<size_t>(layer) * 3 + tier] += n;
 }
 
-// One hybrid pass. Layers are launched first and served by the host in the same order, up to kMaxLead behind.
+// One hybrid pass, over the trunk's layers or the draft layer alone. Layers are launched first and served by the host
+// in the same order, up to kMaxLead behind.
 struct HybridPass {
     int T = 0;
-    uint64_t first = 0;  // layer l has the number first + l, the pass the number first
-    int launched = 0, served = 0;  // a layer counts as launched from its handoff's first kernel on
-    int flushed = 0;     // layers launched at the last flush
+    int base = 0;        // its first layer
+    uint64_t first = 0;  // that layer's number, and the pass's
+    int launched = 0, served = 0;  // the layers before these are: from its handoff's first kernel on, and altogether
+    int flushed = 0;               // launched, at the last flush
     int promoted = 0;    // background copies started by this pass
     bool predicts = false;  // its layers predict the experts of later ones
+
+    uint64_t number(int layer) const { return first + static_cast<uint64_t>(layer - base); }
 };
 
 // While one lives, another thread may serve. For calls of the driver, and nothing that uses the host's state.
@@ -94,15 +98,20 @@ private:
     Q4Engine& e;
 };
 
-HybridPass begin_hybrid(Q4Engine& e, int T) {
+// Layers [base, end) for T columns.
+HybridPass begin_hybrid(Q4Engine& e, int T, int base, int end) {
     Hybrid& hy = e.hy;
     HybridPass hp;
     hp.T = T;
+    hp.base = hp.launched = hp.served = hp.flushed = base;
     hp.first = hy.last_layer + 1;
-    hp.predicts = e.look.layers > 0 && T == 1;
-    hy.last_layer += static_cast<uint64_t>(e.m.cfg.n_layers);
+    hp.predicts = e.look.layers > 0 && T == 1 && end - base > 1;
+    hy.last_layer += static_cast<uint64_t>(end - base);
     hy.pass = hp.first;
+    hy.base = base;
+    hy.end = end;
     hy.at = {};
+    hy.at.layer = base;
     hy.at.since = std::chrono::steady_clock::now();
     return hp;
 }
@@ -117,12 +126,13 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 // Which layer's wait was given up, and what the host was doing.
 std::string describe_give_up(const Q4Engine& e) {
     const Hybrid& hy = e.hy;
-    const int by = static_cast<int>(static_cast<const volatile unsigned long long&>(hy.h->aborted.by) - hy.pass);
+    const int by =
+        hy.base + static_cast<int>(static_cast<const volatile unsigned long long&>(hy.h->aborted.by) - hy.pass);
     const double since = ms_since(hy.at.since);
     char host[96];
     if (hy.at.posted) {
         std::snprintf(host, sizeof(host), "at layer %d, posted %.0f ms before", hy.at.layer, since);
-    } else if (hy.at.layer < e.m.cfg.n_layers) {
+    } else if (hy.at.layer < hy.end) {
         std::snprintf(host, sizeof(host), "at layer %d, its post not seen for %.0f ms", hy.at.layer, since);
     } else {
         std::snprintf(host, sizeof(host), "done with all layers for %.0f ms", since);
@@ -141,7 +151,7 @@ std::string describe_give_up(const Q4Engine& e) {
 }
 
 // The error of a call one of whose waits was given up. A drive that is too slow is no fault of the device: a server
-// throws the model away after one, and would load it again from the same drive. The pass runs again (narrow_pass), so a
+// throws the model away after one, and would load it again from the same drive. The pass runs again (try_twice), so a
 // caller gets this error only if the GPU does not end the first try (Call::start_over). If it is stuck, the next call
 // fails with TORSION_ERR_DEVICE.
 ak_status fail_gave_up(Q4Engine& e) {
@@ -169,7 +179,7 @@ ak_status flush(Q4Engine& e, cudaStream_t s) {
 void take_predictions(Q4Engine& e, const HybridPass& hp, int layer) {
     Lookahead& la = e.look;
     ExpertManager& ex = e.ex;
-    const uint64_t number = hp.first + static_cast<uint64_t>(layer);
+    const uint64_t number = hp.number(layer);
     for (int d = 1; d <= la.layers && layer + d < e.m.cfg.n_layers; ++d) {
         const Prediction& made = la.h[d - 1];
         if (la.taken[d - 1] == number || hand_load(made.posted) != number) continue;
@@ -193,12 +203,12 @@ void take_predictions(Q4Engine& e, const HybridPass& hp, int layer) {
 // What the host does for later layers while it has none to serve: takes the reads that have ended and starts those of
 // wanted experts, a few at a time, because the disk shares its speed among them and what a layer turns out to need.
 ak_status look_ahead(Q4Engine& e, const HybridPass& hp) {
-    if (!hp.predicts || hp.served == 0) return AK_OK;
+    if (!hp.predicts || hp.served == hp.base) return AK_OK;
     if (e.reads.under_way()) TRY(take_reads(e, 0));
     take_predictions(e, hp, hp.served - 1);
     Lookahead& la = e.look;
     ExpertManager& ex = e.ex;
-    const uint64_t number = hp.first + static_cast<uint64_t>(hp.served - 1);
+    const uint64_t number = hp.number(hp.served - 1);
     size_t done = 0;
     for (; done < la.wanted.size() && la.under_way < kMaxReadsAhead; ++done) {
         const Lookahead::Wanted& w = la.wanted[done];
@@ -228,7 +238,7 @@ ak_status await_post(Q4Engine& e, const HybridPass& hp, uint64_t number) {
         const auto now = std::chrono::steady_clock::now();
         if (now < check) continue;
         TRY(flush(e, e.stream));  // also reports a failed kernel
-        if (hp.first + static_cast<uint64_t>(hp.served) != number || e.hy.failed != TORSION_OK) return AK_OK;
+        if (hp.number(hp.served) != number || e.hy.failed != TORSION_OK) return AK_OK;
         if (now - t0 > kHostWait) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU does not respond");
         // The time the driver kept this thread is not the GPU's.
         const auto back = std::chrono::steady_clock::now();
@@ -281,10 +291,13 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
     TRY(finish_promotions(e, false));
     // The stand-in has served since: the staging slots may hold other experts now, and the ticks are old.
     if (hp.served != layer + 1 || e.hy.failed != TORSION_OK) return AK_OK;
-    // The budget is spread over the layers, or the first ones would use it up.
+    // The budget is that of a pass through the trunk, spread over its layers, or the first ones would use it up. The
+    // draft layer gets as much as one of those.
     const int NL = e.m.cfg.n_layers;
-    const int budget = (e.hy.promote_max * (layer + 1) + NL - 1) / NL;
+    const int budget = (e.hy.promote_max * (layer + 1 - hp.base) + NL - 1) / NL;
     if (hp.promoted >= budget || missed.empty()) return AK_OK;
+    const uint64_t eb = layer_expert_bytes(e.m.layers[layer]);
+    if (!ex.cacheable(eb)) return AK_OK;
     auto uses = [&](const Missed& m) { return ex.freq[ExpertManager::key(layer, m.x)]; };
     auto in_ram = [&](const Missed& m) { return ex.ram.find(ExpertManager::key(layer, m.x)) != nullptr; };
     auto free_stage = [&] {
@@ -296,7 +309,6 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
     // A copy holds on to its staging slot. Leave enough of them for the next reads, which may not wait for a copy.
     int stages = kFileStage - kNUsed;
     for (const bool busy : ex.stage_busy) stages -= busy ? 1 : 0;
-    const uint64_t eb = layer_expert_bytes(e.m.layers[layer]);
     struct Copy {
         uint8_t* to;
         const uint8_t* from;
@@ -383,7 +395,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
     Handoff& h = *hy.h;
     const int layer = hp.served;
     const Layer& L = e.m.layers[layer];
-    const uint64_t number = hp.first + static_cast<uint64_t>(layer);
+    const uint64_t number = hp.number(layer);
     const int pairs = hp.T * kNUsed;
     const uint64_t layer_tick = ex.lfu_tick + 1;
     hy.at = {layer, true, std::chrono::steady_clock::now(), 0, 0};
@@ -409,7 +421,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
     };
 
     // The GPU overwrites them after `table`.
-    if (hp.predicts && layer > 0) take_predictions(e, hp, layer - 1);
+    if (hp.predicts && layer > hp.base) take_predictions(e, hp, layer - 1);
     hy.jobs.clear();
     for (int p = 0; p < pairs; ++p) {
         const int x = static_cast<const volatile int*>(h.ids)[p];
@@ -557,7 +569,7 @@ void serve_instead(Q4Engine& e) {
     torsion::cpu::set_default_float_env();
     const torsion_status st = torsion_guard([&]() -> torsion_status {
         while (hp.served < hp.launched) {
-            const uint64_t number = hp.first + static_cast<uint64_t>(hp.served);
+            const uint64_t number = hp.number(hp.served);
             const auto t0 = std::chrono::steady_clock::now();
             while (hand_load(hy.h->posted) != number) {
                 if (hy.stand_in->wanted() || std::chrono::steady_clock::now() - t0 > kPatience) return TORSION_OK;
@@ -582,7 +594,7 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
         if (e.hy.failed != TORSION_OK) return torsion_fail(e.hy.failed, "%s", e.hy.failure.c_str());
         if (hp.served == hp.launched) return AK_OK;
         const int layer = hp.served;
-        const uint64_t number = hp.first + static_cast<uint64_t>(layer);
+        const uint64_t number = hp.number(layer);
         if (hand_load(e.hy.h->posted) != number) {
             TRY(look_ahead(e, hp));
             if (hp.launched - hp.served <= lead) return AK_OK;
@@ -602,9 +614,9 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
     }
 }
 
-// One prefill or forward call. However it ends, the pool's workers go to sleep. If it fails, every queued wait is
-// released, the reads under way are ended and both streams run empty first, so that the next call finds the buffers
-// unused.
+// One prefill or forward call, or a chain of drafts. However it ends, the pool's workers go to sleep. If it fails,
+// every queued wait is released, the reads under way are ended and both streams run empty first, so that the next call
+// finds the buffers unused.
 class Call {
 public:
     explicit Call(Q4Engine& engine) : e(engine) { begin(); }

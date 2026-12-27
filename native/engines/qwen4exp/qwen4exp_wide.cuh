@@ -212,6 +212,17 @@ void set_worth(Q4Engine& e, int layer, const int* ids, int T) {
     }
 }
 
+// The same for the draft layer, which a prompt fills without its experts: T tokens' worth of halving, no use.
+void age_draft_experts(Q4Engine& e, int T) {
+    if (!e.m.cfg.draft_layer || e.lfu_age == 0) return;
+    const float lookups = static_cast<float>(kNUsed * e.m.cfg.n_layers) * static_cast<float>(T);
+    const float kept = std::exp2(-lookups / static_cast<float>(e.lfu_age));
+    for (int x = 0; x < kNExp; ++x) {
+        uint32_t& f = e.ex.freq[ExpertManager::key(e.m.cfg.n_layers, x)];
+        f = static_cast<uint32_t>(std::lround(static_cast<float>(f) * kept));
+    }
+}
+
 // Lends the kLoan slots worth least: at the start of a pass (layer -1), or after `layer` among those of the layers
 // walked and those already on loan.
 void lend_slots(Q4Engine& e, int layer) {

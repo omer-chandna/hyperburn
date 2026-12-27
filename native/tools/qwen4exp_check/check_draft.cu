@@ -1,0 +1,265 @@
+// The qwen4exp engine's draft layer (facts §3.10) with the weights of a real model, against the scalar reference
+// R::draft_layer (native/core/ref/qwen4exp_ref.cpp). The engine reads a short prompt in two passes. The reference gets
+// the trunk's residuals from it and nothing else, and must find the same keys and values for every position, and the
+// same drafts, logits and residuals for a chain of drafts.
+//
+// The two add in different orders, so they are compared within a tolerance: each error is the root mean square of the
+// differences over that of the values. The products quantize their inputs to 8 bits, which makes much of little: with h
+// changed in its last bit, the reference's own logits move by 1e-2. A draft goes on from the one before, errors and
+// all.
+//
+// This program contains the engine: it needs what the engine keeps to itself. Exit code 1 on any failure. Build with
+// --use_fast_math, see CONTRIBUTING.md ("Kernel bit-equality checks"), and give it every shard of the model.
+#include "engines/qwen4exp/qwen4exp_cuda.cu"
+
+#include "qwen4exp_ref.h"
+#include "quant_ref.h"
+
+#include <mutex>
+
+namespace R = akd::ref::q4x;
+
+constexpr double kFillTolerance = 3e-3, kDraftTolerance = 5e-2;
+
+// The GPU's reciprocal of 1.m for every mantissa m, which quantizing uses.
+static __global__ void k_rcp_table(float* out) {
+    const uint32_t m = blockIdx.x * blockDim.x + threadIdx.x;
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(__uint_as_float(0x3f800000u | m)));
+    out[m] = r;
+}
+
+namespace {
+
+int g_bad = 0;
+
+void need(bool ok, const char* what) {
+    if (ok) return;
+    std::fprintf(stderr, "%s failed: %s\n", what, torsion_last_error());
+    std::exit(1);
+}
+
+// Host reads of the shards. A queued read is done when it is submitted.
+struct Files {
+    std::vector<std::ifstream> in;
+    std::vector<torsion_read_done> done;
+    std::mutex lock;
+
+    torsion_status read(int32_t file, uint64_t offset, uint64_t len, void* dst) {
+        in[file].clear();
+        in[file].seekg(static_cast<std::streamoff>(offset));
+        in[file].read(static_cast<char*>(dst), static_cast<std::streamsize>(len));
+        return in[file] ? TORSION_OK : TORSION_ERR_IO;
+    }
+};
+
+Files& files_of(void* ctx) { return *static_cast<Files*>(ctx); }
+
+torsion_host_io host_io(Files* files) {
+    torsion_host_io io{};
+    io.ctx = files;
+    io.read_at = [](void* ctx, int32_t file, uint64_t offset, uint64_t len, void* dst) {
+        const std::lock_guard<std::mutex> hold(files_of(ctx).lock);
+        return files_of(ctx).read(file, offset, len, dst);
+    };
+    io.submit = [](void* ctx, int32_t file, uint64_t offset, uint64_t len, void* dst, uint64_t tag) {
+        const std::lock_guard<std::mutex> hold(files_of(ctx).lock);
+        files_of(ctx).done.push_back({tag, files_of(ctx).read(file, offset, len, dst)});
+        return TORSION_OK;
+    };
+    io.poll = [](void* ctx, int32_t, torsion_read_done* done, int32_t cap, int32_t* n) {
+        const std::lock_guard<std::mutex> hold(files_of(ctx).lock);
+        std::vector<torsion_read_done>& all = files_of(ctx).done;
+        *n = static_cast<int32_t>(std::min<size_t>(all.size(), cap));
+        std::copy_n(all.begin(), *n, done);
+        all.erase(all.begin(), all.begin() + *n);
+        return TORSION_OK;
+    };
+    io.cancel = [](void*) {};
+    return io;
+}
+
+// The draft layer's weights, read from the files, and its products as the engine computes them for a tensor's type.
+struct FileWeights : R::DraftWeights {
+    const Header& h;
+    Files& files;
+    std::string layer;
+    const std::vector<float>& rcp;
+    int draft_rows;
+    mutable std::map<std::string, std::vector<uint8_t>> data;
+
+    FileWeights(const Header& header, Files& f, int n, const std::vector<float>& r, int rows)
+        : h(header), files(f), layer("blk." + std::to_string(n) + "."), rcp(r), draft_rows(rows) {}
+
+    const Tensor& tensor(const std::string& name) const {
+        return h.tensors.at((name == "output" ? name : layer + name) + ".weight");
+    }
+
+    const uint8_t* bytes(const std::string& name, int expert = 0) const {
+        std::vector<uint8_t>& d = data[name + "#" + std::to_string(expert)];
+        if (d.empty()) {
+            const Tensor& t = tensor(name);
+            const uint64_t n = tensor_bytes(t) / (t.dims.size() == 3 ? t.dims[2] : 1);
+            d.resize(n);
+            need(files.read(t.file, t.offset + n * expert, n, d.data()) == TORSION_OK, name.c_str());
+        }
+        return d.data();
+    }
+
+    const float* vec(const char* name) const override { return reinterpret_cast<const float*>(bytes(name)); }
+
+    void mul(const char* name, const float* x, float* y, int expert) const override {
+        const Tensor& t = tensor(name);
+        const int code = akd::qt_code(t.type), K = static_cast<int>(t.dims[0]);
+        const int all = t.dims.size() > 1 ? static_cast<int>(t.dims[1]) : 1;
+        const int rows = std::string(name) == "output" ? std::min(all, draft_rows) : all;
+        const uint8_t* w = bytes(name, expert);
+        const uint64_t row = akd::qt_bytes(code, K);
+        const bool floats = code == akd::kQtF32 || code == akd::kQtBF16;
+        std::vector<int8_t> q(K);
+        std::vector<float> d(K / 32);
+        if (!floats) akd::ref::quantize_q8_1_ll(x, q.data(), d.data(), K, rcp.data());
+        const auto part = [&](int from, int to) {
+            for (int r = from; r < to; ++r) {
+                y[r] = floats ? akd::ref::fgemv_dot(code, w + r * row, x, K)
+                              : akd::ref::qgemv_ll_dot(code, w + r * row, q.data(), d.data(), K);
+            }
+        };
+        const int n = rows < 256 ? 1 : 8;
+        std::vector<std::thread> threads;
+        for (int i = 0; i < n; ++i) threads.emplace_back(part, rows * i / n, rows * (i + 1) / n);
+        for (std::thread& th : threads) th.join();
+    }
+};
+
+template <class T>
+std::vector<T> from_gpu(const T* p, size_t n) {
+    std::vector<T> v(n);
+    need(ck(cudaDeviceSynchronize()) == AK_OK, "waiting for the GPU");
+    need(ck(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)) == AK_OK, "copying from the GPU");
+    return v;
+}
+
+std::vector<float> floats_of(const __half* p, size_t n) {
+    const std::vector<__half> h = from_gpu(p, n);
+    std::vector<float> f(n);
+    for (size_t i = 0; i < n; ++i) f[i] = __half2float(h[i]);
+    return f;
+}
+
+void compare(const std::string& what, const float* got, const float* want, size_t n, double tolerance) {
+    double diff = 0, size = 0;
+    for (size_t i = 0; i < n; ++i) {
+        diff += std::pow(static_cast<double>(got[i]) - want[i], 2);
+        size += std::pow(static_cast<double>(want[i]), 2);
+    }
+    const double err = std::sqrt(diff / size);
+    const bool ok = err <= tolerance;
+    std::printf("%-28s error %.2e (at most %.0e)%s\n", what.c_str(), err, tolerance, ok ? "" : "  FAILED");
+    if (!ok) ++g_bad;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // The beginning of the first prompt of bench/data/qwen4_35b_reference.json.
+    const std::vector<int32_t> text = {
+        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 8678, 198, 2523,
+        513, 264, 10631, 10505};
+    constexpr int kFirst = kMaxCols, kDrafts = 3, kKv = kHkv * kHd;
+    const int n = static_cast<int>(text.size());
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: check_draft <shard 1> [<shard 2> ...]\n");
+        return 1;
+    }
+    Files files;
+    for (int i = 1; i < argc; ++i) files.in.emplace_back(argv[i], std::ios::binary);
+    const torsion_host_io io = host_io(&files);
+    torsion_placement pl{};
+    pl.vram_expert_bytes = 1ull << 30;
+    pl.files = argv + 1;
+    pl.n_files = argc - 1;
+    const torsion_engine_desc& desc = torsion_qwen4exp_cuda_desc();
+
+    for (const int compute : {1, 0}) {  // the draft layer's missing experts on the CPU, or copied to the GPU
+        std::array<int32_t, kTCount> t{};
+        for (int i = 0; i < kTCount; ++i) t[i] = kTunables[i].def;
+        t[kTExpertCompute] = compute;
+        t[kTSnapshotSlots] = 0;
+        torsion_engine* eng = nullptr;
+        torsion_model_info info{};
+        need(desc.create(argv[1], 64, t.data(), &pl, &io, &eng, &info) == TORSION_OK, "create");
+        Q4Engine& e = *E(eng);
+        const int rows = draft_rows(e);
+
+        // The prompt, in two passes: h of the second's first column is a state.
+        std::vector<float> h;
+        const auto keep_h = [&](int columns) {
+            const std::vector<float> R = from_gpu(e.b.R, static_cast<size_t>(columns) * kDH);
+            h.insert(h.end(), R.begin(), R.end());
+        };
+        std::array<int32_t, kMaxCols> next{}, drafts{};
+        need(desc.prefill(eng, text.data(), kFirst, 0, nullptr, 0, next.data(), nullptr) == TORSION_OK, "prefill");
+        keep_h(kFirst);
+        need(desc.forward(eng, text.data() + kFirst, n - kFirst, kFirst, next.data()) == TORSION_OK, "forward");
+        keep_h(n - kFirst);
+        std::vector<float> logits(e.m.cfg.vocab);
+        need(draft_chain(e, next[n - kFirst - 1], kDrafts, drafts.data(), logits.data()) == AK_OK, "draft_chain");
+        const std::vector<float> last_h = from_gpu(e.b.mtp_next, kDH);
+        const Layer& L = *e.m.draft_layer();
+        const int all = n + kDrafts;
+        const std::vector<float> kc = floats_of(L.kc, static_cast<size_t>(all) * kKv);
+        const std::vector<float> vc = floats_of(L.vc, static_cast<size_t>(all) * kKv);
+        const std::vector<float> raw = floats_of(L.idx_k_raw, static_cast<size_t>(all) * kIdxHd);
+        const std::vector<float> pooled = floats_of(L.idx_k_pool, static_cast<size_t>(all / kIdxPool) * kIdxHd);
+
+        float* table = nullptr;
+        need(ck(cudaMalloc(&table, sizeof(float) << 23)) == AK_OK, "cudaMalloc");
+        k_rcp_table<<<(1 << 23) / 256, 256>>>(table);
+        const std::vector<float> rcp = from_gpu(table, size_t{1} << 23);
+        cudaFree(table);
+
+        Header header;
+        need(parse_all(argv[1], &pl, &header) == AK_OK, "reading the header");
+        const FileWeights w(header, files, e.m.cfg.n_layers, rcp, rows);
+        R::DraftCache cache;
+        std::vector<float> emb(kD), before(kDH), after(kDH), want(rows);
+        const auto step = [&](int32_t token, bool draft) {
+            akd::ref::dequant_row(e.m.embd_code, e.embd.row(token), emb.data(), kD);
+            R::draft_layer(w, cache, emb.data(), before.data(), e.m.cfg.eps, e.m.cfg.theta_scale,
+                           draft ? after.data() : nullptr, draft ? want.data() : nullptr, R::libm());
+        };
+        std::printf("expert_compute %d\n", compute);
+        for (int p = 0; p < n; ++p) {
+            step(text[p], false);
+            std::copy_n(&h[static_cast<size_t>(p) * kDH], kDH, before.begin());
+        }
+        int32_t token = next[n - kFirst - 1];
+        for (int i = 0; i < kDrafts; ++i) {
+            step(token, true);
+            before = after;
+            token = static_cast<int32_t>(std::max_element(want.begin(), want.end()) - want.begin());
+            const std::string name = "draft " + std::to_string(i + 1);
+            if (static_cast<size_t>(i + 1) * rows <= logits.size()) {
+                compare(name + ", logits", &logits[static_cast<size_t>(i) * rows], want.data(), rows, kDraftTolerance);
+            }
+            std::printf("%s: token %d, by the reference %d\n", name.c_str(), drafts[i], token);
+            if (drafts[i] != token) ++g_bad;
+        }
+        compare("residual of the last draft", last_h.data(), after.data(), kDH, kDraftTolerance);
+        // What the prompt filled, and behind it what the drafts wrote.
+        const auto compare_cache = [&](const char* what, const std::vector<float>& got, const std::vector<float>& ref,
+                                       size_t filled) {
+            compare(std::string("filled ") + what, got.data(), ref.data(), filled, kFillTolerance);
+            compare(std::string("the drafts' ") + what, &got[filled], &ref[filled], got.size() - filled,
+                    kDraftTolerance);
+        };
+        compare_cache("keys", kc, cache.k, static_cast<size_t>(n) * kKv);
+        compare_cache("values", vc, cache.v, static_cast<size_t>(n) * kKv);
+        compare_cache("indexer keys", raw, cache.idx_raw, static_cast<size_t>(n) * kIdxHd);
+        compare_cache("pooled keys", pooled, cache.idx_pooled, static_cast<size_t>(n / kIdxPool) * kIdxHd);
+        desc.destroy(eng);
+    }
+    std::printf(g_bad == 0 ? "OK: 0 failures\n" : "FAIL: %d failures\n", g_bad);
+    return g_bad == 0 ? 0 : 1;
+}

@@ -74,9 +74,10 @@ pub fn pinned_ram_percent(hw: &HardwareProfile) -> u64 {
 /// What the planner needs to know about a model with routed experts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelLayout {
-    /// Weights that stay in VRAM: everything but the routed experts, the tables and any MTP layer.
+    /// Weights that stay in VRAM: everything but the routed experts and the tables.
     pub dense_vram_bytes: u64,
-    /// Layers with routed experts that the engine loads (the trunk; an MTP layer is excluded).
+    /// Layers with routed experts that the engine loads: the trunk and, behind it, the draft (MTP) layer if the
+    /// file has one.
     pub n_moe_layers: u32,
     pub n_experts: u32,
     /// Per layer: bytes of all `n_experts` experts (gate + up + down). Every expert of a layer has
@@ -95,9 +96,9 @@ impl ModelLayout {
     /// Reads the layout from the tensor table. `None` for a model without routed experts.
     ///
     /// Routed experts are `blk.N.ffn_{gate,up,down}_exps.weight` with the expert count as the third
-    /// dimension. Layers `>= block_count - nextn_predict_layers` are the MTP layers and are not
-    /// loaded (M3). The KV bytes per token are K and V of every trunk layer with an `attn_k`
-    /// tensor (`head_count_kv x (key_length + value_length) x 2 B`) plus, for each trunk layer
+    /// dimension. Layers `>= block_count - nextn_predict_layers` are the MTP layers; engines load the
+    /// first of them, unless the file lacks it. The KV bytes per token are K and V of every layer with
+    /// an `attn_k` tensor (`head_count_kv x (key_length + value_length) x 2 B`) plus, for each layer
     /// with an indexer, its row of `2 x indexer.key_length` halves (facts 4).
     pub fn from_gguf(model: &GgufModel) -> Result<Option<Self>, PlanError> {
         let arch = model.architecture().unwrap_or("").to_string();
@@ -136,6 +137,12 @@ impl ModelLayout {
         let mtp = meta("nextn_predict_layers").unwrap_or(0);
         let trunk = u32::try_from(block_count.saturating_sub(mtp))
             .map_err(|_| bad(format!("block_count {block_count}")))?;
+        let has_draft_layer = mtp > 0
+            && model
+                .tensors
+                .iter()
+                .any(|t| is_expert(&t.info.name) == Some(trunk));
+        let layers = trunk + u32::from(has_draft_layer);
 
         let nbytes = |t: &ShardTensor| {
             t.info.n_bytes().ok_or_else(|| {
@@ -146,7 +153,7 @@ impl ModelLayout {
             })
         };
 
-        let mut expert_bytes = vec![0u64; trunk as usize];
+        let mut expert_bytes = vec![0u64; layers as usize];
         let mut n_experts: Option<u64> = None;
         let (mut dense, mut table) = (0u64, 0u64);
         let mut attn_layers = 0u64;
@@ -163,7 +170,7 @@ impl ModelLayout {
                 continue;
             }
             match layer_of(name) {
-                Some(l) if l >= trunk => continue, // MTP layer: not loaded
+                Some(l) if l >= layers => continue, // not loaded
                 Some(l) => {
                     if is_expert(name).is_some() {
                         let n = *t
@@ -219,7 +226,7 @@ impl ModelLayout {
         let largest_expert = expert_bytes.iter().max().copied().unwrap_or(0) / n_experts;
         Ok(Some(Self {
             dense_vram_bytes: dense,
-            n_moe_layers: trunk,
+            n_moe_layers: layers,
             n_experts: n_experts as u32,
             expert_bytes,
             table_bytes: table,

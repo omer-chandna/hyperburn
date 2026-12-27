@@ -112,17 +112,21 @@ __global__ void k_fast_math_probe(int* ok) {
 // ---- Token embedding (facts §3.1): rows of token_embd (Q5_K in Q4_K_M, Q6_K in Q6_K; gathered on the host),
 // dequantized as ggml's dequantize_row_q{5,6}_K, copied into the four residual streams. grid T, 256 threads.
 template <int code>
+__device__ __forceinline__ float embed_at(const uint8_t* row, int i) {
+    if constexpr (code == akd::kQtQ5_K) {
+        return akd::dequant_at<akd::kQtQ5_K>(row, i);
+    } else {
+        static_assert(code == akd::kQtQ6_K, "token_embd: Q5_K or Q6_K");
+        return akd::q6k_at(row + (i >> 8) * 210, i & 255);
+    }
+}
+
+template <int code>
 __global__ void __launch_bounds__(256) k_embed(const uint8_t* rows, size_t row_bytes, float* R) {
     const size_t c = blockIdx.x;
     const uint8_t* row = rows + c * row_bytes;
     for (int i = threadIdx.x; i < kD; i += blockDim.x) {
-        float v;
-        if constexpr (code == akd::kQtQ5_K) {
-            v = akd::dequant_at<akd::kQtQ5_K>(row, i);
-        } else {
-            static_assert(code == akd::kQtQ6_K, "k_embed: Q5_K or Q6_K");
-            v = akd::q6k_at(row + (i >> 8) * 210, i & 255);
-        }
+        const float v = embed_at<code>(row, i);
 #pragma unroll
         for (int s = 0; s < kHc; ++s) R[c * kDH + s * kD + i] = v;
     }
@@ -445,14 +449,11 @@ __global__ void __launch_bounds__(128) k_gdn_gated_norm(const float* o, const fl
 // powf(1e7, -2/64) from the host, cosf / sinf, x0 cos - x1 sin as two rounded products and a subtraction, x0 sin + x1
 // cos as fma(x0, sin, cos x1) (its PTX). k and v go to the fp16 cache at pos0 + c; q is written compact [c][Hq][256].
 // One warp per head (Hq query heads, then Hkv key heads); lanes hold dims lane + 32 j. qg columns [Hq x (q | gate)]
-// (8192), k / v columns [Hkv x 256]. grid ((Hq + Hkv + 7) / 8, T), 256 threads.
-__global__ void __launch_bounds__(256) k_attn_prep(const float* qg, const float* kin, const float* vin,
-                                                   const float* qw, const float* kw, float* qout, __half* kc,
-                                                   __half* vc, int pos0, float eps, float theta_scale) {
+// (8192), k / v columns [Hkv x 256]. One head of column c.
+__device__ __forceinline__ void attn_prep_head(int head, int c, const float* qg, const float* kin, const float* vin,
+                                               const float* qw, const float* kw, float* qout, __half* kc, __half* vc,
+                                               int pos0, float eps, float theta_scale) {
     const int lane = threadIdx.x & 31;
-    const int head = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int c = blockIdx.y;
-    if (head >= kHq + kHkv) return;
     const bool isk = head >= kHq;
     const int hh = isk ? head - kHq : head;
     const float* src = isk ? kin + static_cast<size_t>(c) * kHkv * kHd + hh * kHd
@@ -489,6 +490,23 @@ __global__ void __launch_bounds__(256) k_attn_prep(const float* qg, const float*
             vc[off + lane + 32 * j] = __float2half(vsrc[lane + 32 * j]);
         }
     }
+}
+
+// grid ((Hq + Hkv + 7) / 8, T), 256 threads.
+__global__ void __launch_bounds__(256) k_attn_prep(const float* qg, const float* kin, const float* vin,
+                                                   const float* qw, const float* kw, float* qout, __half* kc,
+                                                   __half* vc, int pos0, float eps, float theta_scale) {
+    const int head = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (head >= kHq + kHkv) return;
+    attn_prep_head(head, blockIdx.y, qg, kin, vin, qw, kw, qout, kc, vc, pos0, eps, theta_scale);
+}
+
+// Its key heads alone, which fill the cache. grid T, 32 * Hkv threads.
+__global__ void __launch_bounds__(32 * kHkv) k_attn_keys(const float* kin, const float* vin, const float* kw,
+                                                         __half* kc, __half* vc, int pos0, float eps,
+                                                         float theta_scale) {
+    attn_prep_head(kHq + (threadIdx.x >> 5), blockIdx.x, nullptr, kin, vin, nullptr, kw, nullptr, kc, vc, pos0, eps,
+                   theta_scale);
 }
 
 // Dense causal attention, one block per (group of kAttnNr query heads, column): the column sees keys

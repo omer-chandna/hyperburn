@@ -245,7 +245,7 @@ mod tests {
     fn a_model_with_experts_gets_a_placement() {
         let dir = tempfile::tempdir().unwrap();
         let m = moe(dir.path());
-        // Two trunk layers of 8 experts x 3 x 544 B = 13,056 B each.
+        // Two trunk layers and the draft layer, of 8 experts x 3 x 544 B = 13,056 B each.
         let layer = 8 * 3 * 544u64;
         let mut seen = None;
         let mut need = |p: &Placement| {
@@ -263,10 +263,10 @@ mod tests {
         )
         .unwrap()
         .expect("placement");
-        assert_eq!(seen, Some((2, 8, 0)), "the engine is sized with no cache");
+        assert_eq!(seen, Some((3, 8, 0)), "the engine is sized with no cache");
         assert_eq!(p.files, m.shards);
-        assert_eq!((p.n_moe_layers, p.n_experts), (2, 8));
-        assert_eq!(p.expert_tier.len(), 16);
+        assert_eq!((p.n_moe_layers, p.n_experts), (3, 8));
+        assert_eq!(p.expert_tier.len(), 24);
         assert_eq!(p.vram_expert_bytes, layer + layer / 2);
         assert_eq!(p.ram_expert_bytes, plan.ram_expert_bytes);
         assert!(p.ram_expert_bytes <= 10_000 && p.ram_expert_bytes > 0);
@@ -381,18 +381,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = moe(dir.path());
         let vram = 1000 + torsion_plan::DEFAULT_VRAM_RESERVE + 8 * 3 * 544;
-        let mut uses = vec![0; 16];
-        uses[5] = 9;
-        uses[8 + 7] = 9;
-        let mut w = want(Some(2 * 3 * 544), 0);
+        let mut uses = vec![0; 24];
+        for i in [5, 8 + 7, 16 + 2] {
+            uses[i] = 9;
+        }
+        let mut w = want(Some(3 * 3 * 544), 0);
         w.expert_uses = Some(&uses);
         let (p, _) = plan_placement(&m, &|| hw(vram, 1 << 30), &w, 0, &mut |_| Ok(1000))
             .unwrap()
             .expect("placement");
-        let ram: Vec<usize> = (0..16)
+        let ram: Vec<usize> = (0..24)
             .filter(|i| p.expert_tier[*i] == torsion_plan::TIER_RAM)
             .collect();
-        assert_eq!(ram, [5, 8 + 7]);
+        assert_eq!(ram, [5, 8 + 7, 16 + 2]);
     }
 
     fn toy() -> EngineDesc {

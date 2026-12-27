@@ -14,7 +14,7 @@
 namespace akd::ref {
 
 // out[0..K) = row dequantized as ggml's dequantize_row_* computes it (ggml-quants.c, MSVC build: no FMA
-// contraction). code: kQtQ5_K, kQtIQ4_XS, kQtIQ4_NL, kQtBF16 or kQtF16; K a multiple of the block size.
+// contraction). code: kQtQ5_K, kQtQ6_K, kQtIQ4_XS, kQtIQ4_NL, kQtBF16 or kQtF16; K a multiple of the block size.
 void dequant_row(int code, const uint8_t* row, float* out, int K);
 
 // llama.cpp's quantize_q8_1 (ggml-cuda/quantize.cu:128-156) over K values (a multiple of 32): per 32-value block

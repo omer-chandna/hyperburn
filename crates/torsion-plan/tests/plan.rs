@@ -420,8 +420,9 @@ fn free_vram_is_used_when_known() {
     assert_eq!(p.vram_expert_bytes, 7 * GB - 4 * GB - 256 * MIB);
 }
 
-fn synthetic_gguf(dir: &std::path::Path) -> GgufModel {
-    // 3 trunk layers + 1 MTP layer; 8 experts. Layer 1 is the full-attention one.
+/// 3 trunk layers of 8 experts, of which layer 1 is the attention layer, and `extra` layers behind them. The metadata
+/// says that one is, whether or not the file has it.
+fn synthetic_gguf(dir: &std::path::Path, extra: u32) -> GgufModel {
     let mut b = GgufBuilder::new()
         .kv("general.architecture", Value::String("qwen4exp".into()))
         .kv("qwen4exp.block_count", Value::U32(4))
@@ -434,7 +435,7 @@ fn synthetic_gguf(dir: &std::path::Path) -> GgufModel {
         .tensor("token_embd.weight", &[32, 10], GgmlType::Q8_0)
         .tensor("per_layer_token_embd.weight", &[32, 100], GgmlType::Q8_0)
         .tensor("output.weight", &[32, 10], GgmlType::Q8_0);
-    for l in 0..4u32 {
+    for l in 0..3 + extra {
         b = b
             .tensor(
                 &format!("blk.{l}.ffn_gate_inp.weight"),
@@ -459,38 +460,61 @@ fn synthetic_gguf(dir: &std::path::Path) -> GgufModel {
     }
     b = b
         .tensor("blk.1.attn_k.weight", &[32, 64], GgmlType::Q8_0)
-        .tensor("blk.1.indexer.k_proj.weight", &[32, 32], GgmlType::F16)
-        .tensor("blk.3.attn_k.weight", &[32, 64], GgmlType::Q8_0);
+        .tensor("blk.1.indexer.k_proj.weight", &[32, 32], GgmlType::F16);
+    if extra > 0 {
+        b = b
+            .tensor("blk.3.attn_k.weight", &[32, 64], GgmlType::Q8_0)
+            .tensor("blk.3.indexer.k_proj.weight", &[32, 32], GgmlType::F16)
+            .tensor("blk.3.nextn.eh_proj.weight", &[64, 32], GgmlType::Q8_0);
+    }
     let p = dir.join("m.gguf");
     std::fs::write(&p, b.build()).unwrap();
     GgufModel::open(&p).unwrap()
 }
 
+/// The draft layer counts like one of the trunk, whose experts share the caches with its own.
 #[test]
-fn layout_from_gguf_skips_the_mtp_layer() {
+fn layout_from_gguf_counts_the_draft_layer() {
     let dir = tempfile::tempdir().unwrap();
-    let m = synthetic_gguf(dir.path());
-    let l = ModelLayout::from_gguf(&m)
-        .unwrap()
-        .expect("a model with experts");
-    assert_eq!(l.n_moe_layers, 3);
-    assert_eq!(l.n_experts, 8);
-    // Q8_0: 34 B per 32 values; gate 32*16*8 = 16 blocks... = 512*8/32 blocks.
+    // Q8_0: 34 B per 32 values; 8 experts of three matrices of 32 x 16.
     let one = 3 * (32 * 16 * 8 / 32) * 34;
-    assert_eq!(l.expert_bytes, vec![one; 3]);
-    // Tables: token_embd (10 rows) + the n-gram table (100 rows) of one block each.
-    assert_eq!(l.table_bytes, (10 + 100) * 34);
-    // Dense = output + routers of the trunk + layer 1's attention + indexer; no MTP tensors.
-    let dense = 10 * 34 + 3 * (8 * 32 * 4) + (64 * 32 / 32) * 34 + 32 * 32 * 2;
-    assert_eq!(l.dense_vram_bytes, dense as u64);
-    // One full-attention trunk layer: K and V of 2 heads x 32 x 2 B each, plus the indexer's
-    // 2 x 32 halves of 2 B.
-    assert_eq!(l.kv_bytes_per_token, 2 * (32 + 32) * 2 + 2 * 32 * 2);
-    // Pinned besides the RAM tier: token_embd, 16 staging slots of one expert, the host buffers.
-    assert_eq!(
-        l.host_pinned_bytes,
-        10 * 34 + 16 * (one / 8) + torsion_plan::HOST_BUFFER_BYTES
-    );
+    for extra in [0, 1] {
+        let m = synthetic_gguf(dir.path(), extra);
+        let l = ModelLayout::from_gguf(&m)
+            .unwrap()
+            .expect("a model with experts");
+        let (layers, extra) = (3 + extra, u64::from(extra));
+        assert_eq!(l.n_moe_layers, layers);
+        assert_eq!(l.n_experts, 8);
+        assert_eq!(l.expert_bytes, vec![one; layers as usize]);
+        // Tables: token_embd (10 rows) + the n-gram table (100 rows) of one block each.
+        assert_eq!(l.table_bytes, (10 + 100) * 34);
+        // Dense: output, the routers, an attention layer's keys and indexer, the draft layer's input.
+        let attention = (64 * 32 / 32) * 34 + 32 * 32 * 2;
+        let input = (64 * 32 / 32) * 34;
+        let dense =
+            10 * 34 + u64::from(layers) * (8 * 32 * 4) + attention + extra * (attention + input);
+        assert_eq!(l.dense_vram_bytes, dense);
+        // An attention layer: K and V of 2 heads x 32 x 2 B each, plus the indexer's 2 x 32 halves of 2 B.
+        assert_eq!(
+            l.kv_bytes_per_token,
+            (1 + extra) * (2 * (32 + 32) * 2 + 2 * 32 * 2)
+        );
+        // Pinned besides the RAM tier: token_embd, 16 staging slots of one expert, the host buffers.
+        assert_eq!(
+            l.host_pinned_bytes,
+            10 * 34 + 16 * (one / 8) + torsion_plan::HOST_BUFFER_BYTES
+        );
+    }
+}
+
+/// The engine has one draft layer. What a file holds behind it is not loaded.
+#[test]
+fn layout_from_gguf_skips_layers_behind_the_draft_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = ModelLayout::from_gguf(&synthetic_gguf(dir.path(), 1)).unwrap();
+    let two = ModelLayout::from_gguf(&synthetic_gguf(dir.path(), 2)).unwrap();
+    assert_eq!(one, two);
 }
 
 #[test]

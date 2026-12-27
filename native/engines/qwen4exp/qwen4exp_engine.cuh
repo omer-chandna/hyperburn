@@ -66,6 +66,9 @@ struct Bufs {
     uint8_t* ple_raw;
     float *ple_e, *ple_val, *ple_gv, *ple_nv, *ple_conv_state;
     float* ple_saved;   // [kMaxCols][kDH]
+    // The draft layer's (qwen4exp_mtp.cuh), null without one.
+    float* mtp_h;     // [kDH], the trunk's residual at the last position of the sequence
+    float* mtp_next;  // [kDH], the draft layer's own, for the next draft of a chain
     float* idx_scores;  // [kIdxBatch][max_seq / kIdxPool]
     int* idx_sel;       // [kIdxBatch][kIdxTopBlocks]
     float* logits;
@@ -160,9 +163,10 @@ struct Hybrid {
     bool awaits_files = false;
     bool timed_out = false;  // the running call failed because a wait was given up, and not for another reason
     uint64_t repeated = 0;   // passes run again after that
+    int base = 0, end = 0;  // the layers of the running or last pass
     // What the host is doing for the running pass, for the message of a wait that was given up.
     struct Progress {
-        int layer = 0;        // the one it serves, or the next; from n_layers on it has served them all
+        int layer = 0;        // the one it serves, or the next; from `end` on it has served them all
         bool posted = false;  // it has seen that the GPU posted the layer
         std::chrono::steady_clock::time_point since{};  // from when on: the layer is posted, or not yet
         int direct = 0;       // experts of the layer it has read directly, and how long that took
@@ -204,8 +208,9 @@ struct Slots {
 
 // Columns of the last pass that belong to the sequence, but which a recurrent state lacks (qwen4exp_state.cuh).
 struct Due {
-    std::vector<int> gdn;  // by layer, 0 for the attention layers
+    std::vector<int> gdn;  // by layer of the trunk, 0 for the attention layers
     int ple = 0;
+    int h = 0;  // of these only the last matters: its residual, still in b.R, belongs in b.mtp_h
 };
 
 struct Q4Engine {
@@ -236,7 +241,8 @@ struct Q4Engine {
     std::vector<std::pair<size_t, size_t>> ple_repeats;  // rows of h_ple_raw to fill from an earlier one: (to, from)
     int* h_ids = nullptr;                // pinned [tc][8]
     const uint8_t** h_pair_ptrs = nullptr;  // pinned [kMaxGroups][kMaxPairs], a layer's groups
-    uint64_t eset = 0;                   // bytes of largest expert's gate + up + down slot
+    int draft_vocab = 0;                 // rows of the output matrix that drafts are taken from
+    int draft_test = 0;
     ExpertManager ex;
     Hybrid hy;
     Lookahead look;
@@ -246,7 +252,8 @@ struct Q4Engine {
     int round = 0;                       // columns of a round that waits for its commit
     Due due;
     // The tokens whose keys and values the attention caches hold: those of the committed positions, which PLE's n-gram
-    // hashing reads too, and of such a round. After a restore, also the later ones, until a pass writes there.
+    // hashing reads too, and of such a round. After a restore, also the later ones, until a pass or a draft writes
+    // there.
     std::vector<int32_t> seq_tokens;
     bool ready = false;
     Slots slots;
