@@ -159,6 +159,13 @@ struct Hybrid {
     // layer but experts the files have yet to give, until that layer's outputs are there in time.
     bool awaits_files = false;
     bool timed_out = false;  // the running call failed because a wait was given up, and not for another reason
+    uint64_t repeated = 0;   // passes run again after that
+    // What the host is doing for the running pass, for the message of a wait that was given up.
+    struct Progress {
+        int layer = 0;        // the one it serves, or the next; from n_layers on it has served them all
+        bool posted = false;  // it has seen that the GPU posted the layer
+        std::chrono::steady_clock::time_point since{};  // from when on: the layer is posted, or not yet
+    } at;
     uint64_t cpu_uses = 0;
     uint64_t promoted = 0;
     double cpu_ms = 0;
@@ -167,6 +174,13 @@ struct Hybrid {
     HybridPass* running = nullptr;  // the pass under way
     torsion_status failed = TORSION_OK;  // how the stand-in failed in this pass, and its message
     std::string failure;
+};
+
+// How often experts were used, which must not depend on whether a pass took a second try.
+struct UseCounts {
+    uint64_t hits[3] = {0, 0, 0};
+    std::vector<uint64_t> layer_hits, uses;
+    uint64_t cpu_uses = 0;
 };
 
 // Columns of the last pass that belong to the sequence, but which a recurrent state lacks (qwen4exp_state.cuh).
@@ -180,6 +194,7 @@ struct Q4Engine {
     torsion_host_io io{};
     torsion::HostReads reads;  // through the queue of `io`: n-gram rows and experts
     size_t rows_under_way = 0;  // of `reads`, the n-gram rows
+    std::chrono::steady_clock::time_point rows_asked{};  // when the first of them was submitted
     int dev = 0;
     int max_seq = 0;
     int tc = 0;        // buffer columns of a pass: max(pf_cols, kMaxCols)
@@ -222,6 +237,7 @@ struct Q4Engine {
     uint64_t file_waits = 0;    // experts the host waited for with nothing else to compute
     double file_wait_ms = 0;
     std::vector<uint64_t> layer_hits;
+    UseCounts before;           // as they were when the last narrow pass began
 };
 
 // Tags of `reads`: the number of an n-gram row, or this bit and the number of the place in the RAM tier that a part of
@@ -237,6 +253,7 @@ bool submit_expert(Q4Engine& e, int layer, int x, int p) {
     uint8_t* to = ram.places[p].at;
     ram.empty(p);
     ram.fill(p, ExpertManager::key(layer, x), e.ex.lfu_tick);
+    ram.places[p].asked = std::chrono::steady_clock::now();
     const std::pair<const ExpertMat*, uint64_t> parts[] = {{&L.e_gate, 0}, {&L.e_up, at.up}, {&L.e_down, at.down}};
     for (const auto& [m, off] : parts) {
         if (e.reads.submit(m->file, m->offset + static_cast<uint64_t>(x) * m->slice, m->slice, to + off,

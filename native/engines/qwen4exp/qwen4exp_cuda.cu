@@ -1099,6 +1099,7 @@ ak_status submit_ple_rows(Q4Engine& e, const int32_t* tokens, int T, int pos0) {
     };
     e.ple_repeats.clear();
     e.rows_under_way = 0;
+    e.rows_asked = std::chrono::steady_clock::now();
     std::unordered_map<int32_t, size_t> seen;
     seen.reserve(static_cast<size_t>(T) * kPleHeads);
     const uint64_t rb = e.m.ple_row_bytes;
@@ -1471,14 +1472,13 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
 // T columns at positions pos0.. through the trunk; the output head on the last `n_out` columns (logits[0..n_out)).
 // A narrow pass (T <= kMaxCols) leaves its columns out of the recurrent state: accept_columns says how many belong
 // there. may_wait: it may be a hybrid one, whose waits for the host have a limit.
-ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, bool may_wait = true) {
+ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, bool may_wait) {
     const bool hybrid = may_wait && e.hy.on && T <= kMaxCols;
     if (hybrid) {
         e.hy.pool->begin();
     } else {
         // Passes that copy order their copies after earlier reads of a slot by events hybrid passes do not record. They
-        // need not know of theirs: within a call only the last pass can be narrow (or all are), and both a call and a
-        // prompt's first try (q_prefill) end with the compute stream empty.
+        // need not know of theirs: a narrow pass ends with the compute stream empty (narrow_pass).
         TRY(finish_promotions(e, true));
     }
     if (T > kMaxCols) {
@@ -1625,32 +1625,49 @@ void set_lookahead(Q4Engine& e, int layers, int experts) {
     e.look.experts = experts;
 }
 
-// After the last pass of a call: waits for the GPU and checks that it waited for nothing in vain. Background copies may
-// go on.
-ak_status finish_passes(Q4Engine& e) {
+// Takes the results of a pass: the argmax of its n_out columns and, unless null, the logits of the last. Waits for the
+// GPU and checks that it waited for nothing in vain. Background copies may go on.
+ak_status fetch(Q4Engine& e, int n_out, int32_t* argmax, float* last_logits) {
+    if (n_out > 0) {
+        TRY(ck(cudaMemcpyAsync(argmax, e.b.arg, sizeof(int32_t) * n_out, cudaMemcpyDeviceToHost, e.stream)));
+    }
+    if (n_out > 0 && last_logits) {
+        const size_t vocab = static_cast<size_t>(e.m.cfg.vocab);
+        TRY(ck(cudaMemcpyAsync(last_logits, e.b.logits + (n_out - 1) * vocab, sizeof(float) * vocab,
+                               cudaMemcpyDeviceToHost, e.stream)));
+    }
     TRY(ck(cudaStreamSynchronize(e.stream)));
     if (gave_up(e)) return fail_gave_up(e);
     return flush_stall(e);
 }
 
-// How often the experts were used, which must not depend on whether a prompt took a second try.
-struct UseCounts {
-    explicit UseCounts(const Q4Engine& e) : layer_hits(e.layer_hits), uses(e.ex.uses), cpu_uses(e.hy.cpu_uses) {
-        std::copy(std::begin(e.hits), std::end(e.hits), hits);
-    }
-    // Allocates nothing.
-    void put_back(Q4Engine& e) const {
-        std::copy(std::begin(hits), std::end(hits), e.hits);
-        std::copy(layer_hits.begin(), layer_hits.end(), e.layer_hits.begin());
-        std::copy(uses.begin(), uses.end(), e.ex.uses.begin());
-        e.hy.cpu_uses = cpu_uses;
-    }
-
-private:
-    uint64_t hits[3];
-    std::vector<uint64_t> layer_hits, uses;
-    uint64_t cpu_uses;
-};
+// A narrow pass, the argmax of its last n_out columns and, if wanted, the logits of the last of them, once the GPU has
+// ended. If the GPU gave up a wait, most likely because the drive needs more than 1 s for the experts of a layer, the
+// pass runs once more without that limit: how long the caller waits is then up to the drive. It can, since a narrow
+// pass leaves the recurrent state as it was. What the first try replayed into the state belongs there, and is no longer
+// due; what it wrote by position is written again.
+ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int pos0, int n_out, int32_t* argmax,
+                      float* last_logits) {
+    UseCounts& before = e.before;
+    std::copy(std::begin(e.hits), std::end(e.hits), before.hits);
+    before.layer_hits = e.layer_hits;
+    before.uses = e.ex.uses;
+    before.cpu_uses = e.hy.cpu_uses;
+    const auto run = [&]() -> ak_status {
+        TRY(pass(e, tokens, T, pos0, n_out, call.may_wait));
+        return fetch(e, n_out, argmax, last_logits);
+    };
+    const ak_status st = run();
+    if (st == AK_OK || !call.start_over()) return st;
+    std::copy(std::begin(before.hits), std::end(before.hits), e.hits);
+    e.layer_hits = before.layer_hits;
+    e.ex.uses = before.uses;
+    e.hy.cpu_uses = before.cpu_uses;
+    ++e.hy.repeated;
+    std::fprintf(stderr, "%s; the pass of %d tokens at %d runs again (%llu so far)\n", torsion_last_error(), T, pos0,
+                 static_cast<unsigned long long>(e.hy.repeated));
+    return run();
+}
 
 // ------------------------------------------------------------------------------------------------
 // Engine ABI
@@ -1943,38 +1960,23 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         TRY(use_device(e));
         e.ready = false;
         int32_t f0 = 0;
-        const UseCounts before(e);
         Call call(e);
-        auto read = [&](bool may_wait) -> ak_status {
-            if (start == 0) {
-                e.p = 0;
-                TRY(reset_state(e));
-            } else {
-                e.seq_tokens.resize(static_cast<size_t>(start));
-            }
-            for (int c0 = start; c0 < n; c0 += e.pf_cols) {
-                const int T = std::min(e.pf_cols, n - c0);
-                TRY(pass(e, tokens + c0, T, c0, c0 + T == n ? 1 : 0, may_wait));
-                if (T <= kMaxCols) accept_columns(e, T);
-                e.seq_tokens.insert(e.seq_tokens.end(), tokens + c0, tokens + c0 + T);
-            }
-            TRY(ck(cudaMemcpyAsync(&f0, e.b.arg, sizeof(int32_t), cudaMemcpyDeviceToHost, e.stream)));
-            if (last_logits) {
-                TRY(ck(cudaMemcpyAsync(last_logits, e.b.logits, sizeof(float) * e.m.cfg.vocab, cudaMemcpyDeviceToHost,
-                                       e.stream)));
-            }
-            return finish_passes(e);
-        };
-        ak_status st = read(true);
-        // The narrow pass that reads a short prompt, or the end of a long one, gave up: most likely the drive needs more
-        // than 1 s for the experts of a layer. It would need that every time, so read the whole prompt once more by
-        // copying the experts to VRAM, where no wait has a limit. How long the caller waits is then up to the drive. Only
-        // from position 0: a prompt that goes on has overwritten the state it began with.
-        if (st != AK_OK && start == 0 && call.start_over()) {
-            before.put_back(e);
-            st = read(false);
+        if (start == 0) {
+            e.p = 0;
+            TRY(reset_state(e));
         }
-        if (st != AK_OK) return st;
+        for (int c0 = start; c0 < n; c0 += e.pf_cols) {
+            const int T = std::min(e.pf_cols, n - c0);
+            const bool last = c0 + T == n;
+            if (T > kMaxCols) {
+                TRY(pass(e, tokens + c0, T, c0, last ? 1 : 0, true));
+                if (last) TRY(fetch(e, 1, &f0, last_logits));
+            } else {
+                TRY(narrow_pass(e, call, tokens + c0, T, c0, last ? 1 : 0, &f0, last_logits));
+                accept_columns(e, T);
+            }
+            e.seq_tokens.insert(e.seq_tokens.end(), tokens + c0, tokens + c0 + T);
+        }
         call.ok = true;
         e.p = n;
         e.ready = true;
@@ -1988,9 +1990,7 @@ torsion_status decode(Q4Engine& e, const int32_t* tokens, int T, int32_t* argmax
     TRY(use_device(e));
     e.ready = false;
     Call call(e);
-    TRY(pass(e, tokens, T, e.p, T));
-    TRY(ck(cudaMemcpyAsync(argmax, e.b.arg, sizeof(int32_t) * T, cudaMemcpyDeviceToHost, e.stream)));
-    TRY(finish_passes(e));
+    TRY(narrow_pass(e, call, tokens, T, e.p, T, argmax, nullptr));
     call.ok = true;
     e.seq_tokens.insert(e.seq_tokens.end(), tokens, tokens + T);
     e.ready = true;

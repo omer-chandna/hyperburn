@@ -47,6 +47,7 @@ constexpr unsigned long long kHandWaitNs = 1000000000ull;  // Windows resets a G
 // A flag has a cache line of its own: one side polls it while the other writes elsewhere.
 struct alignas(64) HandFlag {
     unsigned long long value;
+    unsigned long long by;  // of `aborted`: the layer whose wait was given up
 };
 
 struct Handoff {
@@ -110,6 +111,8 @@ __device__ bool hand_wait(const HandFlag& flag, unsigned long long layer, HandFl
             // The time may have passed with the GPU suspended: Windows does that for seconds while it moves video
             // memory for another program. The host went on, so look again.
             if (*f == layer) break;
+            *static_cast<volatile unsigned long long*>(&aborted.by) = layer;
+            __threadfence_system();
             *stop = pass;
             ok = false;
             break;

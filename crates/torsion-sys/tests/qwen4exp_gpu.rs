@@ -362,8 +362,8 @@ struct QueueFaults {
     fail_experts: std::ops::Range<usize>,
     /// Every second request for a part of an expert, counted likewise, is refused.
     refuse_parts: bool,
-    /// From the next request for a part of an expert on, no completion comes for so long.
-    delay_expert: Option<Duration>,
+    /// From the request for a part of an expert after so many others on, no completion comes for so long.
+    delay_expert: Option<(usize, Duration)>,
     /// The poll after so many others fails, once.
     fail_poll_after: Option<usize>,
     experts: usize,
@@ -421,7 +421,12 @@ impl FailingIo {
 
     /// The next request for a part of an expert, and all completions from then on, come `delay` late.
     fn delay_experts(&self, delay: Duration) {
-        self.queue.lock().unwrap().delay_expert = Some(delay);
+        self.delay_experts_after(0, delay);
+    }
+
+    /// The same after `n` more requests.
+    fn delay_experts_after(&self, n: usize, delay: Duration) {
+        self.queue.lock().unwrap().delay_expert = Some((n, delay));
     }
 
     /// The queue's `nth` poll from now on fails, and no other.
@@ -476,8 +481,9 @@ impl HostIo for FailingIo {
         };
         if r.len >= 64 << 10 {
             q.experts += 1;
-            if let Some(delay) = q.delay_expert.take() {
-                q.quiet_until = Some(Instant::now() + delay);
+            match q.delay_expert.take() {
+                Some((0, delay)) => q.quiet_until = Some(Instant::now() + delay),
+                n => q.delay_expert = n.map(|(n, delay)| (n - 1, delay)),
             }
             if q.fail_experts.contains(&q.experts) {
                 r.offset = 1 << 50;
@@ -1309,43 +1315,27 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
         );
     }
 
-    // 3. A read takes longer than the GPU waits (1 s). The step fails and says why, the engine lives on.
+    // 3. A read takes longer than the GPU waits (1 s). The step runs again.
     io.arm_delay(10, 1500);
     let t0 = Instant::now();
-    let err = eng
+    let next = eng
         .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
-        .expect_err("the GPU gives up waiting");
+        .expect("a forward with a slow read");
     let took = t0.elapsed();
     io.disarm();
-    assert_slow_drive(&err);
+    assert!(took > Duration::from_secs(1), "took {took:?}");
     assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert_eq!(next[0], task.greedy_tokens[1]);
     assert_eq!(
         prefill_sha(&mut eng, &task.prompt_tokens),
         want,
-        "after a forward that waited too long"
+        "after a forward that ran again"
     );
-    let next = eng
-        .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
-        .expect("forward after recovery");
-    assert_eq!(next[0], task.greedy_tokens[1]);
-}
-
-/// The error of a call whose expert reads took longer than the GPU waits: not a failure of the device,
-/// after which a server would load the model again, from the same slow drive.
-#[cfg(feature = "cuda")]
-fn assert_slow_drive(err: &EngineError) {
-    assert_eq!(err.status, Status::Io, "{err:?}");
-    assert!(
-        err.message.contains("took longer than 1.0 s"),
-        "{}",
-        err.message
-    );
-    assert!(err.message.contains("drive"), "{}", err.message);
 }
 
 /// A prompt whose narrow pass, all of it or the end of a long one, needs experts that come later than
-/// the GPU waits is read again as a whole, without that limit. Its logits are those of any other, and it
-/// is counted once. Nothing else that fails is tried again, nor is a prompt that continues a sequence.
+/// the GPU waits runs that pass again, without the limit. Its logits are those of any other, and it is
+/// counted once. Nothing else that fails is tried again.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
@@ -1425,16 +1415,15 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
     assert_eq!(prefill_sha(&mut eng, long), pinned_sha("implement"));
     assert!(eng.expert_stats().unwrap().cpu_uses > before);
 
-    // A prompt that continues a sequence cannot start over: the state it began with is gone.
+    // So does a prompt that continues a sequence.
     eng.set_tunables(&set).expect("cold caches");
     eng.prefill(&long[..long.len() - 5], 0, &[], false)
         .expect("prefill");
     io.delay_experts(late);
-    let err = eng
-        .prefill(long, long.len() - 5, &[], false)
-        .expect_err("the GPU gives up waiting");
-    assert_slow_drive(&err);
-    assert_eq!(prefill_sha(&mut eng, long), pinned_sha("implement"));
+    let t0 = Instant::now();
+    let got = logits_from(&mut eng, long, long.len() - 5);
+    assert!(t0.elapsed() > Duration::from_secs(1), "no slow read");
+    assert!(got == logits_from(&mut eng, long, 0), "a continued prompt");
 
     // A read that fails is not hidden by a second try, which would find the file well again.
     eng.set_tunables(&set).expect("cold caches");
@@ -1516,19 +1505,142 @@ fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
         assert!(want.logits == got.logits, "after read {nth} failed");
     }
 
-    // Reads later than the 1 s that the GPU waits end the call, and nothing is left under way.
+    // Reads later than the 1 s that the GPU waits are ended, and the step reads its experts directly.
     eng.prefill(&task.prompt_tokens, 0, &[], false)
         .expect("prefill");
     io.delay_experts(Duration::from_secs(20));
-    let err = task.greedy_tokens[..32]
-        .iter()
-        .enumerate()
-        .find_map(|(i, &tok)| eng.forward(&[tok], end + i).err())
-        .expect("the GPU gives up waiting");
-    assert_slow_drive(&err);
+    let t0 = Instant::now();
+    for (i, next) in task.greedy_tokens[..32].windows(2).enumerate() {
+        assert_eq!(
+            eng.forward(&next[..1], end + i).expect("forward"),
+            next[1..]
+        );
+    }
+    let took = t0.elapsed();
+    assert!(took > Duration::from_secs(1), "no slow read: {took:?}");
+    assert!(took < Duration::from_secs(15), "took {took:?}");
     assert_eq!(io.outstanding(), 0);
     let sha = prefill_sha(&mut eng, &task.prompt_tokens);
-    assert_eq!(sha, pinned, "after the GPU gave up");
+    assert_eq!(sha, pinned, "after a step that ran again");
+}
+
+#[cfg(feature = "cuda")]
+const SLOW_STEPS: &str = "TORSION_TEST_SLOW_STEPS";
+
+/// A decode step or round that needs experts which come later than the GPU waits is taken back and runs
+/// again: the same tokens and logits as without the delay. The log says what the host was doing.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_steps_survive_slow_reads() {
+    let _g = gpu();
+    // The engine logs to stderr, which only a process of its own lets us read.
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture", "slow_steps_child"])
+        .env(SLOW_STEPS, "1")
+        .output()
+        .expect("run the child");
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    let slow: usize = text
+        .lines()
+        .find_map(|l| l.strip_prefix("child done, slow steps: "))
+        .expect("the child ran")
+        .parse()
+        .unwrap();
+    let log: Vec<&str> = text.lines().filter(|l| l.contains("runs again")).collect();
+    assert_eq!(log.len(), slow, "{text}");
+    // The number after `before`, which the message must have.
+    let after = |line: &str, before: &str| -> i64 {
+        let at = line
+            .find(before)
+            .unwrap_or_else(|| panic!("no {before:?}: {line}"));
+        let rest = &line[at + before.len()..];
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..digits]
+            .parse()
+            .unwrap_or_else(|_| panic!("{before:?}: {line}"))
+    };
+    for line in log {
+        println!("{line}");
+        assert!(line.contains("took longer than 1.0 s"), "{line}");
+        assert_eq!(
+            after(line, "gave up at layer "),
+            after(line, "the host was at layer ")
+        );
+        assert!((900..3000).contains(&after(line, "posted ")), "{line}");
+        assert!(after(line, "reads under way: ") > 0, "{line}");
+        assert!(
+            (900..3000).contains(&after(line, "the oldest for ")),
+            "{line}"
+        );
+    }
+}
+
+/// The child of `qwen4exp_steps_survive_slow_reads`; does nothing by itself.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "run by qwen4exp_steps_survive_slow_reads"]
+fn slow_steps_child() {
+    if std::env::var_os(SLOW_STEPS).is_none() {
+        return;
+    }
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let start = task.prompt_tokens.len();
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let set = tunables(&desc, &[]);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    let mut seq = task.prompt_tokens.clone();
+    seq.extend_from_slice(&task.greedy_tokens[..64]);
+    // Steps and rounds by turns, the latter with a wrong draft. Every third one meets a slow drive, after more or fewer
+    // layers: a pass that is given up has replayed the last one's columns into the states of some.
+    eng.set_tunables(&set).expect("cold caches");
+    eng.prefill(&task.prompt_tokens, 0, &[], false)
+        .expect("prefill");
+    let a = eng.expert_stats().unwrap();
+    let (mut p, mut n_slow, mut columns) = (start, 0, 0);
+    for step in 0.. {
+        if p + 4 >= seq.len() {
+            break;
+        }
+        if step % 3 == 2 {
+            io.delay_experts_after(step * 7, Duration::from_millis(1500));
+        }
+        let t0 = Instant::now();
+        if step % 2 == 0 {
+            assert_eq!(eng.forward(&seq[p..=p], p).expect("forward"), [seq[p + 1]]);
+            p += 1;
+            columns += 1;
+        } else {
+            let drafts = [seq[p + 1], seq[p + 2] ^ 1, seq[p + 3]];
+            let out = round(&mut eng, seq[p], &drafts).expect("round");
+            assert_eq!(out.target[..2], seq[p + 1..p + 3], "step {step}");
+            eng.commit(2).expect("commit");
+            p += 2;
+            columns += 4;
+        }
+        n_slow += usize::from(t0.elapsed() > Duration::from_secs(1));
+        if n_slow > 6 {
+            break;
+        }
+    }
+    let b = eng.expert_stats().unwrap();
+    let hits = b.hits.iter().sum::<u64>() - a.hits.iter().sum::<u64>();
+    assert_eq!(hits, 8 * 40 * columns, "every step is counted once");
+    assert!(n_slow >= 4, "only {n_slow} slow steps");
+    assert_eq!(io.outstanding(), 0);
+    let got = logits_from(&mut eng, &seq[..=p], p);
+    let whole = logits_from(&mut eng, &seq[..=p], 0);
+    assert!(got == whole, "other logits after slow steps");
+    println!("child done, slow steps: {n_slow}");
 }
 
 /// How far ahead experts are predicted, and how many, never changes a bit, whether the RAM tier has

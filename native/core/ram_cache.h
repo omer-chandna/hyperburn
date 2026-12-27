@@ -22,6 +22,7 @@
 
 #include "torsion/engine.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -37,6 +38,7 @@ struct RamPlace {
     bool ordinary = false;
     bool copying = false;
     int reading = 0;       // parts of the expert the host has yet to read
+    std::chrono::steady_clock::time_point asked{};  // when the engine asked for them
     bool failed = false;   // a part could not be read
     uint64_t wanted_by = 0;  // number of the last layer the expert was predicted for
     uint64_t read_for = 0;   // number of the layer it was read for on a prediction, 0 = read otherwise

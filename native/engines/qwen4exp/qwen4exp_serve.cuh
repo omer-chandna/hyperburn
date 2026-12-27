@@ -19,6 +19,8 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -100,11 +102,41 @@ HybridPass begin_hybrid(Q4Engine& e, int T) {
     hp.predicts = e.look.layers > 0 && T == 1;
     hy.last_layer += static_cast<uint64_t>(e.m.cfg.n_layers);
     hy.pass = hp.first;
+    hy.at = {0, false, std::chrono::steady_clock::now()};
     return hp;
 }
 
 // True if a wait of the running call was given up. Its later results are useless.
 bool gave_up(const Q4Engine& e) { return e.hy.h && hand_load(e.hy.h->aborted) >= e.hy.call; }
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// Which layer's wait was given up, and what the host was doing.
+std::string describe_give_up(const Q4Engine& e) {
+    const Hybrid& hy = e.hy;
+    const int by = static_cast<int>(static_cast<const volatile unsigned long long&>(hy.h->aborted.by) - hy.pass);
+    const double since = ms_since(hy.at.since);
+    char host[96];
+    if (hy.at.posted) {
+        std::snprintf(host, sizeof(host), "at layer %d, posted %.0f ms before", hy.at.layer, since);
+    } else if (hy.at.layer < e.m.cfg.n_layers) {
+        std::snprintf(host, sizeof(host), "at layer %d, not posted for %.0f ms", hy.at.layer, since);
+    } else {
+        std::snprintf(host, sizeof(host), "done with all layers for %.0f ms", since);
+    }
+    double oldest = e.rows_under_way > 0 ? ms_since(e.rows_asked) : 0;
+    for (const torsion::RamPlace& place : e.ex.ram.places) {
+        if (place.reading > 0) oldest = std::max(oldest, ms_since(place.asked));
+    }
+    char reads[64] = "";
+    if (e.reads.under_way()) std::snprintf(reads, sizeof(reads), ", the oldest for %.0f ms", oldest);
+    char text[256];
+    std::snprintf(text, sizeof(text), "the GPU gave up at layer %d; the host was %s; reads under way: %llu%s", by, host,
+                  static_cast<unsigned long long>(e.reads.count()), reads);
+    return text;
+}
 
 // The error of a call one of whose waits was given up. A drive that is too slow is no fault of the device: a server
 // throws the model away after one, and would load it again from the same drive.
@@ -114,10 +146,11 @@ ak_status fail_gave_up(Q4Engine& e) {
     if (e.hy.awaits_files) {
         return torsion_fail(TORSION_ERR_IO,
                             "qwen4exp: reading experts from the model files took longer than %.1f s; is the drive slow "
-                            "or asleep?",
-                            kSeconds);
+                            "or asleep? (%s)",
+                            kSeconds, describe_give_up(e).c_str());
     }
-    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU gave up waiting for experts after %.1f s", kSeconds);
+    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU gave up waiting for experts after %.1f s (%s)", kSeconds,
+                        describe_give_up(e).c_str());
 }
 
 // Makes the driver start what is queued on a stream.
@@ -330,10 +363,6 @@ bool coin(uint64_t n) {
     return ((z ^ (z >> 31)) & 1) != 0;
 }
 
-double ms_since(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
-
 void run_jobs(Hybrid& hy) {
     if (hy.jobs.empty()) return;
     const auto t0 = std::chrono::steady_clock::now();
@@ -353,6 +382,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
     const uint64_t number = hp.first + static_cast<uint64_t>(layer);
     const int pairs = hp.T * kNUsed;
     const uint64_t layer_tick = ex.lfu_tick + 1;
+    hy.at = {layer, true, std::chrono::steady_clock::now()};
 
     constexpr int kUnseen = -2;
     std::array<int, kNExp> slot;      // of each expert used here, -1 = not in VRAM
@@ -502,6 +532,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
     hand_store(h.outputs, number);
     if (!gave_up(e)) hy.awaits_files = false;
     ++hp.served;
+    hy.at = {hp.served, false, std::chrono::steady_clock::now()};
     *out = {layer, layer_tick, std::move(missed)};
     return AK_OK;
 }
@@ -577,13 +608,17 @@ public:
     Call& operator=(const Call&) = delete;
     bool ok = false;
 
-    // After a failure: true if the call may be begun again, because all that went wrong is that the GPU gave up a wait.
-    // Nothing of the first try is under way then. Leaves the error message as it is.
+    bool may_wait = true;  // for the host, in narrow passes
+
+    // After a pass that failed: true if it may be run again, because all that went wrong is that the GPU gave up a
+    // wait. Nothing of the first try is under way then, and the call's passes wait no more: they copy the experts to
+    // VRAM, for however long that takes. Leaves the error message as it is.
     bool start_over() {
         if (!e.hy.timed_out || cudaPeekAtLastError() != cudaSuccess || !abandon()) return false;
         if (cudaStreamQuery(e.stream) != cudaSuccess || cudaStreamQuery(e.copy_stream) != cudaSuccess) return false;
-        if (e.hy.pool) e.hy.pool->end();  // a wide pass of the second try begins anew, a narrow one does not need it
+        if (e.hy.pool) e.hy.pool->end();  // passes that do not wait do not need it
         begin();
+        may_wait = false;
         return true;
     }
 
