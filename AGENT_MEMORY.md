@@ -27,11 +27,18 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-26)
+## 2. Current Status Snapshot (2026-12-27, paused for a handoff)
 
-- **State:** M5 and M4 are merged into `main` (PR #14, 2026-12-26); results in `docs/perf/2026-12-25-hybrid-experts.md`. M6
-  is being built on `feat/m6-speculation-kv-prefill`: design `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`,
-  plan `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`. The Agent Connect live gates (C1–C4) are still open.
+- **State:** M6 is being built on `feat/m6-speculation-kv-prefill` (no PR yet): design
+  `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`, plan `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`.
+  Tasks 1–6 and 16 are done, reviewed and green in CI. **Task 7 (speculative decoding) is half done and paused**; Tasks 8–15
+  are not started. Details in Track B, "M6 Detailed Progress".
+- **To resume:** on the author's PC, read `.superpowers/sdd/2026-12-26-m6-speculation-kv-prefill/HANDOFF.md` first (not
+  committed, like the ledger `progress.md`, briefs and reports beside it). Task 7's unfinished code is uncommitted in that
+  working tree, with a copy on the local branch `wip/m6-task7`. Without that PC neither this code nor the GPU tests are
+  at hand: Task 14 (release workflow) is the part that needs them least.
+- **Before M6:** M5 and M4 were merged into `main` (PR #14, 2026-12-26); results in `docs/perf/2026-12-25-hybrid-experts.md`.
+  The Agent Connect live gates (C1–C4) are still open.
 - **Open PRs:** none.
 - **Name:** the project will be called Hyperburn. The GitHub repo is already `omer-chandna/hyperburn` (old links redirect);
   code, CLI and documents keep the name Torsion until a rename of its own after M6, before v1.0.
@@ -99,7 +106,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
-| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress | `feat/m6-speculation-kv-prefill` |
+| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress: Tasks 1–6 and 16 of 16 done, 7 paused | `feat/m6-speculation-kv-prefill` |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
 ### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine-v2`)
@@ -143,6 +150,30 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 
 ---
 
+### M6 Detailed Progress (`feat/m6-speculation-kv-prefill`)
+
+| Plan task | Status |
+| --- | --- |
+| 1 wide GPU products, 2 CPU kernels for several columns, 3 prompts in one walk over the experts, 16 faster GPU math | Done |
+| 4 rounds that can be taken back, and stalled steps that run again | Done |
+| 5 snapshots and prompt prefix reuse (4 slots of 63 MiB in pinned RAM) | Done; its speed goals are missed |
+| 6 the model's draft layer | Done |
+| 7 speculative decoding | **Paused.** Rounds and the draft policy are written, speed is not measured, no review yet |
+| 8 tuning, 9 sampling, 10–12 compressed and tiered KV cache, 13 speed candidates, 14 release workflow, 15 benchmarks | Not started |
+
+- **Measured on `UD-Q4_K_M`, `--ctx 32768`:** plain decoding 43.9 tok/s (goal 75, with speculation). A first prompt of 6,144
+  tokens takes 5.8 s in repeated runs and 6.1–7.0 s in the session test (goal 6 s; 34.1 s before M6). Follow-ups after it:
+  0.50–0.63 s for 150 tokens (goal 0.5 s), 1.34–1.48 s for 750 (goal 1 s). Logit distance 0.366.
+- **Draft layer:** its first draft is the next greedy token in 75–94 % of the cases, depending on the prompt.
+- **Rules that must stay true:** speculative output equals plain greedy output, token for token; pinned hashes, the logit bound
+  and the reference data are not edited; `qwen35` keeps its bits, speed and draft policy.
+- **Open points:** the cause of a rare "GPU gave up waiting" after 1 s is not proven; the GPU's timer stepping back is
+  suspected. Such jumps no longer end a wait and are logged. The GPU suite has not been run on `UD-Q6_K` in M6.
+- **For `git bisect`:** `04af0e7`, `84e2ba6`, `cf60a64` and `f87f9aa` do not build alone; `d3f808b` repairs them.
+- **After M6:** the rename of code, CLI and documents to Hyperburn, on a branch of its own.
+
+---
+
 ## 5. Session Action Log
 
 - **2026-12-17:** Merged PR #4 (C0–C1 OpenCode connect) and PR #5 (C2 Claude Code connect) into `main` (`355fa58`).
@@ -177,3 +208,9 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     not a busy CPU. Fixed with the stand-in thread and a second look at the flag
     before a wait gives up.
   - Benchmarked the finished branch against llama.cpp on the same day.
+- **2026-12-26 / 27:**
+  - Renamed the GitHub repo to `omer-chandna/hyperburn`. Built M6's Tasks 1–6 and 16, each with a review and green CI
+    (`29a8e78`).
+  - Began Task 7. Paused at the author's request to hand over: `a55988c` is committed without a review yet, the rest is in the
+    working tree. On that tree `torsion-runtime`'s tests pass (42), and so does the GPU test that rounds with drafts equal
+    plain decoding.
