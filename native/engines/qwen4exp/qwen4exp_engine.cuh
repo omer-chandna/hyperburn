@@ -176,13 +176,14 @@ struct Hybrid {
     std::string failure;
 };
 
-// How often experts were used, which must not depend on whether a pass took a second try.
+// How often experts were used before a narrow pass, which must not depend on whether the pass takes a second try.
 struct UseCounts {
     uint64_t hits[3] = {0, 0, 0};
-    std::vector<uint64_t> layer_hits, uses;
+    std::vector<uint64_t> layer_hits;
     uint64_t cpu_uses = 0;
 };
 
+    std::vector<size_t> since;  // the experts that ExpertManager::uses has counted once more since then, by key
 // Columns of the last pass that belong to the sequence, but which a recurrent state lacks (qwen4exp_state.cuh).
 struct Due {
     std::vector<int> gdn;  // by layer, 0 for the attention layers
@@ -237,7 +238,7 @@ struct Q4Engine {
     uint64_t file_waits = 0;    // experts the host waited for with nothing else to compute
     double file_wait_ms = 0;
     std::vector<uint64_t> layer_hits;
-    UseCounts before;           // as they were when the last narrow pass began
+    UseCounts before;
 };
 
 // Tags of `reads`: the number of an n-gram row, or this bit and the number of the place in the RAM tier that a part of

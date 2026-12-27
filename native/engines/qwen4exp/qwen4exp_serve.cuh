@@ -419,6 +419,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
             if (slot[x] >= 0 && ex.slot_copying[slot[x]]) slot[x] = -1;
             if (slot[x] >= 0) {
                 ex.slot_last[slot[x]] = ex.lfu_tick;
+            e.before.since.push_back(key);
             } else {
                 missed.push_back({x, -1});
             }

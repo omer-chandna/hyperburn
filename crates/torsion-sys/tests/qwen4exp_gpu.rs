@@ -1637,21 +1637,28 @@ fn slow_last_read_child() {
     let mut eng = desc
         .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
         .expect("create");
-    // The token that the first step chooses, and the experts that each of its layers reads.
-    let mut step = |slow: Option<i64>| -> (i32, Vec<i64>) {
+    // The token that the first step chooses, the experts that each of its layers reads, and how often it counts each
+    // expert as used.
+    let mut step = |slow: Option<i64>| -> (i32, Vec<i64>, Vec<u64>) {
         eng.set_tunables(&set).expect("cold caches");
         let first = eng.prefill(prompt, 0, &[], false).expect("prefill").first;
-        let a = eng.expert_stats().unwrap().layer_hits;
+        let a = eng.expert_stats().unwrap();
         if let Some(nth) = slow {
             io.arm_delay(nth, 1500);
         }
         let next = eng.forward(&[first], prompt.len());
         io.disarm();
-        let b = eng.expert_stats().unwrap().layer_hits;
-        let reads = b.iter().zip(&a).map(|(b, a)| (b[2] - a[2]) as i64);
-        (next.expect("forward")[0], reads.collect())
+        let b = eng.expert_stats().unwrap();
+        let reads = b
+            .layer_hits
+            .iter()
+            .zip(&a.layer_hits)
+            .map(|(b, a)| (b[2] - a[2]) as i64);
+        let uses = b.expert_uses.iter().zip(&a.expert_uses).map(|(b, a)| b - a);
+        (next.expect("forward")[0], reads.collect(), uses.collect())
     };
-    let (token, reads) = step(None);
+    let want = step(None);
+    let reads = &want.1;
     let layers: Vec<usize> = (0..reads.len()).filter(|&l| reads[l] > 0).collect();
     // The last part that a layer reads is slow: of the first one that reads, one in the middle, and the last.
     let slow = [
@@ -1662,7 +1669,8 @@ fn slow_last_read_child() {
     for l in slow {
         let nth = 3 * reads[..=l].iter().sum::<i64>();
         println!("layer {l}: the last of {} experts comes late", reads[l]);
-        assert_eq!(step(Some(nth)).0, token, "layer {l}");
+        // The step that ran again counts the same uses, once.
+        assert!(step(Some(nth)) == want, "layer {l}");
     }
     println!("child done, slow steps: {}", slow.len());
 }

@@ -1651,7 +1651,6 @@ ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int
     UseCounts& before = e.before;
     std::copy(std::begin(e.hits), std::end(e.hits), before.hits);
     before.layer_hits = e.layer_hits;
-    before.uses = e.ex.uses;
     before.cpu_uses = e.hy.cpu_uses;
     const auto run = [&]() -> ak_status {
         TRY(pass(e, tokens, T, pos0, n_out, call.may_wait));
@@ -1661,7 +1660,7 @@ ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int
     if (st == AK_OK || !call.start_over()) return st;
     std::copy(std::begin(before.hits), std::end(before.hits), e.hits);
     e.layer_hits = before.layer_hits;
-    e.ex.uses = before.uses;
+    for (const size_t key : before.since) --e.ex.uses[key];
     e.hy.cpu_uses = before.cpu_uses;
     ++e.hy.repeated;
     std::fprintf(stderr, "%s; the pass of %d tokens at %d runs again (%llu so far)\n", torsion_last_error(), T, pos0,
@@ -1671,6 +1670,7 @@ ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int
 
 // ------------------------------------------------------------------------------------------------
 // Engine ABI
+    before.since.clear();
 // ------------------------------------------------------------------------------------------------
 
 struct Plan {
@@ -1824,6 +1824,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         for (Mat* mm : {&L.hc_attn_norm, &L.hc_attn_di, &L.hc_attn_up, &L.hc_ffn_norm, &L.hc_ffn_di, &L.hc_ffn_up,
                         &L.qkvz, &L.ba, &L.conv_w, &L.dt_bias, &L.ssm_a, &L.ssm_norm, &L.ssm_out, &L.q, &L.k, &L.v,
                         &L.o, &L.q_norm, &L.k_norm, &L.idx_q_proj, &L.idx_k_proj, &L.idx_q_norm, &L.idx_k_norm,
+    e->before.since.reserve(static_cast<size_t>(e->m.cfg.n_layers) * kMaxPairs);
                         &L.router, &L.sh_gate_inp, &L.sh_gate, &L.sh_up, &L.sh_down}) {
             if (mm->code >= 0) bind(*mm);
         }
