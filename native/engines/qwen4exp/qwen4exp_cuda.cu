@@ -1216,7 +1216,6 @@ ak_status take_routes(Q4Engine& e, WidePass& wp, int b) {
                 }
             }
         }
-        at.total[x] += count;
         count_uses(e, at.layer, at.tier[x], static_cast<uint64_t>(count));
     }
     std::array<int, kNExp + 1> next = begin;
@@ -1235,7 +1234,6 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
     const int T = wp.blocks.back().c0 + wp.blocks.back().n;
     at.layer = layer;
     at.at.fill(At::kNowhere);
-    at.total.fill(0);
     std::fill(at.place.begin(), at.place.end(), -1);
     at.computed.fill(0);
     at.rounds = false;
@@ -1269,6 +1267,8 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
     // And the rest: what the CPU computes, and the experts whose copies are under way or have yet to find a slot.
     auto finish_block = [&](int b) -> ak_status {
         const AtColumn here(e, wp.blocks[b].c0);
+        // The CPU may have computed some since start_block(0).
+        for (int x = 0; x < kNExp; ++x) launched[x] |= b < at.computed[x];
         bool waits = false;
         for (int x = 0; x < kNExp && !waits; ++x) waits = uses_expert(at, b, x) && !launched[x];
         int gap = -1;

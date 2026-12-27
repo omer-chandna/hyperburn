@@ -106,10 +106,12 @@ results (about 35 KB per column) are kept for all columns.
   output of the CPU is 8 KB. `pf_split` 0 copies all, 2 computes all missing ones on the CPU, for tests.
 - **Slots.** There is no ring of its own. Copies go through the 256 slots of the VRAM cache that are worth least,
   reckoned again after each layer. An expert's worth is its count as if the prompt had been decoded token by token, plus
-  its share of the whole prompt. So the cache is of more use to decoding after a prompt than before it.
+  its share of the whole prompt. When the same text was read once more, the tokens decoded next found more experts in
+  VRAM than without that. For new text it was not measured.
 - **Copy engine.** It takes commands in the order they were queued, whatever their stream. A queued copy that waits for
   a kernel holds up all experts behind it. So the router's results and the CPU's inputs and outputs go by kernels that
-  access pinned memory.
+  access pinned memory. Three copies still wait for kernels: a block's embedding rows (layer 0), its n-gram rows (layer
+  1), and an expert's whose slot is still read, which is only taken after a layer's last router.
 - The sum of a column's 8 experts keeps its order, so the bits do not change.
 
 Tried and slower: copies for the next layer before its router has run, four or more blocks for a short prompt, and

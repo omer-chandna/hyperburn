@@ -582,7 +582,7 @@ public:
     bool start_over() {
         if (!e.hy.timed_out || cudaPeekAtLastError() != cudaSuccess || !abandon()) return false;
         if (cudaStreamQuery(e.stream) != cudaSuccess || cudaStreamQuery(e.copy_stream) != cudaSuccess) return false;
-        if (e.hy.pool) e.hy.pool->end();  // the second try has no work for it, and may take long
+        if (e.hy.pool) e.hy.pool->end();  // a wide pass of the second try begins anew, a narrow one does not need it
         begin();
         return true;
     }

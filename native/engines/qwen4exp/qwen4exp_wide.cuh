@@ -21,9 +21,11 @@
 //
 // The host launches nothing that waits for it, so there is no limit to how long reading an expert may take.
 //
-// The copy engine takes its commands in the order they were queued, whatever their stream. So none is queued that waits
-// for a kernel still to run, or the experts' copies behind it would wait too; and what a block needs from the host or
-// sends to it at once goes by kernels that access pinned memory (move_words), not behind those copies.
+// The copy engine takes its commands in the order they were queued, whatever their stream. A copy that waits for a
+// kernel still to run holds up the experts' copies behind it. So what every layer exchanges with the host goes by
+// kernels that access pinned memory (move_words). Three copies do wait: the embedding rows of a block, in layer 0, its
+// n-gram rows, in the layer that takes them, and an expert's whose slot a wave still reads. Before a layer's last
+// router has run, no such slot is taken (copy_early).
 //
 // Slots. Copies go to the slots of the VRAM cache that are empty or on loan. On loan are the kLoan slots worth least to
 // the decoding that follows. That is reckoned again after each layer, whose uses by the prompt are then known: an
@@ -110,7 +112,6 @@ enum class At : uint8_t {
 struct WideLayer {
     int layer = 0;
     std::array<At, kNExp> at;
-    std::array<int, kNExp> total;     // uses in the blocks seen so far
     std::array<uint8_t, kNExp> tier{};  // where the expert was found when a block first chose it
     // By block: the block's uses, sorted by expert, those of expert x from begin[x] on. A use is column * 8 + k, the
     // column counted from the start of the block.
@@ -145,8 +146,8 @@ int uses_left(const WideLayer& at, int x, int blocks) {
 // computed for the first while the GPU is at the second costs no time. More blocks are slower, because the GPU computes
 // few columns less efficiently.
 std::vector<WideBlock> wide_blocks(int T, int cols) {
-    const int n = std::max((T + cols - 1) / cols, std::min(kWideMinBlocks, T / kWideMinCols));
-    const int each = std::min(cols, (T / std::max(n, 1) + 15) / 16 * 16);
+    const int n = std::max({1, (T + cols - 1) / cols, std::min(kWideMinBlocks, T / kWideMinCols)});
+    const int each = std::min(cols, ((T + n - 1) / n + 15) / 16 * 16);
     std::vector<WideBlock> blocks;
     for (int c0 = 0; c0 < T; c0 += each) blocks.push_back({c0, std::min(each, T - c0)});
     return blocks;
@@ -470,6 +471,7 @@ ak_status launch_wave(Q4Engine& e, WidePass& wp, int b, const std::vector<int>& 
                             L.e_gate.code, L.e_up.code, L.e_down.code);
     }
     std::array<std::vector<ExpertTile>, kTileCols.size()> tiles;  // by kind
+    std::vector<int> slots;  // that the wave reads
     size_t k = 0;
     int from = 0;  // uses of experts[k] launched
     while (k < experts.size()) {
@@ -478,6 +480,7 @@ ak_status launch_wave(Q4Engine& e, WidePass& wp, int b, const std::vector<int>& 
         TRY(ck(cudaEventSynchronize(ended)));  // the lists of the wave that used this place before
         WaveLists& h = w.h_lists[wave % kWaves];
         for (auto& of_kind : tiles) of_kind.clear();
+        slots.clear();
         int n = 0;
         for (; k < experts.size() && n < kWaveUses; from = 0, ++k) {
             const int x = experts[k];
@@ -493,7 +496,7 @@ ak_status launch_wave(Q4Engine& e, WidePass& wp, int b, const std::vector<int>& 
                 i += cols;
             }
             n += take;
-            if (!ex.full_preload) w.slot_wave[ex.slot_of[key]] = wave;
+            if (!ex.full_preload) slots.push_back(ex.slot_of[key]);
             if (take < all) {
                 from += take;
                 break;
@@ -518,6 +521,8 @@ ak_status launch_wave(Q4Engine& e, WidePass& wp, int b, const std::vector<int>& 
         run(*down, lay.down, 0, d.esq, d.esd, d.ybuf, nullptr, kD, kFf);
         TRY(ck(cudaEventRecord(ended, s)));
         w.wave = wave;
+        // Not before: if a launch fails, the next wave gets this number.
+        for (const int sl : slots) w.slot_wave[sl] = wave;
     }
     return AK_OK;
 }
@@ -583,8 +588,10 @@ ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, const Ful
     return AK_OK;
 }
 
-// Computes uses by blocks [0, seen) of the least used of the missing experts, for about kCpuBatchMs. copy_early takes
-// the most used ones: the two meet in the middle. An expert may still be copied for its uses by later blocks.
+// Computes uses by blocks [0, seen) of the least used of the missing experts. copy_early takes the most used ones: the
+// two meet in the middle. An expert may still be copied for its uses by later blocks. Goes on until the jobs queued
+// since the last batch come to kCpuBatchMs or no expert is left, 30 ms and more at times, and the host notices only
+// then that a router has run. Stopping after 1 to 8 ms in all was slower at 2,048 tokens and no faster at 750.
 ak_status cpu_early(Q4Engine& e, WidePass& wp, int seen, bool* any) {
     WideLayer& at = wp.at;
     const std::vector<Missing> missing = missing_by_use(at, seen);

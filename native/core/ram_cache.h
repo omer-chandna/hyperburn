@@ -12,8 +12,9 @@
 //     `last`, and coldest_place leaves places used since the tick it is given alone.
 //   - A background copy to VRAM reads it (`copying`), from its start until the host has seen its end. Only from pinned
 //     memory; an expert in ordinary memory is copied to a staging slot first, which does not outlast the call.
-//   - A pass that copies its misses reads it on the copy stream. The compute stream waits for each of these copies, and
-//     places are only reused by a hybrid pass that has heard from the GPU, whose compute stream is then past them.
+//   - A pass that copies its misses, or some of them, reads it on the copy stream. The compute stream waits for each of
+//     these copies, so a hybrid pass that has heard from the GPU is past them. A pass that reads a prompt reuses only
+//     places of experts that are in VRAM as well, once the copy to their slot has ended.
 // Besides, an expert predicted for a layer keeps its place until that layer has been served (`wanted_by`).
 //
 // A place gives up its expert before it is written to. The new one is found only once all of it is there; a read that
