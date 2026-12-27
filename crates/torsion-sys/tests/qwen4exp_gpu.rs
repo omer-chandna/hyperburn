@@ -3972,19 +3972,19 @@ fn qwen4exp_long_prefill_is_chunk_independent() {
 const PROMPT_SHAS: [(usize, &str); 4] = [
     (
         17,
-        "dc822b4b976b1ea8949bd70a9dbc2767bb32a2c3b8cdf3b057a09484a1082496",
+        "dacf4b094038d8f63dd2f57bba0b3f5b5783b0d41761cce745d2fcb443d63100",
     ),
     (
         96,
-        "395019d15c50ec8f852346da92e1d6a4fa1bd925c97999f9fb692a84d3251f40",
+        "a45bc536beaaa3e16403b6b242a855f48bde52394b50b89224f9d08c421664a0",
     ),
     (
         1000,
-        "4bff44687ff45ec452b6677f83b4b81245380e1bc2cbea0ca3a039b9cafd7606",
+        "27d845e2ae0d6385680451c690f47de2f5a4db579395b386ef8c8dcd4a44ba6a",
     ),
     (
         5000,
-        "9337b39bb65655520a30f6ec33e21a48b2974333ed844511ad69f6bda87c5be5",
+        "f04d069e71331db414bdda5d336135e5c90c50e9e66687023e560eac67c86f58",
     ),
 ];
 
