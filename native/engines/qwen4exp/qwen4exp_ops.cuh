@@ -238,17 +238,42 @@ __global__ void __launch_bounds__(256) k_hc_post(float* R, const float* o, const
     R[c * kDH + idx] = hc_combine(R[c * kDH + idx], o[c * kD + i], inj[c * kHc + s]);
 }
 
+// ---- Columns that can be taken back. The kernels that advance a recurrent state (k_gdn_conv, k_gdn, k_ple_conv_add)
+// take `saved`, `due` and `save`. With `save` they compute T columns from the state, but keep their inputs in `saved`
+// and leave them out of the state. The next pass says how many of them were accepted: it first replays that many
+// (`due`) from `saved` into the state. So the state is the one before the last pass until the next one runs. Without
+// `save` the T columns go into the state at once, and nothing may be due.
+
 // ---- Gated DeltaNet (facts §3.7).
+constexpr int kGdnSaved = kConvC + 2 * kHv;  // floats that a column saves: the conv's input, then beta and alpha
 // Causal conv (ssm-conv.cu: sumf = 0; sumf += x[j] * w[j] oldest first -> an FMA chain from 0; sumf += 0 (no bias);
-// silu) over T columns; state [3][C] oldest first, advanced; w [C][4] (ggml ssm_conv1d [4, C]). grid C / 128, 128.
-__global__ void __launch_bounds__(128) k_gdn_conv(const float* in, int in_stride, float* state, const float* w,
-                                                  float* out, int T) {
+// silu) over the `due` columns of saved [due][kGdnSaved] and T columns of `in`: out [due + T][C]; state [3][C] oldest
+// first; w [C][4] (ggml ssm_conv1d [4, C]). ba [due + T][64], for k_gdn: the caller wrote the last T, this fills in
+// the first. A thread has read the replayed columns of its channel when it saves its own over them.
+// grid C / 128, with `save` kGdnSaved / 128 rounded up; 128 threads.
+__global__ void __launch_bounds__(128) k_gdn_conv(const float* in, int in_stride, float* ba, float* state,
+                                                  const float* w, float* out, int T, float* saved, int due,
+                                                  bool save) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= kConvC) return;
+    if (ch >= kConvC) {
+        if (!save || ch >= kGdnSaved) return;
+        float* own = ba + static_cast<size_t>(due) * 2 * kHv;
+        const int i = ch - kConvC;
+        for (int c = 0; c < due; ++c) ba[c * 2 * kHv + i] = saved[static_cast<size_t>(c) * kGdnSaved + ch];
+        for (int c = 0; c < T; ++c) saved[static_cast<size_t>(c) * kGdnSaved + ch] = own[c * 2 * kHv + i];
+        return;
+    }
     float s0 = state[ch], s1 = state[kConvC + ch], s2 = state[2 * kConvC + ch];
+    float k0 = s0, k1 = s1, k2 = s2;  // the state to keep
     const float4 ww = reinterpret_cast<const float4*>(w)[ch];
-    for (int c = 0; c < T; ++c) {
-        const float xn = in[static_cast<size_t>(c) * in_stride + ch];
+    for (int c = 0; c < due + T; ++c) {
+        float xn;
+        if (c < due) {
+            xn = saved[static_cast<size_t>(c) * kGdnSaved + ch];
+        } else {
+            xn = in[static_cast<size_t>(c - due) * in_stride + ch];
+            if (save) saved[static_cast<size_t>(c - due) * kGdnSaved + ch] = xn;
+        }
         float y = __fmaf_rn(s0, ww.x, 0.0f);
         y = __fmaf_rn(s1, ww.y, y);
         y = __fmaf_rn(s2, ww.z, y);
@@ -258,10 +283,16 @@ __global__ void __launch_bounds__(128) k_gdn_conv(const float* in, int in_stride
         s0 = s1;
         s1 = s2;
         s2 = xn;
+        if (!save || c < due) {
+            k0 = s0;
+            k1 = s1;
+            k2 = s2;
+        }
     }
-    state[ch] = s0;
-    state[kConvC + ch] = s1;
-    state[2 * kConvC + ch] = s2;
+    if (save && due == 0) return;
+    state[ch] = k0;
+    state[kConvC + ch] = k1;
+    state[2 * kConvC + ch] = k2;
 }
 
 // 8-lane sum (the lanes of one state row in k_gdn).
@@ -300,17 +331,17 @@ __device__ __forceinline__ float dot8(const float4* m, const float4* qq) {
     return sum8(o);
 }
 
-// Gated delta rule over T columns (qwen35's k_gdn layout without its replay / snapshot machinery: greedy-only engine,
-// ruling M3-R4). grid (Hv, Dk / 32), 256 threads; each warp holds 4 state rows j of value head h in registers, 8 lanes
-// per row. Value head h reads key head h % Hk. conv [T][C] = [q | k | v]; ba [T][64] = [beta 32 | alpha 32] (merged
-// order, facts §3.7). Per column, as llama.cpp's graph: q, k = build_gdn_l2_norm = (rsqrtf(sum / 128 + eps / 128) * x)
-// * 1/sqrt(128) (models.h:14-18); decay = expf(softplus(alpha + dt_bias) * ssm_a); beta = sigmoid; o = (S q) /
-// sqrt(128) (gated_delta_net.cu).
+// Gated delta rule over the columns that k_gdn_conv left in conv [due + T][C] = [q | k | v] and ba [due + T][64] =
+// [beta 32 | alpha 32] (merged order, facts §3.7); out [T][kDInner] has the last T. Replayed columns take the same path
+// through the code as all others, so they give the same bits. grid (Hv, Dk / 32), 256 threads; each warp holds 4 state
+// rows j of value head h in registers, 8 lanes per row. Value head h reads key head h % Hk. Per column, as llama.cpp's
+// graph: q, k = build_gdn_l2_norm = (rsqrtf(sum / 128 + eps / 128) * x) * 1/sqrt(128) (models.h:14-18); decay =
+// expf(softplus(alpha + dt_bias) * ssm_a); beta = sigmoid; o = (S q) / sqrt(128) (gated_delta_net.cu).
 constexpr int kSub = 8;
 constexpr int kGdnRows = 32;
 __global__ void __launch_bounds__(256) k_gdn(const float* conv, const float* ba, const float* dt_bias,
                                              const float* ssm_a, float* state, float* out, int T, float eps_n,
-                                             float qk_scale) {
+                                             float qk_scale, int due, bool save) {
     __shared__ __align__(16) float qs[kSub][kDk];
     __shared__ __align__(16) float ks[kSub][kDk];
     __shared__ float vs[kSub][kGdnRows];
@@ -329,8 +360,10 @@ __global__ void __launch_bounds__(256) k_gdn(const float* conv, const float* ba,
     float4 m[4];
 #pragma unroll
     for (int q = 0; q < 4; ++q) m[q] = *reinterpret_cast<const float4*>(Srow + d0 + 32 * q);
-    for (int c0 = 0; c0 < T; c0 += kSub) {
-        const int n = min(kSub, T - c0);
+    const int cols = due + T;
+    const int keep = save ? due : cols;  // the state has these columns
+    for (int c0 = 0; c0 < cols; c0 += kSub) {
+        const int n = min(kSub, cols - c0);
         __syncthreads();
         if (warp < n) {
             const int c = c0 + warp;
@@ -363,20 +396,27 @@ __global__ void __launch_bounds__(256) k_gdn(const float* conv, const float* ba,
             }
         }
         __syncthreads();
-        for (int cc = 0; cc < n; ++cc) {
-            float4 kk[4], qq[4];
+        // Up to the state to keep, and on from there: the loop over the columns has no check for it.
+        for (int cc = 0; cc < n;) {
+            const int end = keep > c0 + cc && keep < c0 + n ? keep - c0 : n;
+            const bool put = sub == 0 && c0 + cc >= due;
+            for (; cc < end; ++cc) {
+                float4 kk[4], qq[4];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                kk[q] = *reinterpret_cast<const float4*>(&ks[cc][d0 + 32 * q]);
-                qq[q] = *reinterpret_cast<const float4*>(&qs[cc][d0 + 32 * q]);
+                for (int q = 0; q < 4; ++q) {
+                    kk[q] = *reinterpret_cast<const float4*>(&ks[cc][d0 + 32 * q]);
+                    qq[q] = *reinterpret_cast<const float4*>(&qs[cc][d0 + 32 * q]);
+                }
+                gdn_step8(m, kk, sdecay[cc], sbeta[cc], vs[cc][rl]);
+                const float oj = dot8(m, qq);
+                if (put) out[static_cast<size_t>(c0 + cc - due) * kDInner + h * kDk + j] = oj * qk_scale;
             }
-            gdn_step8(m, kk, sdecay[cc], sbeta[cc], vs[cc][rl]);
-            const float oj = dot8(m, qq);
-            if (sub == 0) out[static_cast<size_t>(c0 + cc) * kDInner + h * kDk + j] = oj * qk_scale;
+            if (c0 + cc == keep) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) *reinterpret_cast<float4*>(Srow + d0 + 32 * q) = m[q];
+            }
         }
     }
-#pragma unroll
-    for (int q = 0; q < 4; ++q) *reinterpret_cast<float4*>(Srow + d0 + 32 * q) = m[q];
 }
 
 // Output gate per value head: y = sigmoid(z) * ((rsqrtf(sum / 128 + eps) * o) * w) (build_norm_gated,
@@ -975,14 +1015,26 @@ __global__ void __launch_bounds__(256) k_ple_gate_norm(const float* key, const f
 }
 
 // Dilated depthwise causal conv (K = 4, dilation = 3, hist = 9) + silu + residual update R += gv + silu(conv).
-// state [kPleHist][kDH] oldest first, advanced; w [kDH][4] F16 (ggml ple_conv1d [4, 8192]). grid kDH / 128, 128.
+// state [kPleHist][kDH] oldest first; w [kDH][4] F16 (ggml ple_conv1d [4, 8192]); saved [due][kDH] has columns of nv.
+// grid kDH / 128, 128.
 __global__ void __launch_bounds__(128) k_ple_conv_add(const float* nv, const float* gv, float* state, const __half* w,
-                                                      float* R, int T) {
+                                                      float* R, int T, float* saved, int due, bool save) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= kDH) return;
-    float h0 = state[0 * kDH + ch], h1 = state[1 * kDH + ch], h2 = state[2 * kDH + ch];
-    float h3 = state[3 * kDH + ch], h4 = state[4 * kDH + ch], h5 = state[5 * kDH + ch];
-    float h6 = state[6 * kDH + ch], h7 = state[7 * kDH + ch], h8 = state[8 * kDH + ch];
+    float h[kPleHist];
+#pragma unroll
+    for (int i = 0; i < kPleHist; ++i) h[i] = state[i * kDH + ch];
+    const auto push = [&h](float x) {
+#pragma unroll
+        for (int i = 0; i + 1 < kPleHist; ++i) h[i] = h[i + 1];
+        h[kPleHist - 1] = x;
+    };
+    const auto store = [&] {
+#pragma unroll
+        for (int i = 0; i < kPleHist; ++i) state[i * kDH + ch] = h[i];
+    };
+    for (int c = 0; c < due; ++c) push(saved[static_cast<size_t>(c) * kDH + ch]);
+    if (due > 0) store();
     const float w0 = __half2float(w[4 * ch + 0]);
     const float w1 = __half2float(w[4 * ch + 1]);
     const float w2 = __half2float(w[4 * ch + 2]);
@@ -990,31 +1042,16 @@ __global__ void __launch_bounds__(128) k_ple_conv_add(const float* nv, const flo
     for (int c = 0; c < T; ++c) {
         const size_t idx = static_cast<size_t>(c) * kDH + ch;
         const float xn = nv[idx];
-        float y = __fmaf_rn(h0, w0, 0.0f);
-        y = __fmaf_rn(h3, w1, y);
-        y = __fmaf_rn(h6, w2, y);
+        if (save) saved[idx] = xn;
+        float y = __fmaf_rn(h[0], w0, 0.0f);
+        y = __fmaf_rn(h[3], w1, y);
+        y = __fmaf_rn(h[6], w2, y);
         y = __fmaf_rn(xn, w3, y);
         const float co = g_silu(y);
         R[idx] = __fadd_rn(R[idx], __fadd_rn(gv[idx], co));
-        h0 = h1;
-        h1 = h2;
-        h2 = h3;
-        h3 = h4;
-        h4 = h5;
-        h5 = h6;
-        h6 = h7;
-        h7 = h8;
-        h8 = xn;
+        push(xn);
     }
-    state[0 * kDH + ch] = h0;
-    state[1 * kDH + ch] = h1;
-    state[2 * kDH + ch] = h2;
-    state[3 * kDH + ch] = h3;
-    state[4 * kDH + ch] = h4;
-    state[5 * kDH + ch] = h5;
-    state[6 * kDH + ch] = h6;
-    state[7 * kDH + ch] = h7;
-    state[8 * kDH + ch] = h8;
+    if (!save) store();
 }
 
 // ---- Argmax over n logits per column (ties to the lower index): grid (ceil(n / 4096), T), then k_argmax_final.

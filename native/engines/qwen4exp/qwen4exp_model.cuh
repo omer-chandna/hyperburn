@@ -259,6 +259,7 @@ struct Layer {
     ExpertMat e_gate, e_up, e_down;
     float* conv_state = nullptr;
     float* gdn_state = nullptr;
+    float* saved = nullptr;  // [kMaxCols][kGdnSaved], what the last pass adds to them (qwen4exp_state.cuh)
     __half* kc = nullptr;
     __half* vc = nullptr;
     __half* idx_k_raw = nullptr;   // [max_seq][kIdxHd]

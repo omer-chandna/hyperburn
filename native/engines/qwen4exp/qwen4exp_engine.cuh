@@ -65,6 +65,7 @@ struct Bufs {
     uint8_t* rows;
     uint8_t* ple_raw;
     float *ple_e, *ple_val, *ple_gv, *ple_nv, *ple_conv_state;
+    float* ple_saved;   // [kMaxCols][kDH]
     float* idx_scores;  // [kIdxBatch][max_seq / kIdxPool]
     int* idx_sel;       // [kIdxBatch][kIdxTopBlocks]
     float* logits;
@@ -168,6 +169,12 @@ struct Hybrid {
     std::string failure;
 };
 
+// Columns of the last pass that belong to the sequence, but which a recurrent state lacks (qwen4exp_state.cuh).
+struct Due {
+    std::vector<int> gdn;  // by layer, 0 for the attention layers
+    int ple = 0;
+};
+
 struct Q4Engine {
     Model m;
     torsion_host_io io{};
@@ -202,7 +209,9 @@ struct Q4Engine {
     Wide wide;
     bool stuck = false;                  // the GPU did not finish its work in time: nothing may be reused or freed
     int p = 0;                           // committed positions
-    std::vector<int32_t> seq_tokens;     // committed token history for PLE n-gram hashing
+    int round = 0;                       // columns of a round that waits for its commit
+    Due due;
+    std::vector<int32_t> seq_tokens;     // of the committed positions, for PLE n-gram hashing, and of such a round
     bool ready = false;
     // expert statistics by tier (VRAM = 0, RAM = 1, FILE = 2)
     uint64_t hits[3] = {0, 0, 0};

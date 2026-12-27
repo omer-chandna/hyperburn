@@ -400,7 +400,7 @@ static void check_gdn(std::mt19937& rng) {
     std::vector<float> conv_gpu;
     {
         float *din = to_dev(qkvz), *ds = to_dev(state0), *dw = to_dev(w), *dout = dev_n<float>(static_cast<size_t>(T) * R::kConvC);
-        q4x::k_gdn_conv<<<R::kConvC / 128, 128>>>(din, ld, ds, dw, dout, T);
+        q4x::k_gdn_conv<<<R::kConvC / 128, 128>>>(din, ld, nullptr, ds, dw, dout, T, nullptr, 0, false);
         CK(cudaGetLastError());
         conv_gpu = to_host(dout, static_cast<size_t>(T) * R::kConvC);
         const std::vector<float> st = to_host(ds, state0.size());
@@ -428,7 +428,8 @@ static void check_gdn(std::mt19937& rng) {
         float* dout = dev_n<float>(static_cast<size_t>(T) * R::kDInner);
         q4x::k_gdn<<<dim3(R::kHv, R::kDk / q4x::kGdnRows), 256>>>(dc, dba, ddt, da, dS, dout, T,
                                                                   eps / static_cast<float>(R::kDk),
-                                                                  1.0f / std::sqrt(static_cast<float>(R::kDk)));
+                                                                  1.0f / std::sqrt(static_cast<float>(R::kDk)), 0,
+                                                                  false);
         CK(cudaGetLastError());
         const std::vector<float> out = to_host(dout, static_cast<size_t>(T) * R::kDInner);
         const std::vector<float> S = to_host(dS, S0.size());
@@ -1518,7 +1519,7 @@ static void check_ple(std::mt19937& rng) {
         }
         float *dnv = to_dev(nv_gpu), *dgv = to_dev(gv_gpu), *dst = to_dev(st0), *dR = to_dev(R0);
         __half* dw = to_dev(wh);
-        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst, dw, dR, T);
+        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst, dw, dR, T, nullptr, 0, false);
         CK(cudaGetLastError());
         const std::vector<float> got_R = to_host(dR, R0.size());
         const std::vector<float> got_st = to_host(dst, st0.size());
@@ -1532,9 +1533,9 @@ static void check_ple(std::mt19937& rng) {
         expect_bits("ple conv state (9 tokens)", got_st.data(), want_st.data(), got_st.size());
         // Split T = 4 + 7: must equal single-shot T = 11 bit for bit.
         float *dst2 = to_dev(st0), *dR2 = to_dev(R0);
-        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst2, dw, dR2, 4);
+        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst2, dw, dR2, 4, nullptr, 0, false);
         q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv + 4 * R::kDH, dgv + 4 * R::kDH, dst2, dw, dR2 + 4 * R::kDH,
-                                                   T - 4);
+                                                   T - 4, nullptr, 0, false);
         CK(cudaGetLastError());
         const std::vector<float> got_R2 = to_host(dR2, R0.size());
         const std::vector<float> got_st2 = to_host(dst2, st0.size());
@@ -1880,6 +1881,118 @@ static void check_gemms(std::mt19937& rng) {
     }
 }
 
+// ---- Rounds: the kernels of the recurrent state, when a pass saves its columns and the next one replays those that
+//      were accepted, against the same columns run into the state directly, bitwise.
+
+static void check_rounds(std::mt19937& rng) {
+    constexpr int kCols = q4x::kMaxCols, kDInner = R::kDInner, kQkvz = q4x::kQkvz;
+    constexpr size_t kBa = 2 * R::kHv, kRule = static_cast<size_t>(R::kHv) * R::kDk * R::kDk;
+    constexpr size_t kHist = static_cast<size_t>(R::kPleHist) * R::kDH;
+    const float eps_n = 1e-6f / R::kDk, scale = 1.0f / std::sqrt(static_cast<float>(R::kDk));
+    unsigned bad = 0;
+    unsigned* count = to_dev(std::vector<unsigned>{0});
+    // Columns [0, kCols) are those of the first pass, the others those of the second.
+    const float *in = to_dev(randn(2ull * kCols * kQkvz, rng, 2.f)), *ba_in = to_dev(randn(2 * kCols * kBa, rng, 2.f));
+    const float *nv = to_dev(randn(2ull * kCols * R::kDH, rng)), *gv = to_dev(randn(2ull * kCols * R::kDH, rng));
+    const float *R0 = to_dev(randn(2ull * kCols * R::kDH, rng, 2.f));
+    const float *w = to_dev(randn(static_cast<size_t>(R::kConvC) * 4, rng, 0.5f)), *dt = to_dev(randn(R::kHv, rng));
+    const float* a = to_dev(randn(R::kHv, rng, 0.5f, -3.f));
+    std::vector<__half> half(static_cast<size_t>(R::kDH) * 4);
+    for (__half& x : half) x = __float2half(randn(1, rng, 0.5f)[0]);
+    const __half* pw = to_dev(half);
+    const float *conv0 = to_dev(randn(3 * R::kConvC, rng, 2.f)), *rule0 = to_dev(randn(kRule, rng, 0.05f));
+    const float* hist0 = to_dev(randn(kHist, rng, 1.5f));
+    // One set of states and outputs for the columns run directly, one for those of rounds.
+    struct Side {
+        float *in, *ba, *conv, *o, *nv, *gv, *R, *conv_state, *rule, *hist;
+    };
+    const auto side = [&] {
+        return Side{dev_n<float>(2ull * kCols * kQkvz), dev_n<float>(2 * kCols * kBa),
+                    dev_n<float>(2ull * kCols * R::kConvC), dev_n<float>(2ull * kCols * kDInner),
+                    dev_n<float>(2ull * kCols * R::kDH), dev_n<float>(2ull * kCols * R::kDH),
+                    dev_n<float>(2ull * kCols * R::kDH), dev_n<float>(3 * R::kConvC), dev_n<float>(kRule),
+                    dev_n<float>(kHist)};
+    };
+    const Side want = side(), got = side();
+    float* saved = dev_n<float>(static_cast<size_t>(kCols) * q4x::kGdnSaved);
+    float* ple_saved = dev_n<float>(static_cast<size_t>(kCols) * R::kDH);
+    const auto copy = [&](float* to, const float* from, size_t n) {
+        if (n) CK(cudaMemcpy(to, from, n * sizeof(float), cudaMemcpyDeviceToDevice));
+    };
+    const auto same = [&](const float* x, const float* y, size_t n) {
+        k_count_diff<<<256, 256>>>(reinterpret_cast<const uint32_t*>(x), reinterpret_cast<const uint32_t*>(y), n,
+                                   count);
+    };
+    const auto begin = [&](const Side& s) {
+        copy(s.conv_state, conv0, 3 * R::kConvC);
+        copy(s.rule, rule0, kRule);
+        copy(s.hist, hist0, kHist);
+    };
+    // Columns [first, first + n) of the inputs become columns [at, at + n) of a pass. Beta and alpha lie `due` later.
+    const auto feed = [&](const Side& s, int first, int n, int at, int due) {
+        copy(s.in + static_cast<size_t>(at) * kQkvz, in + static_cast<size_t>(first) * kQkvz, n * size_t{kQkvz});
+        copy(s.ba + (due + at) * kBa, ba_in + first * kBa, n * kBa);
+        copy(s.nv + static_cast<size_t>(at) * R::kDH, nv + static_cast<size_t>(first) * R::kDH, n * size_t{R::kDH});
+        copy(s.gv + static_cast<size_t>(at) * R::kDH, gv + static_cast<size_t>(first) * R::kDH, n * size_t{R::kDH});
+        copy(s.R + static_cast<size_t>(at) * R::kDH, R0 + static_cast<size_t>(first) * R::kDH, n * size_t{R::kDH});
+    };
+    const auto run = [&](const Side& s, int T, int due, bool save) {
+        const int channels = save ? q4x::kGdnSaved : R::kConvC;
+        q4x::k_gdn_conv<<<(channels + 127) / 128, 128>>>(s.in, kQkvz, s.ba, s.conv_state, w, s.conv, T, saved, due,
+                                                         save);
+        q4x::k_gdn<<<dim3(R::kHv, R::kDk / q4x::kGdnRows), 256>>>(s.conv, s.ba, dt, a, s.rule, s.o, T, eps_n, scale,
+                                                                  due, save);
+        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(s.nv, s.gv, s.hist, pw, s.R, T, ple_saved, due, save);
+        CK(cudaGetLastError());
+    };
+    const auto same_states = [&] {
+        same(got.conv_state, want.conv_state, 3 * R::kConvC);
+        same(got.rule, want.rule, kRule);
+        same(got.hist, want.hist, kHist);
+    };
+    for (const int T : {1, 2, 3, 12, kCols}) {
+        for (const int next : {1, 7, kCols}) {
+            for (int n = 1; n <= T; ++n) {
+                begin(got);
+                feed(got, 0, T, 0, 0);
+                run(got, T, 0, true);
+                begin(want);
+                same_states();  // nothing is accepted yet
+                feed(want, 0, n, 0, 0);
+                run(want, n, 0, false);
+                same(got.conv, want.conv, static_cast<size_t>(n) * R::kConvC);
+                same(got.o, want.o, static_cast<size_t>(n) * kDInner);
+                same(got.R, want.R, static_cast<size_t>(n) * R::kDH);
+                // The next pass replays n columns, and saves its own.
+                feed(got, kCols, next, 0, n);
+                run(got, next, n, true);
+                same_states();
+                feed(want, kCols, next, 0, 0);
+                run(want, next, 0, false);
+                same(got.conv + static_cast<size_t>(n) * R::kConvC, want.conv, static_cast<size_t>(next) * R::kConvC);
+                same(got.o, want.o, static_cast<size_t>(next) * kDInner);
+                same(got.R, want.R, static_cast<size_t>(next) * R::kDH);
+                // And a pass without columns replays those.
+                run(got, 0, next, true);
+                same_states();
+            }
+        }
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(&bad, count, sizeof(bad), cudaMemcpyDeviceToHost));
+        CK(cudaMemset(count, 0, sizeof(bad)));
+        std::printf("rounds of %2d columns, 1 to %2d accepted, bitwise: %u mismatches\n", T, T, bad);
+        g_bad += bad;
+    }
+    for (const Side& s : {want, got}) {
+        for (float* p : {s.in, s.ba, s.conv, s.o, s.nv, s.gv, s.R, s.conv_state, s.rule, s.hist}) CK(cudaFree(p));
+    }
+    for (const float* p : {in, ba_in, nv, gv, R0, w, dt, a, conv0, rule0, hist0}) CK(cudaFree(const_cast<float*>(p)));
+    for (void* p : {static_cast<void*>(saved), static_cast<void*>(ple_saved), static_cast<void*>(count),
+                    static_cast<void*>(const_cast<__half*>(pw))}) {
+        CK(cudaFree(p));
+    }
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -1916,6 +2029,7 @@ int main() {
     check_fused_experts<akd::kQtQ6_K>("Q6_K", rng);
     check_fused_experts<akd::kQtIQ4_XS>("IQ4_XS", rng);
     check_gemms(rng);
+    check_rounds(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

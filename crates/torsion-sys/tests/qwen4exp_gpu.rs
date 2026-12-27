@@ -31,7 +31,9 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "cuda")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "cuda")]
-use torsion_sys::engine::{Engine, EngineDesc, EngineError, NativeEngine, Status};
+use torsion_sys::engine::{
+    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, RoundOut, Status,
+};
 #[cfg(feature = "cuda")]
 use torsion_sys::io::{
     Completion, HostIo, Placement, Request, ShardIo, TIER_FILE, TIER_RAM, TIER_VRAM,
@@ -636,10 +638,12 @@ fn qwen4exp_loads_and_reports_info() {
     assert_eq!(info.n_snapshot_slots, 0);
     assert!(info.vram_bytes >= vram);
 
-    // Greedy-only engine refuses snapshot / restore / commit / round.
+    // It has no snapshots.
     assert_eq!(eng.snapshot(0).unwrap_err().status, Status::Unsupported);
     assert_eq!(eng.restore(0).unwrap_err().status, Status::Unsupported);
-    assert_eq!(eng.commit(1).unwrap_err().status, Status::Unsupported);
+    // And no sequence yet.
+    assert_eq!(round(&mut eng, 1, &[]).unwrap_err().status, Status::Invalid);
+    assert_eq!(eng.commit(1).unwrap_err().status, Status::Invalid);
 
     // One-token smoke prefill produces finite logits and a valid argmax.
     let pf = eng
@@ -649,6 +653,63 @@ fn qwen4exp_loads_and_reports_info() {
     let logits = pf.logits.expect("logits");
     assert_eq!(logits.len(), info.vocab);
     assert!(logits.iter().all(|x| x.is_finite()));
+
+    // What a round refuses leaves the sequence as it was.
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    invalid(eng.commit(1));
+    invalid(round(&mut eng, -1, &[]).map(drop));
+    invalid(round(&mut eng, 1, &[info.vocab as i32]).map(drop));
+    invalid(round(&mut eng, 1, &[1; 16]).map(drop));
+    for (kind, k, k_mtp, want) in [
+        (RoundKind::Mtp, 0, 1, Status::Unsupported),
+        (RoundKind::LookupGated, 1, 1, Status::Unsupported),
+        (RoundKind::LookupGated, 0, 1, Status::Invalid),
+        (RoundKind::LookupGated, 1, 0, Status::Invalid),
+    ] {
+        let lookup = vec![1; k];
+        let r = eng.round(&RoundIn {
+            g: 1,
+            kind,
+            k,
+            k_mtp,
+            lookup,
+        });
+        assert_eq!(r.unwrap_err().status, want, "{kind:?} {k} {k_mtp}");
+    }
+    // A round is committed, with one to all of its columns, before anything goes on from it.
+    round(&mut eng, pf.first, &[1, 2]).expect("round");
+    invalid(round(&mut eng, 1, &[]).map(drop));
+    invalid(eng.forward(&[1], 1).map(drop));
+    invalid(eng.prefill(&[248045, pf.first, 1], 1, &[], false).map(drop));
+    invalid(eng.commit(0));
+    invalid(eng.commit(4));
+    eng.commit(1).expect("commit");
+    invalid(eng.commit(1));
+    invalid(eng.forward(&[1], 1).map(drop));
+    eng.forward(&[1], 2).expect("forward");
+    // A new prompt needs no commit.
+    round(&mut eng, 1, &[1]).expect("round");
+    eng.prefill(&[248045], 0, &[], false).expect("prefill");
+    invalid(eng.commit(1));
+    // Rounds end where the sequence has to.
+    let long: Vec<i32> = (0..MAX_SEQ as i32 - 2).collect();
+    eng.prefill(&long, 0, &[], false).expect("prefill");
+    invalid(round(&mut eng, 1, &[1, 2]).map(drop));
+    round(&mut eng, 1, &[1]).expect("round");
+    eng.commit(2).expect("commit");
+    invalid(round(&mut eng, 1, &[]).map(drop));
+}
+
+/// A round that verifies `drafts` after `g`.
+#[cfg(feature = "cuda")]
+fn round(e: &mut NativeEngine, g: i32, drafts: &[i32]) -> Result<RoundOut, EngineError> {
+    e.round(&RoundIn {
+        g,
+        kind: RoundKind::Lookup,
+        k: drafts.len(),
+        k_mtp: 0,
+        lookup: drafts.to_vec(),
+    })
 }
 
 #[cfg(feature = "cuda")]
@@ -1696,6 +1757,89 @@ fn logits_from(e: &mut NativeEngine, seq: &[i32], start: usize) -> Vec<u32> {
     let pf = e.prefill(seq, start, &[], true).expect("prefill");
     let logits = pf.logits.expect("logits");
     logits.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Rounds choose the tokens and leave the state that one forward per token does, whatever part of their
+/// drafts is right: at short ranks, where the attention begins to select blocks, and beyond.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_rounds_equal_plain_decoding() {
+    const N: usize = 128;
+    const MORE: usize = 40;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let pl = planned_placement(&desc, 8192, &[], None);
+    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    let vocab = eng.info().vocab as i32;
+    let prompts = all_prompts();
+    let mut draw = 1u64;
+    let mut random = |n: usize| {
+        draw = draw
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (draw >> 33) as usize % n
+    };
+    for rank in [60, 2040, 4000] {
+        let mut seq = prompts[..rank].to_vec();
+        seq.push(eng.prefill(&seq, 0, &[], false).expect("prefill").first);
+        while seq.len() <= rank + N {
+            let next = eng.forward(&seq[seq.len() - 1..], seq.len() - 1);
+            seq.push(next.expect("forward")[0]);
+        }
+        // Then the last token, or a longer piece of text, which prompt passes read.
+        let end = rank + N;
+        let mut text = seq.clone();
+        text.extend_from_slice(&prompts[..MORE]);
+        let plain = logits_from(&mut eng, &seq, end);
+        assert!(plain == logits_from(&mut eng, &seq, 0), "forward at {rank}");
+        let plain_text = logits_from(&mut eng, &text, 0);
+
+        for right in ["all", "none", "some"] {
+            for (goes_on, want) in [(&seq, &plain), (&text, &plain_text)] {
+                eng.prefill(&seq[..rank], 0, &[], false).expect("prefill");
+                let mut p = rank;
+                let mut ks = [0, 1, 2, 5, 11].into_iter().cycle();
+                while p < end {
+                    let k = ks.next().unwrap().min(end - p - 1);
+                    let n_right = match right {
+                        "all" => k,
+                        "none" => 0,
+                        _ => random(k + 1),
+                    };
+                    let mut drafts = seq[p + 1..p + 1 + k].to_vec();
+                    if n_right < k {
+                        drafts[n_right] = (drafts[n_right] + 1 + random(1000) as i32) % vocab;
+                    }
+                    let out = round(&mut eng, seq[p], &drafts).expect("round");
+                    let n = n_right + 1;
+                    let at = format!("rank {rank}, {right} right, {k} drafts at {p}");
+                    assert_eq!((out.k, out.gate_rejected), (k, false), "{at}");
+                    assert_eq!(
+                        (out.draft[0], &out.draft[1..]),
+                        (seq[p], &drafts[..]),
+                        "{at}"
+                    );
+                    assert_eq!(out.target[..n], seq[p + 1..p + 1 + n], "{at}");
+                    eng.commit(n).expect("commit");
+                    p += n;
+                    // Plain steps may come in between.
+                    if p < end && random(4) == 0 {
+                        assert_eq!(
+                            eng.forward(&seq[p..p + 1], p).expect("forward"),
+                            [seq[p + 1]]
+                        );
+                        p += 1;
+                    }
+                }
+                assert!(
+                    logits_from(&mut eng, goes_on, end) == *want,
+                    "rank {rank}, {right} right: other logits after {} more tokens",
+                    goes_on.len() - end
+                );
+            }
+        }
+    }
 }
 
 /// What an engine computes along a fixed token sequence: 32 decode steps, passes of 3 and of 16
