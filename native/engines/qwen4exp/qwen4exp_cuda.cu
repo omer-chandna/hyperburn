@@ -139,7 +139,8 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // layer never guesses one beyond; the trunk decides among all of them as ever.
 // draft_test is a test hook: after every prefill, a chain of that many drafts begins with the token it predicted. The
 // drafts' logits, draft_vocab of each, take the place of the prompt's, one draft's after the other's, as many as fit
-// there; 0 fills the rest. If a draft fails, the call fails, but the sequence can go on.
+// there; 0 fills the rest. With the context full there are no drafts, and the prompt's logits stay. If a draft fails,
+// the call fails, but the sequence can go on.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a drive too slow for that a prefill from position 0 runs again as with
@@ -2301,10 +2302,11 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         e.ready = true;
         e.restored = false;
         *first = f0;
-        if (e.draft_test == 0) return TORSION_OK;
+        const int k = std::min(e.draft_test, e.max_seq - n);
+        if (k == 0) return TORSION_OK;
         if (last_logits) std::fill_n(last_logits, e.m.cfg.vocab, 0.f);
         std::array<int32_t, kMaxCols> drafts{};
-        return draft_chain(e, f0, std::min(e.draft_test, e.max_seq - n), drafts.data(), last_logits);
+        return draft_chain(e, f0, k, drafts.data(), last_logits);
     });
 }
 

@@ -2240,8 +2240,47 @@ fn qwen4exp_every_pass_fills_the_draft_layer() {
     }
 }
 
-/// Where the draft layer's experts are computed, and how many tokens drafts are taken from, changes no bit, nor do
-/// drafts change one of the trunk's. Their uses of experts are counted like those of any layer.
+/// A chain of drafts after the prompt and after each step changes no bit of the trunk's. In the engine used here the
+/// context is full after the last step, so no drafts follow it and its logits are the trunk's (`draft_test`).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_steps_after_drafts_equal_steps_without() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let n = task.prompt_tokens.len();
+    let steps = 7;
+    let seq = [&task.prompt_tokens[..], &task.greedy_tokens[..steps]].concat();
+    let pl = planned_placement(&desc, seq.len(), &[], None);
+    let mut eng = create_with_placement(&desc, seq.len(), &[], &pl);
+    let mut want = None;
+    for (drafts, compute) in [(0, 1), (3, 1), (3, 0)] {
+        let set = [("draft_test", drafts as i32), ("expert_compute", compute)];
+        eng.set_tunables(&tunables(&desc, &set)).unwrap();
+        let before = eng.expert_stats().unwrap().layer_hits[TRUNK];
+        eng.prefill(&seq[..n], 0, &[], false).expect("prefill");
+        for p in n + 1..seq.len() {
+            eng.prefill(&seq[..p], p - 1, &[], false).expect("step");
+        }
+        let after = eng.expert_stats().unwrap().layer_hits[TRUNK];
+        let uses: u64 = after.iter().sum::<u64>() - before.iter().sum::<u64>();
+        let made: usize = (n..seq.len()).map(|p| drafts.min(seq.len() - p)).sum();
+        assert_eq!(uses, made as u64 * 8);
+        let got = drafts_from(&mut eng, &seq, seq.len() - 1);
+        match &want {
+            None => want = Some(got),
+            Some(want) => assert!(
+                got == *want,
+                "{drafts} drafts, expert_compute {compute}: other logits"
+            ),
+        }
+    }
+}
+
+/// Where the draft layer's experts are computed, and how many tokens drafts are taken from, changes no bit. Their uses
+/// of experts are counted like those of any layer.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
