@@ -126,8 +126,8 @@ hybrid passes of 16 columns for prompts of 48 columns or more (up to 32 there is
 - **Snapshots.** Up to 16 slots of 66 MB (tunable `snapshot_slots`), 4 by default. They live in pinned RAM, not VRAM, and
   the planner counts them. A copy takes 20 ms in either direction.
   - *How many.* Their RAM is missing for experts: 8 slots cost 1 % of the decoding speed and up to 3.5 % of the prompt
-    speed on the author's machine, 4 less than 1 % of either. There is one KV sequence, and the prefix cache asks for at
-    most three points of it, so an agent's tool loop uses four: those and the one it goes on from.
+    speed on the author's machine, 4 about 1 %, not settled yet. There is one KV sequence, and the prefix cache asks for
+    at most three points of it, so an agent's tool loop uses four: those and the one it goes on from.
   - *Inside a prompt pass.* Only the recurrent state's kernels are launched in parts, up to the snapshot's column and from
     it on, with the copy in between. Blocks of columns stay as they are. In a narrow pass the saved columns are replayed up
     to it instead.

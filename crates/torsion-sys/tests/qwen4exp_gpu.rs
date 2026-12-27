@@ -48,6 +48,8 @@ const LARGEST_EXPERT: u64 = 2_301_952;
 /// Bytes of a snapshot slot: the state of 30 linear layers and the history of the n-gram convolution.
 #[cfg(feature = "cuda")]
 const SLOT_BYTES: u64 = 30 * 4 * (3 * 8192 + 32 * 128 * 128) + 4 * 9 * 8192;
+#[cfg(feature = "cuda")]
+const _: () = assert!(SLOT_BYTES <= torsion_plan::SNAPSHOT_SLOT_BYTES);
 
 /// Context for unit tests that do not test 32K placement.
 #[cfg(feature = "cuda")]
@@ -1442,6 +1444,25 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
     assert!(t0.elapsed() > Duration::from_secs(1), "no slow read");
     assert!(got == logits_from(&mut eng, long, 0), "a continued prompt");
 
+    // A snapshot inside a narrow pass that runs again, after a pass whose columns the first try replayed.
+    let (first, all, at) = (12, 24, 17);
+    let want = logits_from(&mut eng, &long[..all], 0);
+    eng.set_tunables(&set).expect("cold caches");
+    eng.prefill(&long[..first], 0, &[], false).expect("prefill");
+    io.delay_experts(late);
+    let before = eng.expert_stats().unwrap().cpu_uses;
+    let snaps = [Snap { pos: at, slot: 0 }];
+    let pf = eng
+        .prefill(&long[..all], first, &snaps, true)
+        .expect("prefill");
+    let on_cpu = eng.expert_stats().unwrap().cpu_uses - before;
+    assert_eq!(on_cpu, 0, "no wait was given up");
+    let bits: Vec<u32> = pf.logits.unwrap().iter().map(|v| v.to_bits()).collect();
+    assert!(bits == want, "with a snapshot");
+    eng.restore(0).expect("restore");
+    let got = logits_from(&mut eng, &long[..all], at);
+    assert!(got == want, "from the snapshot of a pass that ran again");
+
     // A read that fails is not hidden by a second try, which would find the file well again.
     eng.set_tunables(&set).expect("cold caches");
     io.fail_experts(1..usize::MAX);
@@ -2109,6 +2130,40 @@ const TAIL_FROM: usize = 700;
 #[cfg(feature = "cuda")]
 const OTHER_FROM: usize = 1500;
 
+/// Tokens read after a narrow continuation: enough for attention to leave blocks out, and so to depend on the keys that
+/// the continuation pooled.
+#[cfg(feature = "cuda")]
+const READ_ON: usize = 300;
+
+/// The logits after text[..q] and `t` tokens from TAIL_FROM on, of which the first `start` are committed; if a narrow
+/// pass reads the `t` tokens and attention selects blocks there, also those after READ_ON more.
+#[cfg(feature = "cuda")]
+fn tail_logits(
+    e: &mut NativeEngine,
+    text: &[i32],
+    q: usize,
+    t: usize,
+    start: usize,
+) -> Vec<Vec<u32>> {
+    let mut got = vec![logits_from(e, &branch(text, q, TAIL_FROM, t), start)];
+    if t <= 16 && q > 2050 {
+        let from = if start == 0 { 0 } else { q + t };
+        got.push(logits_from(
+            e,
+            &branch(text, q, TAIL_FROM, t + READ_ON),
+            from,
+        ));
+    }
+    got
+}
+
+/// Which of `tail_logits` are not those wanted: 0 right after the `t` tokens, 1 after READ_ON more.
+#[cfg(feature = "cuda")]
+fn first_wrong(got: &[Vec<u32>], want: &[Vec<u32>]) -> Option<usize> {
+    assert_eq!(got.len(), want.len());
+    got.iter().zip(want).position(|(g, w)| g != w)
+}
+
 /// A snapshot that a prompt takes at any position (of an indexer block, a block of columns or a pass) changes no bit
 /// of the prompt's logits. Once restored, its prefix goes on as if it had just been read, whatever was written after it
 /// in between: that is, the indexer's keys of the open block below it still stand.
@@ -2152,9 +2207,7 @@ fn qwen4exp_snapshots_inside_a_prompt_equal_fresh_prefills() {
             let tails = |k: usize| [TAILS[0], TAILS[1 + k % 3]];
             let mut fresh = Vec::new();
             for (k, &q) in at.iter().enumerate() {
-                fresh.push(
-                    tails(k).map(|t| logits_from(&mut eng, &branch(&text, q, TAIL_FROM, t), 0)),
-                );
+                fresh.push(tails(k).map(|t| tail_logits(&mut eng, &text, q, t, 0)));
             }
             let snaps: Vec<Snap> = at
                 .iter()
@@ -2169,9 +2222,10 @@ fn qwen4exp_snapshots_inside_a_prompt_equal_fresh_prefills() {
                 for (i, (t, want)) in tails(k).into_iter().zip(&fresh[k]).enumerate() {
                     write_beyond(&mut eng, k, q, &text[OTHER_FROM..], (k + i) % 2 == 0);
                     eng.restore(k).expect("restore");
-                    let got = logits_from(&mut eng, &branch(&text, q, TAIL_FROM, t), q);
-                    assert!(
-                        got == *want,
+                    let got = tail_logits(&mut eng, &text, q, t, q);
+                    assert_eq!(
+                        first_wrong(&got, want),
+                        None,
                         "{shape:?}: {t} tokens after a snapshot at {q} of {n}"
                     );
                 }
@@ -2207,7 +2261,7 @@ fn qwen4exp_snapshots_between_calls_equal_fresh_prefills() {
         let tails = |k: usize| [TAILS[0], TAILS[1 + k % 3]];
         let mut fresh = Vec::new();
         for (k, &q) in at.iter().enumerate() {
-            fresh.push(tails(k).map(|t| logits_from(&mut eng, &branch(&text, q, TAIL_FROM, t), 0)));
+            fresh.push(tails(k).map(|t| tail_logits(&mut eng, &text, q, t, 0)));
         }
         let plain = logits_from(&mut eng, &text[..end + 1], 0);
 
@@ -2240,8 +2294,12 @@ fn qwen4exp_snapshots_between_calls_equal_fresh_prefills() {
             for (i, (t, want)) in tails(k).into_iter().zip(&fresh[k]).enumerate() {
                 write_beyond(&mut eng, k, q, &text[OTHER_FROM..], (k + i) % 2 == 0);
                 eng.restore(k).expect("restore");
-                let got = logits_from(&mut eng, &branch(&text, q, TAIL_FROM, t), q);
-                assert!(got == *want, "{t} tokens after a snapshot at {q}");
+                let got = tail_logits(&mut eng, &text, q, t, q);
+                assert_eq!(
+                    first_wrong(&got, want),
+                    None,
+                    "{t} tokens after a snapshot at {q}"
+                );
             }
         }
     }
@@ -2300,11 +2358,17 @@ fn qwen4exp_restore_needs_the_prefix_in_the_kv_cache() {
     invalid(eng.restore(2));
     eng.restore(0).expect("restore");
 
-    // A pass that begins at 0, with the same tokens as far as a prefix goes.
+    // A pass that begins at 0, with the same tokens as far as a prefix goes. It goes on after a refused restore.
+    let longer = [&other[..], &text[..1]].concat();
+    let want = eng.prefill(&longer, 0, &[], false).expect("prefill").first;
     set_up(&mut eng);
     eng.prefill(&other, 0, &[], false).expect("prefill");
     invalid(eng.restore(1));
     invalid(eng.restore(2));
+    assert_eq!(
+        eng.forward(&text[..1], other.len()).expect("forward"),
+        [want]
+    );
     eng.restore(0).expect("restore");
     // Another text altogether, and then the first one again.
     eng.prefill(&text[TAIL_FROM..TAIL_FROM + 80], 0, &[], false)
@@ -2368,8 +2432,10 @@ fn qwen4exp_a_failed_prompt_leaves_the_prefix_it_went_on_from() {
     for t in [12, 60] {
         let go_on = branch(&text, q, TAIL_FROM, t);
         let want = logits_from(&mut eng, &go_on, 0);
-        let snaps = [Snap { pos: q, slot: 0 }];
+        // Slot 1 holds a prefix that the KV cache keeps, until the prompt that fails asks for the slot.
+        let snaps = [(q - 10, 1), (q, 0)].map(|(pos, slot)| Snap { pos, slot });
         eng.prefill(&text[..90], 0, &snaps, false).expect("prefill");
+        eng.restore(1).expect("restore");
         eng.restore(0).expect("restore");
         io.arm(20);
         let snaps = [Snap {
@@ -2399,7 +2465,8 @@ fn qwen4exp_makes_as_many_slots_as_fit() {
     let desc = qwen4exp();
     let text = all_prompts();
     const MARGIN_MIB: i32 = 1000;
-    let slot_mib = (SLOT_BYTES >> 20) as i32 + 1;
+    // What the planner counts for a slot must hold one.
+    let slot_mib = (torsion_plan::SNAPSHOT_SLOT_BYTES >> 20) as i32;
     // MiB beside the margin (0 = as many as there are), slots asked for, slots.
     for (fits, asked, slots) in [
         (3 * slot_mib, 8, 3),
