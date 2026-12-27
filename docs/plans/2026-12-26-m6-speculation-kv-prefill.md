@@ -212,7 +212,7 @@ engine, `crates/torsion-sys/src/engine.rs`, `torsion-runtime` (`GenRequest::samp
 ### Task 10: Compressed KV cache
 
 **Files:** Create `native/engines/qwen4exp/qwen4exp_kv.cuh`. Modify `qwen4exp_ops.cuh` (`k_attn_prep`, `k_attn`,
-`k_attn_sparse`, `k_idx_store_raw`, `k_idx_pool`), `qwen4exp_cuda.cu`, `qwen4exp_state.cuh`, planner. Test: `check_ops.cu`,
+`k_attn_columns`, `k_idx_store_raw`, `k_idx_pool`), `qwen4exp_cuda.cu`, `qwen4exp_state.cuh`, planner. Test: `check_ops.cu`,
 `qwen4exp_gpu.rs`.
 
 **Interfaces — produces:** tunable `kv_mode` (0 fp16, 1 kv8, 2 k8v4); raw indexer keys in a ring.
