@@ -27,12 +27,12 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-27, paused for a handoff)
+## 2. Current Status Snapshot (2026-12-27, M6 in progress)
 
 - **State:** M6 is being built on `feat/m6-speculation-kv-prefill` (no PR yet): design
   `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`, plan `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`.
-  Tasks 1–6 and 16 are done, reviewed and green in CI. **Task 7 (speculative decoding) is half done and paused.** Next comes the
-  new Task 17 (tensor cores, decided by the author on 2026-12-27), then Tasks 8–15. Details in Track B, "M6 Detailed Progress".
+  Tasks 1–7 and 16 are done, reviewed and green. Next is **Task 17 (tensor cores for the trunk's products)**, then Tasks 8–15.
+  Details in Track B, "M6 Detailed Progress".
 - **To resume:** on the author's PC, read `.superpowers/sdd/2026-12-26-m6-speculation-kv-prefill/HANDOFF.md` first (not
   committed, like the ledger `progress.md`, briefs and reports beside it). Task 7's unfinished code is uncommitted in that
   working tree, with a copy on the local branch `wip/m6-task7`. Without that PC neither this code nor the GPU tests are
@@ -106,7 +106,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
-| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress: plan Tasks 1–6 and 16 done, 7 paused, 17 and 8–15 open | `feat/m6-speculation-kv-prefill` |
+| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress: plan Tasks 1–7 and 16 done; 17 and 8–15 open | `feat/m6-speculation-kv-prefill` |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
 ### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine-v2`)
@@ -158,11 +158,12 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | 4 rounds that can be taken back, and stalled steps that run again | Done |
 | 5 snapshots and prompt prefix reuse (4 slots of 63 MiB in pinned RAM) | Done; its speed goals are missed |
 | 6 the model's draft layer | Done |
-| 7 speculative decoding | **Paused.** Rounds and the draft policy are written, speed is not measured, no review yet |
-| 17 tensor cores for the trunk's products | **Approved by the author**, not started; right after Task 7 |
+| 7 speculative decoding | Done (`qwen4exp_gpu` 60/60, `torsion-server` 3/3, `qwen35` 18/18 + 8/8; 61.8 tok/s think=on / 76.5 tok/s think=off in quiet GPU test; +37.5% median in alternating bench) |
+| 17 tensor cores for the trunk's products | **Next** (approved by the author; regenerates Torsion's pinned hashes once) |
 | 8 tuning, 9 sampling, 10–12 compressed and tiered KV cache, 13 speed candidates, 14 release workflow, 15 benchmarks | Not started |
 
-- **Measured on `UD-Q4_K_M`, `--ctx 32768`:** plain decoding 43.9 tok/s (goal 75, with speculation). A first prompt of 6,144
+- **Measured on `UD-Q4_K_M`, `--ctx 32768`:** speculative decoding 61.8 tok/s geomean (thinking on) and 76.5 tok/s (thinking
+  off) in the quiet GPU test (plain 43.9 tok/s; goal 75; +37.5% median in alternating bench under desktop bursts; Q6_K +26.8%). A first prompt of 6,144
   tokens takes 5.8 s in repeated runs and 6.1–7.0 s in the session test (goal 6 s; 34.1 s before M6). Follow-ups after it:
   0.50–0.63 s for 150 tokens (goal 0.5 s), 1.34–1.48 s for 750 (goal 1 s). Logit distance 0.366.
 - **Draft layer:** its first draft is the next greedy token in 75–94 % of the cases, depending on the prompt.
