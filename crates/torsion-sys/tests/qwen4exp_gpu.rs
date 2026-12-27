@@ -2010,7 +2010,8 @@ fn qwen4exp_set_tunables_forgets_what_ran_before() {
     let task = |name: &str| rf.tasks.iter().find(|t| t.name == name).unwrap();
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
     // Without background copies and predictions, nothing in narrow passes depends on timing. Wide ones split the
-    // experts by measured times: fresh engines differ by 0.2% of all uses, and reading the prompt again by 35%.
+    // experts by measured times: fresh engines differ by 0.2% of all uses, and reading the prompt again by 35%. So
+    // the wide case only tells that the caches were reset; `.._forgets_what_prompts_taught` is about the rest.
     let narrow = ("pf_cols", 16);
     for (what, setting, exact) in [
         ("narrow, copied", [narrow, ("expert_compute", 0)], true),
@@ -2031,7 +2032,8 @@ fn qwen4exp_set_tunables_forgets_what_ran_before() {
             let near =
                 a.0.iter()
                     .zip(&b.0)
-                    .all(|(a, b)| a.abs_diff(*b) <= uses / 100);
+                    .all(|(a, b)| a.abs_diff(*b) <= uses / 100)
+                    && a.1.abs_diff(b.1) <= uses / 100;
             if exact { a == b } else { near }
         };
         let first = traffic(&mut eng, "implement");
@@ -2549,6 +2551,93 @@ fn qwen4exp_prompt_passes_make_do_with_few_slots() {
             );
         }
     }
+}
+
+/// `pl` with a VRAM cache of just the first `each` experts of the first `layers` layers.
+#[cfg(feature = "cuda")]
+fn with_vram_experts(pl: &Placement, layers: usize, each: usize) -> Placement {
+    let mut p = pl.clone();
+    p.vram_expert_bytes = (layers * each) as u64 * LARGEST_EXPERT;
+    for of_layer in p.expert_tier.chunks_mut(256).take(layers) {
+        of_layer[..each].fill(TIER_VRAM);
+    }
+    p
+}
+
+/// A copy made before the last block of a layer has chosen its experts may push out one that this block then
+/// chooses. It counts like any other: which experts a pass uses depends on the tokens alone.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prompt_passes_count_experts_pushed_out_early() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let pl = with_vram_experts(&planned_placement(&desc, 8192, &[], None), 4, 75);
+    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    let mut read = |pf_split: i32, prompt: &[i32]| {
+        eng.set_tunables(&tunables(&desc, &[("pf_split", pf_split)]))
+            .expect("pf_split");
+        let a = eng.expert_stats().expect("stats");
+        let sha = prefill_sha(&mut eng, prompt);
+        let b = eng.expert_stats().expect("stats");
+        let hits: u64 = b.hits.iter().sum::<u64>() - a.hits.iter().sum::<u64>();
+        assert_eq!(hits, (8 * 40 * prompt.len()) as u64);
+        let uses: Vec<u64> = b
+            .expert_uses
+            .iter()
+            .zip(&a.expert_uses)
+            .map(|(b, a)| b - a)
+            .collect();
+        (sha, uses)
+    };
+    for prompt in [&tokens[..600], &tokens[1000..1800], &tokens[2000..3000]] {
+        // Nothing is copied early if the CPU computes all that is missing.
+        let (sha, want) = read(2, prompt);
+        assert!(want.iter().all(|&n| n <= 1), "one pass");
+        for pf_split in [0, 1] {
+            let (got_sha, got) = read(pf_split, prompt);
+            assert_eq!(got_sha, sha);
+            let uncounted = want.iter().zip(&got).filter(|(w, g)| w != g).count();
+            assert_eq!(
+                uncounted,
+                0,
+                "{} tokens at pf_split {pf_split}",
+                prompt.len()
+            );
+        }
+    }
+}
+
+/// What wide passes have learned about the experts is forgotten by `set_tunables`. Here nothing depends on timing: a
+/// prompt of one block, no CPU, and no RAM tier, whose reads end in any order. What is learned decides which of the
+/// experts that the VRAM cache begins with are given up first. The measured speeds are forgotten as well, but no
+/// test tells: they only move the split between the CPU and the GPU, as timing does by itself.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_set_tunables_forgets_what_prompts_taught() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let set = [("pf_split", 0), ("promote_max", 0), ("lookahead", 0)];
+    let pl = with_vram_experts(&planned_placement(&desc, MAX_SEQ, &set, Some(0)), 40, 15);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+    let mut layer_hits = |prompt: &[i32]| {
+        let a = eng.expert_stats().expect("stats").layer_hits;
+        eng.prefill(prompt, 0, &[], false).expect("prefill");
+        let b = eng.expert_stats().expect("stats").layer_hits;
+        eng.set_tunables(&tunables(&desc, &set)).expect("reset");
+        let of = |b: &[u64; 3], a: &[u64; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        b.iter().zip(&a).map(|(b, a)| of(b, a)).collect::<Vec<_>>()
+    };
+    let first = layer_hits(&tokens[..200]);
+    assert!(
+        first.iter().any(|h| h[0] > 0),
+        "no expert was found in VRAM"
+    );
+    layer_hits(&tokens[3000..3200]);
+    assert_eq!(layer_hits(&tokens[..200]), first);
 }
 
 /// Reading a prompt leaves the VRAM cache as useful to decoding as it was: 16 tokens find as many experts in

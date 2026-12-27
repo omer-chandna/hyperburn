@@ -111,7 +111,7 @@ struct WideLayer {
     int layer = 0;
     std::array<At, kNExp> at;
     std::array<int, kNExp> total;     // uses in the blocks seen so far
-    std::array<uint8_t, kNExp> tier;  // where the expert was when the layer began
+    std::array<uint8_t, kNExp> tier{};  // where the expert was found when a block first chose it
     // By block: the block's uses, sorted by expert, those of expert x from begin[x] on. A use is column * 8 + k, the
     // column counted from the start of the block.
     std::vector<std::vector<int>> uses;
@@ -319,7 +319,11 @@ ak_status copy_expert(Q4Engine& e, WidePass& wp, int x, int sl) {
         from = ex.h_fstage[stage];
     }
     // The slot is nobody's until the copy is queued.
-    if (ex.owner_layer[sl] == layer) wp.at.at[ex.owner_exp[sl]] = At::kMissing;
+    if (ex.owner_layer[sl] == layer) {
+        // One that no block has chosen so far stays kNowhere: if a later one does, take_routes looks where it is then.
+        At& owner = wp.at.at[ex.owner_exp[sl]];
+        if (owner == At::kVram) owner = At::kMissing;
+    }
     ex.empty_slot(sl);
     if (!wave_ended(w, w.slot_wave[sl])) TRY(ck(cudaStreamWaitEvent(cs, w.ev_wave[w.slot_wave[sl] % kWaves], 0)));
     TRY(ck(cudaMemcpyAsync(ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride, from, eb, cudaMemcpyHostToDevice,
@@ -424,6 +428,7 @@ ak_status split_missing(Q4Engine& e, WidePass& wp) {
     auto in_ram = [&](const Missing& m) { return e.ex.ram.find(ExpertManager::key(at.layer, m.x)) != nullptr; };
     std::stable_partition(missing.begin(), missing.begin() + static_cast<std::ptrdiff_t>(copied), in_ram);
     for (size_t k = 0; k < copied; ++k) {
+        if (missing[k].left == 0) continue;  // no wave would wait for the copy
         const int sl = next_slot(e, wp, false);
         if (sl < 0) break;
         TRY(copy_expert(e, wp, missing[k].x, sl));
