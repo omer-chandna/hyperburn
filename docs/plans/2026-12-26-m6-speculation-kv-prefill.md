@@ -134,7 +134,12 @@ flush_replay(Q4Engine&)`, after which the state alone describes `[0, p)`.
 - [ ] Failing GPU test `qwen4exp_rounds_equal_plain_decoding`: over 128 tokens from ranks 60, 2,040 and 4,000, with drafts all
   right, all wrong and right up to a random point, k in {0, 1, 2, 5, 11}: tokens and final logits equal `forward`.
 - [ ] Implement; the one-column plain pass stays as fast as before (within 1 %).
-- [ ] Commit `feat(qwen4exp): verify drafts and commit what was accepted`.
+- [ ] A decode step or round whose wait for the host was given up after 1 s is taken back and run once more, as a prompt from
+  position 0 already is. Failing test first, with late reads in a decode step: same tokens and logits as without the delay.
+- [ ] When a wait is given up, the message says what the host was doing: the layer, whether it had seen the GPU's post and how long
+  ago, the reads outstanding and the age of the oldest. (Seen once in a suite run, cause unknown; the drive's slowest of
+  334,000 reads took 5 ms.)
+- [ ] Commit `feat(qwen4exp): verify drafts and commit what was accepted`, `fix(qwen4exp): run a stalled step again`.
 
 ### Task 5: Snapshots and the prefix cache
 
