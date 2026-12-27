@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use torsion_runtime::{GenOutput, GenRequest, generate};
+use torsion_runtime::{Costs, GenOutput, GenRequest, SpecStats, generate_with};
 use torsion_server::placement::{PlaceRequest, place};
 use torsion_server::settings::{ram_margin, settings};
 use torsion_sys::engine::{Engine, Tunable};
@@ -89,6 +89,40 @@ fn decode_tps(out: &GenOutput) -> f64 {
 
 fn geomean(xs: &[f64]) -> f64 {
     (xs.iter().map(|x| x.ln()).sum::<f64>() / xs.len() as f64).exp()
+}
+
+/// What speculation did in these runs: drafts, how many were right, the kinds of rounds, and where a round's time went.
+/// `None` if there were no rounds.
+fn speculation(runs: &[GenOutput]) -> Option<Value> {
+    let sum = |f: fn(&SpecStats) -> f64| runs.iter().map(|r| f(&r.stats)).sum::<f64>();
+    let rounds = sum(|s| s.rounds as f64);
+    if rounds == 0.0 {
+        return None;
+    }
+    let drafted = sum(|s| s.drafted as f64);
+    let share = |n: f64, of: f64| round(if of > 0.0 { n / of } else { 0.0 }, 3);
+    let lookup = sum(|s| s.lookup_rounds as f64);
+    let plain = sum(|s| s.plain_rounds as f64);
+    let [first, chain, verify] = [
+        sum(|s| s.first_ms),
+        sum(|s| s.chain_ms),
+        sum(|s| s.verify_ms),
+    ];
+    let total: f64 = runs.iter().map(|r| r.decode_ms).sum();
+    Some(json!({
+        "mean_draft": share(drafted, rounds),
+        "acceptance": share(sum(|s| s.accepted as f64), drafted),
+        "lookup_acceptance": share(sum(|s| s.lookup_accepted as f64), sum(|s| s.lookup_drafted as f64)),
+        "plain_rounds": share(plain, rounds),
+        "mtp_rounds": share((rounds - plain - lookup).max(0.0), rounds),
+        "lookup_rounds": share(lookup, rounds),
+        "gate_rounds": share(sum(|s| s.gate_rounds as f64), rounds),
+        "gate_rejects": share(sum(|s| s.gate_rejects as f64), rounds),
+        "first_ms": share(first, rounds),
+        "chain_ms": share(chain, rounds),
+        "verify_ms": share(verify, rounds),
+        "host_ms": share(total - first - chain - verify, rounds),
+    }))
 }
 
 fn round(x: f64, places: i32) -> f64 {
@@ -181,18 +215,22 @@ pub fn run(args: Args) -> Result<()> {
             "number"
         }
     );
-    let go = |e: &mut _, prompt: &[i32], max_new: usize| -> Result<GenOutput> {
+    let mut costs = Costs::default();
+    let mut go = |e: &mut _, prompt: &[i32], max_new: usize| -> Result<GenOutput> {
         let req = GenRequest {
             prompt,
             max_new,
             stop: &[],
             reuse: None,
         };
-        Ok(generate(e, &req, &mut |_| ControlFlow::Continue(()))?)
+        Ok(generate_with(e, &req, &mut costs, &mut |_| {
+            ControlFlow::Continue(())
+        })?)
     };
 
     let mut rows = Vec::new();
     let mut best_tps = Vec::new();
+    let mut best_runs = Vec::new();
     for (task, prompt) in suite.tasks.iter().zip(&prompts) {
         go(
             &mut engine,
@@ -242,11 +280,31 @@ pub fn run(args: Args) -> Result<()> {
             "prefill_tps": round(prefill_tps, 1),
             "wall_s": round(wall_s, 1),
             "tokens": best.tokens,
+            "speculation": speculation(std::slice::from_ref(best)),
         }));
         best_tps.push(tps);
+        best_runs.push(best.clone());
     }
     let mean = geomean(&best_tps);
     println!("geometric mean decode: {mean:.1} tok/s");
+    let drafts = speculation(&best_runs);
+    if let Some(s) = &drafts {
+        let pct = |k: &str| 100.0 * s[k].as_f64().unwrap_or(0.0);
+        println!(
+            "drafts: {} a round, {:.0}% right; rounds: {:.0}% plain, {:.0}% MTP, {:.0}% lookup ({:.0}% gated, {:.0}% rejected); ms a round: first {}, chain {}, verify {}, host {}",
+            s["mean_draft"],
+            pct("acceptance"),
+            pct("plain_rounds"),
+            pct("mtp_rounds"),
+            pct("lookup_rounds"),
+            pct("gate_rounds"),
+            pct("gate_rejects"),
+            s["first_ms"],
+            s["chain_ms"],
+            s["verify_ms"],
+            s["host_ms"],
+        );
+    }
     let stats = engine.expert_stats().ok();
     if let Some(st) = &stats {
         let total_hits: u64 = st.hits.iter().sum();
@@ -288,6 +346,7 @@ pub fn run(args: Args) -> Result<()> {
             "reps": args.reps,
             "tasks": rows,
             "decode_tps_geomean": round(mean, 2),
+            "speculation": drafts,
         });
         if let Some(st) = &stats {
             doc["expert_stats"] = json!({

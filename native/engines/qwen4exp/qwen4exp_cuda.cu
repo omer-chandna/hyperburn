@@ -16,8 +16,8 @@
 // The ops between the products are qwen4exp_ops.cuh, compiled with --use_fast_math to reproduce llama.cpp's arithmetic
 // (rulings PF4 / PF5; CMake sets the flag on this file only).
 //
-// Rounds verify the caller's drafts (qwen4exp_state.cuh). The model's own draft layer (§3.10, qwen4exp_mtp.cuh) is run,
-// but no round asks it yet: has_mtp is 0.
+// Rounds verify the caller's drafts (qwen4exp_state.cuh), or those of the model's own draft layer (§3.10,
+// qwen4exp_mtp.cuh) if the file has one.
 //
 // Passes of up to kMaxCols columns compute the experts missing in VRAM on the CPU while the kernels of the whole token
 // are queued (qwen4exp_hybrid.cuh). Wider passes, which read prompts, copy the most used of them to VRAM
@@ -110,7 +110,7 @@ constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dens
 
 enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTRamMargin,
        kTRamAvailable, kTRefuseVram, kTLookahead, kTLookaheadExtra, kTPfBlock, kTPfSplit, kTSnapshotSlots,
-       kTDraftVocab, kTDraftTest, kTCount };
+       kTDraftVocab, kTCount };
 
 // pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pf_block: the most columns that a pass of more than kMaxCols computes at a time (qwen4exp_wide.cuh). Larger blocks
@@ -137,10 +137,6 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // 3.5 % of the reading speed. With too little RAM there are fewer.
 // draft_vocab: drafts are chosen among this many tokens from the start of the vocabulary, the common ones. The draft
 // layer never guesses one beyond; the trunk decides among all of them as ever.
-// draft_test is a test hook: after every prefill, a chain of that many drafts begins with the token it predicted. The
-// drafts' logits, draft_vocab of each, take the place of the prompt's, one draft's after the other's, as many as fit
-// there; 0 fills the rest. With the context full there are no drafts, and the prompt's logits stay. If a draft fails,
-// the call fails, but the sequence can go on.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a drive too slow for that a prefill from position 0 runs again as with
@@ -162,7 +158,6 @@ const torsion_tunable kTunables[kTCount] = {
     {"pf_split", 0, 0, 2, kPfSplitDefault, nullptr},
     {"snapshot_slots", 0, 0, 16, kSnapshotSlotsDefault, nullptr},
     {"draft_vocab", 0, 1024, 1 << 20, kDraftVocabDefault, nullptr},
-    {"draft_test", 0, 0, kMaxCols - 1, 0, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -509,7 +504,9 @@ void destroy_engine(Q4Engine* e) {
     e->ex.release();
     e->wide.release();
     e->slots.release();
-    if (e->ev_ids) cudaEventDestroy(e->ev_ids);
+    for (cudaEvent_t ev : {e->ev_ids, e->ev_fill[0], e->ev_fill[1]}) {
+        if (ev) cudaEventDestroy(ev);
+    }
     if (e->copy_stream) cudaStreamDestroy(e->copy_stream);
     if (e->stream) cudaStreamDestroy(e->stream);
     if (e->wblob) cudaFree(e->wblob);
@@ -646,11 +643,13 @@ ak_status hc_mix(const Q4Engine& e, const float* R, const Mat& norm, const Mat& 
     cudaStream_t s = e.stream;
     k_hc_norm<<<dim3(kHc, T), 256, 0, s>>>(R, fp(norm), b.xn, b.xq, b.xd, e.m.cfg.eps);
     TRY(gemv(e, di, b.xq, b.xd, b.y, di.rows, T));
-    if (T == 1 && up.code == kTrunkCode) {
+    if (T <= kFusedMaxCols && up.code == kTrunkCode) {
         if (fused) {
-            k_hc_up_pre<true><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, up.w, b.xn, b.cur, b.cq, b.cd, inj);
+            k_hc_up_pre<true><<<dim3(kD / 32, T), kHcUpThreads, 0, s>>>(b.y, di.rows, up.w, b.xn, b.cur, b.cq, b.cd,
+                                                                        inj);
         } else {
-            k_hc_up_pre<false><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, up.w, b.xn, b.cur, b.cq, b.cd, inj);
+            k_hc_up_pre<false><<<dim3(kD / 32, T), kHcUpThreads, 0, s>>>(b.y, di.rows, up.w, b.xn, b.cur, b.cq, b.cd,
+                                                                         inj);
         }
         return AK_OK;
     }
@@ -821,61 +820,73 @@ void launch_group(const Q4Engine& e, const Layer& L, const ExpertGroup& g, int p
     g.down.launch(b.pair_ptrs, at.down, 0, 1, b.esq, b.esd, b.ybuf, nullptr, kD, kFf, pairs, s);
 }
 
-// The launches that run the shared expert and one column's routed experts at once (qwen4exp_fused.cuh): in, activation
-// and down, in place of launch_shared_expert and launch_group.
+// The launches that run the shared expert and T <= kFusedMaxCols columns' routed experts at once (qwen4exp_fused.cuh):
+// in, activation and down, in place of launch_shared_expert and launch_group.
 using ExpertsFn = void (*)(const Q4Engine&, const Layer&);
 
 struct FusedExperts {
     Launcher<ExpertsFn> in, down;
 };
 
-template <int code>
+template <int code, int NC>
 void experts_in_launch(const Q4Engine& e, const Layer& L) {
     const Bufs& b = e.b;
-    k_experts_in<code><<<kSharedInBlocks + routed_blocks(code, 2, kFf), kFusedThreads, 0, e.stream>>>(
+    k_experts_in<code, NC><<<kSharedInBlocks + NC * routed_blocks(code, 2, kFf), kFusedThreads, 0, e.stream>>>(
         b.cur, b.cq, b.cd, L.sh_gate_inp.w, L.sh_gate.w, L.sh_up.w, b.sg, b.gs, b.us, b.pair_ptrs, expert_layout(L).up,
         b.eg, b.eu);
 }
 
-template <int code>
+template <int code, int NC>
 void experts_down_launch(const Q4Engine& e, const Layer& L) {
     const Bufs& b = e.b;
-    k_experts_down<code><<<kSharedDownBlocks + routed_blocks(code, 1, kD), kFusedThreads, 0, e.stream>>>(
+    k_experts_down<code, NC><<<kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads, 0, e.stream>>>(
         L.sh_down.w, b.swq, b.swd, b.sh, b.pair_ptrs, expert_layout(L).down, b.esq, b.esd, b.ybuf);
 }
 
-template <int code>
+template <int code, int NC>
 FusedExperts fused_experts_launchers() {
-    return {{&experts_in_launch<code>, kernel_of(k_experts_in<code>)},
-            {&experts_down_launch<code>, kernel_of(k_experts_down<code>)}};
+    return {{&experts_in_launch<code, NC>, kernel_of(k_experts_in<code, NC>)},
+            {&experts_down_launch<code, NC>, kernel_of(k_experts_down<code, NC>)}};
 }
 
-FusedExperts fused_experts_fns(int code) {
-    switch (code) {
-        case akd::kQtQ8_0: return fused_experts_launchers<akd::kQtQ8_0>();
-        case akd::kQtQ4_K: return fused_experts_launchers<akd::kQtQ4_K>();
-        case akd::kQtQ5_K: return fused_experts_launchers<akd::kQtQ5_K>();
-        case akd::kQtQ6_K: return fused_experts_launchers<akd::kQtQ6_K>();
-        case akd::kQtIQ4_XS: return fused_experts_launchers<akd::kQtIQ4_XS>();
+template <int code>
+FusedExperts fused_experts_nc(int T) {
+    switch (T) {
+        case 1: return fused_experts_launchers<code, 1>();
+        case 2: return fused_experts_launchers<code, 2>();
+        case 3: return fused_experts_launchers<code, 3>();
+        case 4: return fused_experts_launchers<code, 4>();
         default: return {};
     }
 }
 
-// False if the layer has formats these kernels are not made for.
-bool fused_experts_of(const Layer& L, FusedExperts* f) {
-    if (L.sh_gate_inp.code != akd::kQtF32 || L.sh_gate.code != kTrunkCode || L.sh_up.code != kTrunkCode ||
-        L.sh_down.code != kTrunkCode || L.e_gate.code != L.e_up.code) {
+FusedExperts fused_experts_fns(int code, int T) {
+    switch (code) {
+        case akd::kQtQ8_0: return fused_experts_nc<akd::kQtQ8_0>(T);
+        case akd::kQtQ4_K: return fused_experts_nc<akd::kQtQ4_K>(T);
+        case akd::kQtQ5_K: return fused_experts_nc<akd::kQtQ5_K>(T);
+        case akd::kQtQ6_K: return fused_experts_nc<akd::kQtQ6_K>(T);
+        case akd::kQtIQ4_XS: return fused_experts_nc<akd::kQtIQ4_XS>(T);
+        default: return {};
+    }
+}
+
+// False if the layer has formats or width these kernels are not made for.
+bool fused_experts_of(const Layer& L, int T, FusedExperts* f) {
+    if (T < 1 || T > kFusedMaxCols || L.sh_gate_inp.code != akd::kQtF32 || L.sh_gate.code != kTrunkCode ||
+        L.sh_up.code != kTrunkCode || L.sh_down.code != kTrunkCode || L.e_gate.code != L.e_up.code) {
         return false;
     }
-    *f = {fused_experts_fns(L.e_gate.code).in, fused_experts_fns(L.e_down.code).down};
+    *f = {fused_experts_fns(L.e_gate.code, T).in, fused_experts_fns(L.e_down.code, T).down};
     return f->in.launch && f->down.launch;
 }
 
-void launch_fused_experts(const Q4Engine& e, const Layer& L, const FusedExperts& f) {
+void launch_fused_experts(const Q4Engine& e, const Layer& L, const FusedExperts& f, int T) {
     const Bufs& b = e.b;
+    const int pairs = T * kNUsed;
     f.in.launch(e, L);
-    k_experts_act<<<dim3(kFf / 256, kNUsed + 1), 256, 0, e.stream>>>(b.gs, b.us, b.swq, b.swd, b.pair_ptrs, b.eg, b.eu,
-                                                                     b.esq, b.esd);
+    k_experts_act<<<dim3(kFf / 256, pairs + T), 256, 0, e.stream>>>(b.gs, b.us, b.swq, b.swd, b.pair_ptrs, b.eg, b.eu,
+                                                                    b.esq, b.esd, pairs);
     f.down.launch(e, L);
 }
 
@@ -1159,28 +1170,28 @@ ak_status launch_moe_hybrid(Q4Engine& e, const Layer& L, const HybridPass& hp, i
     const uint64_t number = hp.number(layer);
     ExpertGroup g;
     TRY(expert_group_of(L, &g));
-    const bool one = hp.T == 1;
-    if (one) {
-        TRY(fgemv(e, L.router, b.cur, b.rlog, kNExp, 1));
-        k_router_post<<<1, 256, 0, s>>>(b.rlog, b.ids, b.wts, b.cq, b.cd, h, number);
+    const bool fuse = hp.T <= kFusedMaxCols;
+    if (fuse) {
+        TRY(fgemv(e, L.router, b.cur, b.rlog, kNExp, hp.T));
+        k_router_post<<<1, 256, 0, s>>>(b.rlog, b.ids, b.wts, b.cq, b.cd, h, hp.T, number);
     } else {
         TRY(launch_router(e, L, hp.T));
         k_hand_post<<<1, 256, 0, s>>>(b.ids, b.cq, b.cd, h, hp.T, number);
     }
-    // One column runs the shared expert along with the others, after wait A: 5 launches less.
+    // Up to kFusedMaxCols columns run the shared expert along with the others, after wait A: 4 launches less.
     FusedExperts f;
-    const bool fused = one && fused_experts_of(L, &f);
+    const bool fused = fuse && fused_experts_of(L, hp.T, &f);
     if (!fused) TRY(launch_shared_expert(e, L, hp.T));
     k_hand_table<<<1, kMaxPairs, 0, s>>>(h, b.pair_ptrs, pairs, number, hp.first, b.hand_idle);
     if (fused) {
-        launch_fused_experts(e, L, f);
+        launch_fused_experts(e, L, f, hp.T);
     } else {
         launch_group(e, L, g, pairs);
     }
     if (hp.predicts) launch_prediction(e, hp, layer);
-    if (one) {
-        k_hand_finish<<<kD / 256, 256, 0, s>>>(h, b.pair_ptrs, b.ybuf, b.wts, b.sh, b.sg, b.inj, b.R, number, hp.first,
-                                               b.hand_idle);
+    if (fuse) {
+        k_hand_finish<<<dim3(kD / 256, hp.T), 256, 0, s>>>(h, b.pair_ptrs, b.ybuf, b.wts, b.sh, b.sg, b.inj, b.R, number,
+                                                          hp.first, b.hand_idle);
         return AK_OK;
     }
     k_hand_wait<<<1, 1, 0, s>>>(h, number, hp.first, b.hand_idle);
@@ -1712,7 +1723,11 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
     {
         const Away away(e);
         if (n_out > 0) TRY(output_head(e, T, n_out));
-        TRY(mtp_fill(e, T, pos0));
+        if (e.m.cfg.draft_layer) {
+            TRY(ck(cudaEventRecord(e.ev_fill[0], e.stream)));
+            TRY(mtp_fill(e, T, pos0));
+            TRY(ck(cudaEventRecord(e.ev_fill[1], e.stream)));
+        }
     }
     return hybrid ? serve(e, hp, 0) : AK_OK;
 }
@@ -1798,9 +1813,11 @@ ak_status load_kernels(const Q4Engine& e, const std::set<std::pair<int, int>>& s
         for (const Launcher<GroupFn>& f : {g.gate_up, g.up, g.down}) {
             if (f.kernel) kernels.push_back(f.kernel);
         }
-        FusedExperts f;
-        if (fused_experts_of(L, &f)) {
-            kernels.insert(kernels.end(), {f.in.kernel, kernel_of(k_experts_act), f.down.kernel});
+        for (int T = 1; T <= kFusedMaxCols; ++T) {
+            FusedExperts f;
+            if (fused_experts_of(L, T, &f)) {
+                kernels.insert(kernels.end(), {f.in.kernel, kernel_of(k_experts_act), f.down.kernel});
+            }
         }
     }
     for (const void* k : kernels) {
@@ -1918,17 +1935,20 @@ ak_status mtp_draft(Q4Engine& e, Call& call, const float* h, int32_t token, int 
     return ck(cudaGetLastError());
 }
 
-// k drafts for what follows `token`, which itself follows the sequence. logits: as many drafts' as fit into a
-// vocabulary's, may be null. The sequence stays as it is, also if a draft fails: what drafts write lies behind it.
-ak_status draft_chain(Q4Engine& e, int32_t token, int k, int32_t* out, float* logits) {
+// Drafts [from, k) of a chain for what follows `token`, which itself follows the sequence; out has those before them.
+// logits: as many drafts' as fit into a vocabulary's, may be null. made: how many drafts the chain has, also if one
+// fails. The sequence stays as it is then too: what drafts write lies behind it.
+ak_status draft_chain(Q4Engine& e, int32_t token, int from, int k, int32_t* out, float* logits, int* made) {
+    *made = from;
     if (!e.m.cfg.draft_layer) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: this model has no draft layer");
     e.seq_tokens.resize(static_cast<size_t>(e.p));  // a restore leaves more, which the drafts overwrite
     Call call(e);
     settle_h(e);
     const int rows = draft_rows(e);
-    for (int i = 0; i < k; ++i) {
+    for (int i = from; i < k; ++i) {
         float* to = logits && (i + 1) * rows <= e.m.cfg.vocab ? logits + static_cast<size_t>(i) * rows : nullptr;
         TRY(mtp_draft(e, call, i == 0 ? e.b.mtp_h : e.b.mtp_next, i == 0 ? token : out[i - 1], e.p + i, &out[i], to));
+        *made = i + 1;
     }
     call.ok = true;
     return AK_OK;
@@ -2016,7 +2036,6 @@ void apply_tunables(Q4Engine& e, const std::array<int32_t, kTCount>& t) {
     e.lfu_age = t[kTLfuAge];
     e.pf_split = t[kTPfSplit];
     e.draft_vocab = t[kTDraftVocab];
-    e.draft_test = t[kTDraftTest];
     Hybrid& hy = e.hy;
     if (!hy.h) return;
     const int threads = t[kTCpuThreads] > 0 ? t[kTCpuThreads]
@@ -2077,6 +2096,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     TRY(ck(cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking)));
     TRY(ck(cudaStreamCreateWithFlags(&e->copy_stream, cudaStreamNonBlocking)));
     TRY(ck(cudaEventCreateWithFlags(&e->ev_ids, cudaEventDisableTiming)));
+    for (cudaEvent_t& ev : e->ev_fill) TRY(ck(cudaEventCreate(&ev)));
     TRY(check_fast_math(e->stream));
     // Weights: Mats point into the blob (describe fills their offsets directly into e->m).
     TRY(alloc_vram(pl->wp.bytes, &e->wblob, t[kTRefuseVram] == 1));
@@ -2153,7 +2173,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     info->n_layers = e->m.cfg.n_layers;
     info->d_model = kD;
     info->max_seq = max_seq;
-    info->has_mtp = 0;
+    info->has_mtp = e->m.cfg.draft_layer ? 1 : 0;
     info->max_cols = kMaxCols;
     info->n_snapshot_slots = e->slots.count();
     info->vram_bytes = e->vram;
@@ -2302,11 +2322,7 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         e.ready = true;
         e.restored = false;
         *first = f0;
-        const int k = std::min(e.draft_test, e.max_seq - n);
-        if (k == 0) return TORSION_OK;
-        if (last_logits) std::fill_n(last_logits, e.m.cfg.vocab, 0.f);
-        std::array<int32_t, kMaxCols> drafts{};
-        return draft_chain(e, f0, k, drafts.data(), last_logits);
+        return TORSION_OK;
     });
 }
 
@@ -2356,7 +2372,7 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
             // About layers that miss an expert: with all of them in VRAM these change nothing.
             const bool hybrid = i == kTExpertCompute || i == kTCpuThreads || i == kTPromoteMax ||
                                 i == kTLookahead || i == kTLookaheadExtra;
-            if (i == kTLfuAge || i == kTPfSplit || i == kTDraftVocab || i == kTDraftTest ||
+            if (i == kTLfuAge || i == kTPfSplit || i == kTDraftVocab ||
                 (hybrid && (e.hy.h || e.ex.full_preload))) {
                 continue;
             }
@@ -2374,7 +2390,19 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
     });
 }
 
-// Verifies lookup drafts. Rounds with drafts of the draft layer are yet to come.
+// The drafts of a round that come from the draft layer: draft_chain, and how many there are. A round goes on without
+// those that fail, down to none.
+int make_drafts(Q4Engine& e, int32_t g, int from, int k, int32_t* out) {
+    int made = from;
+    if (draft_chain(e, g, from, k, out, nullptr, &made) != AK_OK) {
+        std::fprintf(stderr, "%s; the round goes on with the %d drafts before that\n", torsion_last_error(), made);
+    }
+    return made;
+}
+
+// A round makes its drafts first, from the residual of the last column that counts. Then one pass verifies them and
+// fills the draft layer's caches for them. The columns that the round before left due are replayed by that pass, as by
+// any other: a draft needs only the residual.
 torsion_status q_round(torsion_engine* eng, const torsion_round_in* in, torsion_round_out* out) {
     return torsion_guard([&]() -> torsion_status {
         if (!eng || !in || !out) return torsion_fail(TORSION_ERR_INVALID, "round: NULL argument");
@@ -2392,34 +2420,75 @@ torsion_status q_round(torsion_engine* eng, const torsion_round_in* in, torsion_
             return torsion_fail(TORSION_ERR_INVALID, "round: k %d / k_mtp %d outside 0..%d", in->k, in->k_mtp,
                                 kMaxCols - 1);
         }
-        if (in->kind == TORSION_ROUND_LOOKUP_GATED && (in->k == 0 || in->k_mtp == 0)) {
+        const bool gate = in->kind == TORSION_ROUND_LOOKUP_GATED;
+        if (gate && (in->k == 0 || in->k_mtp == 0)) {
             return torsion_fail(TORSION_ERR_INVALID,
                                 "round: LOOKUP_GATED needs k > 0 and k_mtp > 0 (got k %d, k_mtp %d); use LOOKUP", in->k,
                                 in->k_mtp);
         }
-        if (in->kind != TORSION_ROUND_LOOKUP) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "round: qwen4exp has no MTP drafts (has_mtp = 0); use LOOKUP");
+        if (in->kind != TORSION_ROUND_LOOKUP && !e.m.cfg.draft_layer) {
+            return torsion_fail(TORSION_ERR_UNSUPPORTED, "round: this model has no draft layer (has_mtp = 0); use LOOKUP");
         }
-        if (in->k > 0 && !in->lookup) {
+        const int n_lookup = in->kind == TORSION_ROUND_MTP ? 0 : in->k;
+        const int n_mtp = in->kind == TORSION_ROUND_LOOKUP ? 0 : in->k_mtp;
+        if (n_lookup > 0 && !in->lookup) {
             return torsion_fail(TORSION_ERR_INVALID, "round: lookup is NULL with k %d", in->k);
         }
-        const int T = in->k + 1;
-        if (T > e.max_seq - e.p) {
-            return torsion_fail(TORSION_ERR_INVALID, "round: %d tokens + %d columns exceed max_seq %d", e.p, T,
+        const int widest = std::max(n_lookup, n_mtp) + 1;
+        if (widest > e.max_seq - e.p) {
+            return torsion_fail(TORSION_ERR_INVALID, "round: %d tokens + %d columns exceed max_seq %d", e.p, widest,
                                 e.max_seq);
         }
         std::array<int32_t, kMaxCols> tokens{in->g};
-        std::copy_n(in->lookup, in->k, tokens.begin() + 1);
-        TRY(check_tokens(e, tokens.data(), T, "round"));
-        const double t0 = now_ms();
+        std::copy_n(in->lookup, n_lookup, tokens.begin() + 1);
+        TRY(check_tokens(e, tokens.data(), n_lookup + 1, "round"));
+        TRY(use_device(e));
+
+        const double began = now_ms();
+        double first_ms = 0.0;
+        double chain_ms = 0.0;
+        int k = n_lookup;
+        bool rejected = false;
+        if (n_mtp > 0) {
+            std::array<int32_t, kMaxCols> drafts{};
+            const int one = make_drafts(e, in->g, 0, 1, drafts.data());
+            first_ms = now_ms() - began;
+            // Without a first draft there is no gate, and the lookup's drafts stand.
+            rejected = gate && one == 1 && drafts[0] != in->lookup[0];
+            if (!gate || rejected) {
+                if (one == 1 && n_mtp > 1) {
+                    const double chain_began = now_ms();
+                    k = make_drafts(e, in->g, 1, n_mtp, drafts.data());
+                    chain_ms = now_ms() - chain_began;
+                } else {
+                    k = one;
+                }
+                std::copy_n(drafts.begin(), k, tokens.begin() + 1);
+            }
+        }
+        const double drafted = now_ms();
         std::array<int32_t, kMaxCols> target{};
-        TRY(decode(e, tokens.data(), T, target.data()));
+        TRY(decode(e, tokens.data(), k + 1, target.data()));
+        const double verified = now_ms();
+        // The pass fills the draft layer's caches, which engine.h counts with the first draft.
+        float fill = 0.f;
+        if (e.m.cfg.draft_layer) TRY(ck(cudaEventElapsedTime(&fill, e.ev_fill[0], e.ev_fill[1])));
+
         *out = {};
-        out->k = in->k;
-        std::copy_n(target.begin(), T, out->target);
-        std::copy_n(tokens.begin(), T, out->draft);
-        out->verify_ms = static_cast<float>(now_ms() - t0);
-        e.round = T;
+        out->k = k;
+        out->gate_rejected = rejected ? 1 : 0;
+        std::copy_n(target.begin(), k + 1, out->target);
+        std::copy_n(tokens.begin(), k + 1, out->draft);
+        out->first_ms = static_cast<float>(first_ms) + fill;
+        out->chain_ms = static_cast<float>(chain_ms);
+        out->verify_ms = std::max(0.f, static_cast<float>(verified - drafted) - fill);
+        e.round = k + 1;
+        const float ms[] = {out->first_ms, out->chain_ms, out->verify_ms};
+        const int count[] = {1, n_mtp > 0 && (!gate || rejected) && k > 1 ? k - 1 : 0, 1};
+        for (int i = 0; i < kProfileKinds; ++i) {
+            e.prof_ms[i] += ms[i];
+            e.prof_n[i] += count[i];
+        }
         return TORSION_OK;
     });
 }
@@ -2488,12 +2557,12 @@ torsion_status q_drop_slot(torsion_engine* eng, int32_t slot) {
     return TORSION_OK;
 }
 
-// TODO(M6): no profile kinds are measured yet; every kind reads 0.
-torsion_status q_profile(torsion_engine* e, float* ms, int32_t* count, int32_t n_kinds) {
-    if (!e || !ms || !count || n_kinds < 0) return torsion_fail(TORSION_ERR_INVALID, "profile: bad argument");
+torsion_status q_profile(torsion_engine* eng, float* ms, int32_t* count, int32_t n_kinds) {
+    if (!eng || !ms || !count || n_kinds < 0) return torsion_fail(TORSION_ERR_INVALID, "profile: bad argument");
+    const Q4Engine& e = *E(eng);
     for (int32_t i = 0; i < n_kinds; ++i) {
-        ms[i] = 0.0f;
-        count[i] = 0;
+        ms[i] = i < kProfileKinds ? static_cast<float>(e.prof_ms[i]) : 0.0f;
+        count[i] = i < kProfileKinds ? e.prof_n[i] : 0;
     }
     return TORSION_OK;
 }

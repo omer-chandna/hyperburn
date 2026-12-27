@@ -7,12 +7,12 @@
 // Per MoE layer, on the compute stream:              the host:
 //   k_hand_post   ids and activations, posted  ->    looks the experts up, writes the pointer table
 //   k_hand_table  waits (A), takes the table   <-    table; then computes the experts missing in VRAM
-//   the grouped expert kernels (null = skip); with one column they run the shared expert too
+//   the grouped expert kernels (null = skip); up to kFusedMaxCols columns they run the shared expert too
 //   with one column, maybe k_predict (qwen4exp_lookahead.cuh)
 //   k_hand_wait   waits (B)                    <-    outputs
 //   k_hand_fetch  takes the CPU's outputs
-// With one column, k_router_post is the router and the post, and k_hand_finish everything from wait B to the end of the
-// layer.
+// Up to kFusedMaxCols columns, k_router_post is the router and the post, and k_hand_finish everything from wait B to
+// the end of the layer.
 //
 // One Handoff serves all layers. The kernels of a layer are queued behind those of the layer before it on one stream,
 // so when the host sees `posted` for layer L, layer L - 1 has read its table and outputs for the last time. And the GPU
@@ -203,18 +203,22 @@ __global__ void __launch_bounds__(256)
     hand_set(h->posted, layer);
 }
 
-// k_router and k_hand_post of one column: warp 0 routes while the others copy the MoE input. One block of 256 threads.
+// k_router and k_hand_post of T <= 7 columns: warps 0..T-1 route while the others copy the MoE input.
+// One block of 256 threads.
 __global__ void __launch_bounds__(256) k_router_post(const float* logits, int* ids, float* wts, const int8_t* xq,
-                                                     const float* xd, Handoff* h, unsigned long long layer) {
+                                                     const float* xd, Handoff* h, int T, unsigned long long layer) {
     const int t = threadIdx.x;
-    if (t < 32) {
-        route_column(logits, ids, wts, 0);
+    const int route_threads = T * 32;
+    if (t < route_threads) {
+        route_column(logits, ids, wts, t >> 5);
     } else {
-        hand_copy(reinterpret_cast<int*>(h->xq), reinterpret_cast<const int*>(xq), kD / 4, t - 32, 224);
-        hand_copy(h->xd, xd, kD / 32, t - 32, 224);
+        const int copy_threads = 256 - route_threads;
+        hand_copy(reinterpret_cast<int*>(h->xq), reinterpret_cast<const int*>(xq), T * kD / 4, t - route_threads,
+                  copy_threads);
+        hand_copy(h->xd, xd, T * kD / 32, t - route_threads, copy_threads);
     }
     __syncthreads();
-    hand_copy(h->ids, ids, kNUsed, t, 256);
+    hand_copy(h->ids, ids, T * kNUsed, t, 256);
     hand_set(h->posted, layer);
 }
 
@@ -242,25 +246,27 @@ __global__ void __launch_bounds__(256) k_hand_fetch(const Handoff* h, const uint
     ybuf[i] = static_cast<const volatile float*>(h->out)[i];
 }
 
-// k_hand_wait, k_hand_fetch, k_moe_reduce and k_hc_post of one column. Every block waits for `outputs` itself, then
+// k_hand_wait, k_hand_fetch, k_moe_reduce and k_hc_post of T columns. Every block waits for `outputs` itself, then
 // reads the pairs whose pointer is null from host memory and the others from ybuf. The CPU's outputs are not copied to
-// ybuf and the layer's output is not written, only its combine into R. grid kD / 256, 256 threads.
+// ybuf and the layer's output is not written, only its combine into R. grid (kD / 256, T), 256 threads.
 __global__ void __launch_bounds__(256)
     k_hand_finish(Handoff* h, const uint8_t* const* ptrs, const float* ybuf, const float* w, const float* sh,
                   const float* sg, const float* inj, float* R, unsigned long long layer, unsigned long long pass,
                   unsigned long long* idle) {
+    const size_t c = blockIdx.y;
     if (threadIdx.x == 0) {
-        (void)hand_wait(h, h->outputs, layer, pass, blockIdx.x == 0 ? idle : nullptr, 1);
+        (void)hand_wait(h, h->outputs, layer, pass, blockIdx.x == 0 && c == 0 ? idle : nullptr, 1);
     }
     __syncthreads();
     const int i = blockIdx.x * 256 + threadIdx.x;
     const volatile float* cpu = h->out;
+    const size_t p0 = c * kNUsed;
     float y[kNUsed];
 #pragma unroll
-    for (int k = 0; k < kNUsed; ++k) y[k] = ptrs[k] ? ybuf[k * kD + i] : cpu[k * kD + i];
-    const float o = moe_sum(y, w, sh[i], sg[0]);
+    for (int k = 0; k < kNUsed; ++k) y[k] = ptrs[p0 + k] ? ybuf[(p0 + k) * kD + i] : cpu[(p0 + k) * kD + i];
+    const float o = moe_sum(y, w + p0, sh[c * kD + i], sg[c]);
 #pragma unroll
-    for (int s = 0; s < kHc; ++s) R[s * kD + i] = hc_combine(R[s * kD + i], o, inj[s]);
+    for (int s = 0; s < kHc; ++s) R[c * kDH + s * kD + i] = hc_combine(R[c * kDH + s * kD + i], o, inj[c * kHc + s]);
 }
 
 }  // namespace

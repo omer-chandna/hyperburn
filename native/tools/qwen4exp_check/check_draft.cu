@@ -257,7 +257,8 @@ int main(int argc, char** argv) {
         const int32_t first = next[n - kFirst - 1];
         for (int i = 0; i < kDrafts; ++i) {
             std::vector<float> logits(e.m.cfg.vocab);
-            need(draft_chain(e, first, i + 1, drafts.data(), logits.data()) == AK_OK, "draft_chain");
+            int count = 0;
+            need(draft_chain(e, first, 0, i + 1, drafts.data(), logits.data(), &count) == AK_OK, "draft_chain");
             const auto of_last = logits.begin() + static_cast<std::ptrdiff_t>(i) * rows;
             made[i] = {{of_last, of_last + rows}, from_gpu(e.b.mtp_next, kDH)};
         }

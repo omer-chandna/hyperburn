@@ -7,9 +7,10 @@
 use std::ops::ControlFlow;
 use std::time::Instant;
 
-use torsion_sys::engine::{Engine, RoundKind, RoundOut, Snap};
+use torsion_sys::engine::{Engine, RoundKind, RoundOut, Snap, Status};
 
 use crate::RuntimeError;
+use crate::learned::Costs;
 use crate::policy::{K_MAX_COLS, Plan, Policy};
 
 /// Earlier work a request reuses, and the snapshots it takes for later requests.
@@ -69,6 +70,12 @@ pub struct SpecStats {
     pub gate_rounds: usize,
     /// Gated rounds whose lookup the MTP head disagreed with (they ran MTP drafts instead).
     pub gate_rejects: usize,
+    /// Rounds without drafts. Steps that were no rounds are not counted anywhere here.
+    pub plain_rounds: usize,
+    /// Time the engine reported for its rounds, by [`RoundOut`]'s parts. What is left of `decode_ms` is the host's.
+    pub first_ms: f64,
+    pub chain_ms: f64,
+    pub verify_ms: f64,
 }
 
 /// A finished generation.
@@ -118,7 +125,7 @@ fn check(info: &torsion_sys::engine::ModelInfo, req: &GenRequest) -> Result<(), 
             )));
         }
     }
-    // An engine without an MTP head (greedy-only, e.g. qwen4exp in M3) decodes with `forward`.
+    // An engine without an MTP head can do with `forward`.
     if info.has_mtp && info.max_cols < 2 {
         return Err(RuntimeError::Contract(format!(
             "the engine takes {} columns per round; a draft needs 2",
@@ -128,7 +135,8 @@ fn check(info: &torsion_sys::engine::ModelInfo, req: &GenRequest) -> Result<(), 
     Ok(())
 }
 
-/// Drafts the engine must have used for `plan`: the plan's, or its MTP plan after a rejection.
+/// The engine must have used the drafts of `plan`: the plan's, or its MTP plan's after a rejection. Of the MTP head's
+/// own drafts there may be fewer: one that cannot be made does not fail the round.
 fn check_round(plan: &Plan, out: &RoundOut) -> Result<(), RuntimeError> {
     if out.gate_rejected && plan.kind != RoundKind::LookupGated {
         return Err(RuntimeError::Contract(format!(
@@ -141,7 +149,13 @@ fn check_round(plan: &Plan, out: &RoundOut) -> Result<(), RuntimeError> {
     } else {
         plan.k
     };
-    if out.k != want || out.target.len() != want + 1 || out.draft.len() != want + 1 {
+    let from_head = plan.kind == RoundKind::Mtp || out.gate_rejected;
+    let columns = out.k + 1;
+    if out.k > want
+        || (out.k < want && !from_head)
+        || out.target.len() != columns
+        || out.draft.len() != columns
+    {
         return Err(RuntimeError::Contract(format!(
             "a {:?} round of {want} drafts came back with k = {} and {} / {} columns",
             plan.kind,
@@ -154,9 +168,8 @@ fn check_round(plan: &Plan, out: &RoundOut) -> Result<(), RuntimeError> {
 }
 
 /// Generates from `req.prompt` with speculative decoding: the output equals plain greedy decoding.
-/// An engine without an MTP head (`ModelInfo::has_mtp == false`) decodes plain greedy instead, one
-/// `forward` column per token, with the same stop and streaming behaviour and no speculation
-/// statistics.
+/// An engine without an MTP head (`ModelInfo::has_mtp == false`) verifies drafts from prompt lookup
+/// only, and decodes with `forward` where there are none to try, or if it refuses rounds.
 ///
 /// With `req.reuse`, the slot (if any) is restored first and the prefill computes the prompt from
 /// `start`, taking the snapshots; the prefill is the first engine call after the restore.
@@ -169,11 +182,53 @@ pub fn generate<E: Engine>(
     req: &GenRequest,
     on_tokens: &mut dyn FnMut(&[i32]) -> ControlFlow<()>,
 ) -> Result<GenOutput, RuntimeError> {
-    check(e.info(), req)?;
-    if !e.info().has_mtp {
-        return generate_greedy(e, req, on_tokens);
+    generate_with(e, req, &mut Costs::default(), on_tokens)
+}
+
+/// [`generate`] that starts from what earlier requests on this engine have learned about the time of its rounds, and
+/// adds what this one learns. It changes the speed only.
+pub fn generate_with<E: Engine>(
+    e: &mut E,
+    req: &GenRequest,
+    costs: &mut Costs,
+    on_tokens: &mut dyn FnMut(&[i32]) -> ControlFlow<()>,
+) -> Result<GenOutput, RuntimeError> {
+    let mut policy = Policy::with_costs(e.info(), std::mem::take(costs));
+    let out = decode(e, req, &mut policy, on_tokens);
+    *costs = policy.into_costs();
+    out
+}
+
+/// A plan without drafts for an engine that has no MTP head: a `forward`, reported as a round.
+fn step<E: Engine>(e: &mut E, g: i32, pos: usize) -> Result<RoundOut, RuntimeError> {
+    let t = Instant::now();
+    let target = e.forward(&[g], pos)?;
+    if target.len() != 1 {
+        return Err(RuntimeError::Contract(format!(
+            "forward over one column returned {} tokens",
+            target.len()
+        )));
     }
-    let max_k = K_MAX_COLS.min(e.info().max_cols) - 1;
+    Ok(RoundOut {
+        k: 0,
+        gate_rejected: false,
+        target,
+        draft: vec![g],
+        first_ms: 0.0,
+        chain_ms: 0.0,
+        verify_ms: ms_since(t) as f32,
+    })
+}
+
+fn decode<E: Engine>(
+    e: &mut E,
+    req: &GenRequest,
+    policy: &mut Policy,
+    on_tokens: &mut dyn FnMut(&[i32]) -> ControlFlow<()>,
+) -> Result<GenOutput, RuntimeError> {
+    check(e.info(), req)?;
+    let has_mtp = e.info().has_mtp;
+    let max_k = K_MAX_COLS.min(e.info().max_cols).max(1) - 1;
     let (restore, start, snaps) = match &req.reuse {
         Some(r) => (r.restore, r.start, r.snaps.as_slice()),
         None => (None, 0, &[][..]),
@@ -193,7 +248,7 @@ pub fn generate<E: Engine>(
     let mut h = Vec::with_capacity(req.prompt.len() + req.max_new);
     h.extend_from_slice(req.prompt);
     h.push(g);
-    let mut generated = 1; // tokens the engine produced: the prefill's and every accepted column
+    let mut generated = 0; // tokens the rounds produced: every accepted column
     let finish = 'run: {
         if req.stop.contains(&g) {
             break 'run Finish::Stop;
@@ -206,18 +261,40 @@ pub fn generate<E: Engine>(
                 Finish::Cancelled
             };
         }
-        let mut policy = Policy::new();
         while tokens.len() < req.max_new {
             let room = req.max_new - tokens.len() - 1; // drafts that can still be emitted
-            let plan = policy.plan(&h, room, max_k);
-            let out = e.round(&plan.round_in(&h))?;
+            let mut plan = policy.plan(&h, room, max_k);
+            let mut refused = false;
+            let out = if has_mtp || plan.k > 0 {
+                match e.round(&plan.round_in(&h)) {
+                    // An engine that only steps. The refusal has changed nothing.
+                    Err(err) if !has_mtp && err.status == Status::Unsupported => {
+                        refused = true;
+                        None
+                    }
+                    out => Some(out?),
+                }
+            } else {
+                None
+            };
+            if refused {
+                policy.no_rounds();
+                plan = policy.plan(&h, room, max_k);
+            }
+            let is_round = out.is_some();
+            let out = match out {
+                Some(out) => out,
+                None => step(e, h[h.len() - 1], h.len() - 1)?,
+            };
             check_round(&plan, &out)?;
             let k = out.k;
             let mut n = 1;
             while n <= k && out.draft[n] == out.target[n - 1] {
                 n += 1;
             }
-            e.commit(n)?;
+            if is_round {
+                e.commit(n)?;
+            }
             policy.learn(&plan, &out, n);
 
             let got = n - 1; // accepted drafts
@@ -231,10 +308,16 @@ pub fn generate<E: Engine>(
                 stats.gate_rounds += 1;
                 stats.gate_rejects += usize::from(out.gate_rejected);
             }
-            stats.rounds += 1;
-            stats.drafted += k;
-            stats.accepted += got;
-            generated += n;
+            if is_round {
+                stats.rounds += 1;
+                stats.plain_rounds += usize::from(k == 0 && !from_lookup);
+                stats.drafted += k;
+                stats.accepted += got;
+                stats.first_ms += f64::from(out.first_ms);
+                stats.chain_ms += f64::from(out.chain_ms);
+                stats.verify_ms += f64::from(out.verify_ms);
+                generated += n;
+            }
 
             let new = &out.target[..n];
             h.extend_from_slice(new);
@@ -263,7 +346,7 @@ pub fn generate<E: Engine>(
         stats.acceptance = stats.accepted as f32 / stats.drafted as f32;
     }
     if stats.rounds > 0 {
-        stats.tokens_per_round = (generated - 1) as f32 / stats.rounds as f32;
+        stats.tokens_per_round = generated as f32 / stats.rounds as f32;
         stats.mean_draft = stats.drafted as f32 / stats.rounds as f32;
     }
     Ok(GenOutput {
@@ -272,57 +355,6 @@ pub fn generate<E: Engine>(
         prompt_ms,
         decode_ms,
         stats,
-    })
-}
-
-/// [`generate`] for an engine without an MTP head: prefill, then `forward` one column at a time.
-fn generate_greedy<E: Engine>(
-    e: &mut E,
-    req: &GenRequest,
-    on_tokens: &mut dyn FnMut(&[i32]) -> ControlFlow<()>,
-) -> Result<GenOutput, RuntimeError> {
-    let (restore, start, snaps) = match &req.reuse {
-        Some(r) => (r.restore, r.start, r.snaps.as_slice()),
-        None => (None, 0, &[][..]),
-    };
-    let t0 = Instant::now();
-    if let Some(slot) = restore {
-        e.restore(slot)?;
-    }
-    let mut g = e.prefill(req.prompt, start, snaps, false)?.first;
-    let prompt_ms = ms_since(t0);
-
-    let t1 = Instant::now();
-    let mut tokens = Vec::with_capacity(req.max_new);
-    let mut pos = req.prompt.len(); // g is chosen for this position, not yet fed
-    let finish = loop {
-        if req.stop.contains(&g) {
-            break Finish::Stop;
-        }
-        tokens.push(g);
-        let flow = on_tokens(&tokens[tokens.len() - 1..]);
-        if tokens.len() == req.max_new {
-            break Finish::Length;
-        }
-        if flow.is_break() {
-            break Finish::Cancelled;
-        }
-        let next = e.forward(&[g], pos)?;
-        let &[t] = next.as_slice() else {
-            return Err(RuntimeError::Contract(format!(
-                "forward over one column returned {} tokens",
-                next.len()
-            )));
-        };
-        g = t;
-        pos += 1;
-    };
-    Ok(GenOutput {
-        tokens,
-        finish,
-        prompt_ms,
-        decode_ms: ms_since(t1),
-        stats: SpecStats::default(),
     })
 }
 

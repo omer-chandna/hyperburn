@@ -24,6 +24,7 @@
 
 namespace {
 
+constexpr int kProfileKinds = 3;
 constexpr int kLfuAgeDefault = 1024;    // lookups between LFU counter halvings (0 = no aging)
 constexpr std::chrono::seconds kHostWait{5};            // for the GPU, before the call fails
 constexpr std::chrono::seconds kReadLimit{10};          // for any queued read to end, before the call fails
@@ -233,6 +234,7 @@ struct Q4Engine {
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t ev_ids = nullptr;
+    cudaEvent_t ev_fill[2] = {};  // before and after a narrow pass fills the draft layer's caches
     uint8_t* wblob = nullptr;
     char* arena = nullptr;
     Bufs b{};
@@ -243,7 +245,6 @@ struct Q4Engine {
     int* h_ids = nullptr;                // pinned [tc][8]
     const uint8_t** h_pair_ptrs = nullptr;  // pinned [kMaxGroups][kMaxPairs], a layer's groups
     int draft_vocab = 0;                 // rows of the output matrix that drafts are taken from
-    int draft_test = 0;
     ExpertManager ex;
     Hybrid hy;
     Lookahead look;
@@ -251,6 +252,8 @@ struct Q4Engine {
     bool stuck = false;                  // the GPU did not finish its work in time: nothing may be reused or freed
     int p = 0;                           // committed positions
     int round = 0;                       // columns of a round that waits for its commit
+    double prof_ms[kProfileKinds] = {};  // of all rounds: first, chain and verify, as torsion_round_out has them
+    int prof_n[kProfileKinds] = {};      // rounds, drafts after a round's first, rounds
     Due due;
     // The tokens whose keys and values the attention caches hold: those of the committed positions, which PLE's n-gram
     // hashing reads too, and of such a round. After a restore, also the later ones, until a pass or a draft writes

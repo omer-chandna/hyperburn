@@ -5,9 +5,14 @@
 //! round, the policy weighs the expected tokens per millisecond of an MTP draft of every length
 //! against a prompt-lookup draft of every length, from the pass times the engine measured and the
 //! acceptance seen so far.
+//!
+//! That is for engines like `qwen35`, where a wide pass costs little more than a narrow one.
+//! [`Policy::new_for`] gives the others the one described in [`crate::learned`].
 
-use torsion_sys::engine::{RoundIn, RoundKind, RoundOut};
+use torsion_sys::engine::{ModelInfo, RoundIn, RoundKind, RoundOut};
 
+pub use crate::learned::Costs;
+use crate::learned::Learned;
 use crate::lookup::lookup;
 
 /// Widest verify pass the policy plans: one column for the last token plus 11 drafts.
@@ -62,6 +67,8 @@ pub struct Policy {
     pub step_ms: f32,
     /// MTP pass over the accepted pairs without the head (lookup rounds).
     pub fill_ms: f32,
+    /// Plans and learns instead of all the above, if set.
+    learned: Option<Box<Learned>>,
 }
 
 impl Default for Policy {
@@ -163,6 +170,34 @@ impl Policy {
             first_ms: -1.0,
             step_ms: -1.0,
             fill_ms: -1.0,
+            learned: None,
+        }
+    }
+
+    /// The policy for an engine: the one that learns what a column costs if the engine has routed experts or no draft
+    /// head, and [`Policy::new`] otherwise.
+    pub fn new_for(info: &ModelInfo) -> Self {
+        Self::with_costs(info, Costs::default())
+    }
+
+    /// [`Policy::new_for`] with what earlier requests on the same engine have learned ([`Policy::into_costs`]).
+    pub fn with_costs(info: &ModelInfo, costs: Costs) -> Self {
+        let learned = info.routed_experts || !info.has_mtp;
+        Self {
+            learned: learned.then(|| Box::new(Learned::new(info.has_mtp, costs))),
+            ..Self::new()
+        }
+    }
+
+    /// What was learned about the engine and not about the text.
+    pub fn into_costs(self) -> Costs {
+        self.learned.map(|l| l.costs).unwrap_or_default()
+    }
+
+    /// The engine refuses rounds: plan none but plain steps.
+    pub(crate) fn no_rounds(&mut self) {
+        if let Some(l) = &mut self.learned {
+            l.rounds = false;
         }
     }
 
@@ -174,6 +209,9 @@ impl Policy {
     /// MTP. A lookup round whose bucket is not yet reliable (below [`K_GATE_SKIP`]) runs gated, with
     /// the MTP plan as its fallback.
     pub fn plan(&mut self, h: &[i32], room: usize, max_k: usize) -> Plan {
+        if let Some(l) = &mut self.learned {
+            return l.plan(h, room, max_k);
+        }
         let mut k = max_k;
         let mut from_lookup = false;
         let mut at = 0;
@@ -251,6 +289,9 @@ impl Policy {
     /// Learns from a round the engine ran for `plan` (`out.k` drafts), of which the target accepted
     /// `n` columns (the accepted drafts plus one).
     pub fn learn(&mut self, plan: &Plan, out: &RoundOut, n: usize) {
+        if let Some(l) = &mut self.learned {
+            return l.learn(plan, out, n);
+        }
         let gate = plan.kind == RoundKind::LookupGated;
         let from_lookup = plan.kind != RoundKind::Mtp && !out.gate_rejected;
         let k = out.k;

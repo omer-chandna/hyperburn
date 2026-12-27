@@ -682,8 +682,8 @@ fn parser_for_prompt(text: &str) -> OutputParser {
 }
 
 /// What a created engine must offer for the server to use it: at least one decode column, or two
-/// when speculative decoding (`has_mtp`) is enabled. Greedy-only engines (`has_mtp == false`, e.g.
-/// `qwen4exp` in M3) decode through plain `forward`.
+/// when speculative decoding (`has_mtp`) is enabled. Without a draft head
+/// (`has_mtp == false`), plain `forward` steps are enough.
 fn check_loaded(name: &str, info: &ModelInfo) -> Result<(), ApiError> {
     if info.max_cols < 1 || (info.has_mtp && info.max_cols < 2) {
         Err(unusable(
@@ -868,6 +868,7 @@ mod tests {
             max_cols: 16,
             n_snapshot_slots: 8,
             vram_bytes: 0,
+            routed_experts: false,
         }
     }
 

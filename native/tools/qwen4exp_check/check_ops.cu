@@ -902,42 +902,44 @@ static void expect_same(const std::string& what, const int8_t* got, const int8_t
     expect_bits(what, to_host(got, n).data(), to_host(want, n).data(), n);
 }
 
-// k_gemv_ll of a trunk matrix on one column.
-static void trunk_gemv(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int rows, int K) {
-    q4x::k_gemv_ll<q4x::kTrunkCode, 1><<<(rows + q4x::kTrunkRows - 1) / q4x::kTrunkRows, 128>>>(W, xq, xd, y, rows,
-                                                                                               rows, K, 1);
-}
-
 static void check_fused_hc(std::mt19937& rng) {
     using namespace q4x;
-    Pool m;
-    const float* y = m.to(randn(kInjRows, rng, 6.f));
-    const float* xn = m.to(randn(kDH, rng));
-    const uint8_t* up = m.to(random_quant(kTrunkCode, kDH, kLow, rng));
-    struct Out {
-        float *cur, *cd, *inj;
-        int8_t* cq;
-    };
-    auto out = [&] { return Out{m.n<float>(kD), m.n<float>(kD / 32), m.n<float>(kHc), m.n<int8_t>(kD)}; };
-    for (const bool head : {false, true}) {
-        const Out a = out(), b = out();
-        int8_t* loq = m.n<int8_t>(kLow);
-        float *lod = m.n<float>(kLow / 32), *g = m.n<float>(kDH);
-        k_hc_lo<<<1, 256>>>(y, kInjRows, loq, lod, head ? nullptr : a.inj);
-        trunk_gemv(up, loq, lod, g, kDH, kLow);
-        if (head) {
-            k_hc_pre<false><<<kD / 256, 256>>>(xn, g, a.cur, a.cq, a.cd);
-            k_hc_up_pre<false><<<kD / 32, kHcUpThreads>>>(y, up, xn, b.cur, b.cq, b.cd, nullptr);
-        } else {
-            k_hc_pre<true><<<kD / 256, 256>>>(xn, g, a.cur, a.cq, a.cd);
-            k_hc_up_pre<true><<<kD / 32, kHcUpThreads>>>(y, up, xn, b.cur, b.cq, b.cd, b.inj);
+    for (int T = 1; T <= kFusedMaxCols; ++T) {
+        Pool m;
+        const float* xn = m.to(randn(static_cast<size_t>(T) * kDH, rng));
+        const uint8_t* up = m.to(random_quant(kTrunkCode, kDH, kLow, rng));
+        struct Out {
+            float *cur, *cd, *inj;
+            int8_t* cq;
+        };
+        auto out = [&] {
+            return Out{m.n<float>(static_cast<size_t>(T) * kD), m.n<float>(static_cast<size_t>(T) * kD / 32),
+                       m.n<float>(static_cast<size_t>(T) * kHc), m.n<int8_t>(static_cast<size_t>(T) * kD)};
+        };
+        for (const bool head : {false, true}) {
+            const int di_rows = head ? kLow : kInjRows;
+            const float* y = m.to(randn(static_cast<size_t>(T) * di_rows, rng, 6.f));
+            const Out a = out(), b = out();
+            int8_t* loq = m.n<int8_t>(static_cast<size_t>(T) * kLow);
+            float *lod = m.n<float>(static_cast<size_t>(T) * kLow / 32), *g = m.n<float>(static_cast<size_t>(T) * kDH);
+            k_hc_lo<<<T, 256>>>(y, di_rows, loq, lod, head ? nullptr : a.inj);
+            k_gemv_ll<kTrunkCode, 1><<<dim3((kDH + kTrunkRows - 1) / kTrunkRows, T), 128>>>(up, loq, lod, g, kDH, kDH,
+                                                                                            kLow, T);
+            if (head) {
+                k_hc_pre<false><<<dim3(kD / 256, T), 256>>>(xn, g, a.cur, a.cq, a.cd);
+                k_hc_up_pre<false><<<dim3(kD / 32, T), kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr);
+            } else {
+                k_hc_pre<true><<<dim3(kD / 256, T), 256>>>(xn, g, a.cur, a.cq, a.cd);
+                k_hc_up_pre<true><<<dim3(kD / 32, T), kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, b.inj);
+            }
+            CK(cudaGetLastError());
+            const std::string what =
+                (head ? "fused hc_up_pre (output head) T " : "fused hc_up_pre (trunk) T ") + std::to_string(T);
+            expect_same(what, b.cur, a.cur, static_cast<size_t>(T) * kD);
+            expect_same(what + " q8_1 values", b.cq, a.cq, static_cast<size_t>(T) * kD);
+            expect_same(what + " q8_1 scales", b.cd, a.cd, static_cast<size_t>(T) * kD / 32);
+            expect_same(what + " inject", b.inj, a.inj, static_cast<size_t>(T) * kHc);
         }
-        CK(cudaGetLastError());
-        const std::string what = head ? "fused hc_up_pre (output head)" : "fused hc_up_pre (trunk)";
-        expect_same(what, b.cur, a.cur, kD);
-        expect_same(what + " q8_1 values", b.cq, a.cq, kD);
-        expect_same(what + " q8_1 scales", b.cd, a.cd, kD / 32);
-        expect_same(what + " inject", b.inj, a.inj, kHc);
     }
 }
 
@@ -1065,54 +1067,63 @@ static void check_attn_columns(std::mt19937& rng) {
 // answered (or, given_up, with a pass that was given up).
 static void check_fused_handoff(std::mt19937& rng) {
     using namespace q4x;
-    Pool m;
-    Handoff* h[2];
-    for (Handoff*& x : h) {
-        CK(cudaHostAlloc(reinterpret_cast<void**>(&x), sizeof(Handoff), cudaHostAllocDefault));
-        std::memset(static_cast<void*>(x), 0, sizeof(Handoff));
-    }
-    const float* logits = m.to(randn(kNExp, rng, 3.f));
-    const float* cur = m.to(randn(kD, rng));
-    int8_t* cq = m.n<int8_t>(kD);
-    float* cd = m.n<float>(kD / 32);
-    k_quant<<<kD / 256, 256>>>(cur, cq, cd, kD);
-    int* ids[2] = {m.n<int>(kNUsed), m.n<int>(kNUsed)};
-    float* w[2] = {m.n<float>(kNUsed), m.n<float>(kNUsed)};
-    k_router<<<1, 32>>>(logits, ids[0], w[0]);
-    k_hand_post<<<1, 256>>>(ids[0], cq, cd, h[0], 1, 7);
-    k_router_post<<<1, 256>>>(logits, ids[1], w[1], cq, cd, h[1], 7);
-    CK(cudaDeviceSynchronize());
-    expect_bits("fused router_post: ids", to_host(ids[1], kNUsed).data(), to_host(ids[0], kNUsed).data(), kNUsed);
-    expect_same("fused router_post: weights", w[1], w[0], kNUsed);
-    expect_bits("fused router_post: posted ids", h[1]->ids, h[0]->ids, kMaxPairs);
-    expect_bits("fused router_post: posted q8_1 values", h[1]->xq, h[0]->xq, kMaxCols * kD);
-    expect_bits("fused router_post: posted q8_1 scales", h[1]->xd, h[0]->xd, kMaxCols * kD / 32);
-    expect_bits("fused router_post: posted", &h[1]->posted.value, &h[0]->posted.value, 1);
-
-    const float *y0 = m.to(randn(kNUsed * kD, rng)), *sh = m.to(randn(kD, rng)), *sg = m.to(randn(1, rng)),
-                *inj = m.to(randn(kHc, rng, 2.f));
-    const std::vector<float> out = randn(kNUsed * kD, rng), R0 = randn(kDH, rng, 3.f);
-    std::vector<const uint8_t*> ptrs(kNUsed);  // only null or not matters here
-    for (int k = 0; k < kNUsed; ++k) ptrs[k] = k % 3 != 1 ? reinterpret_cast<const uint8_t*>(y0) : nullptr;
-    const uint8_t** dptrs = m.to(ptrs);
-    for (const bool given_up : {false, true}) {
-        const unsigned long long layer = given_up ? 9 : 8, pass = given_up ? 9 : 8;
-        float *R[2], *ybuf = m.to(to_host(y0, kNUsed * kD)), *blk = m.n<float>(kD);
-        unsigned long long* idle = m.to(std::vector<unsigned long long>(2, 0));
-        for (int i = 0; i < 2; ++i) {
-            R[i] = m.to(R0);
-            std::copy(out.begin(), out.end(), h[i]->out);
-            (given_up ? h[i]->aborted : h[i]->outputs).value = given_up ? pass : layer;
+    for (int T = 1; T <= kFusedMaxCols; ++T) {
+        Pool m;
+        const int pairs = T * kNUsed;
+        const std::string tag = " T " + std::to_string(T);
+        Handoff* h[2];
+        for (Handoff*& x : h) {
+            CK(cudaHostAlloc(reinterpret_cast<void**>(&x), sizeof(Handoff), cudaHostAllocDefault));
+            std::memset(static_cast<void*>(x), 0, sizeof(Handoff));
         }
-        k_hand_wait<<<1, 1>>>(h[0], layer, pass, idle);
-        k_hand_fetch<<<dim3(kD / 256, kNUsed), 256>>>(h[0], dptrs, ybuf);
-        k_moe_reduce<<<kD / 256, 256>>>(ybuf, w[0], sh, sg, blk);
-        k_hc_post<<<kDH / 256, 256>>>(R[0], blk, inj);
-        k_hand_finish<<<kD / 256, 256>>>(h[1], dptrs, y0, w[0], sh, sg, inj, R[1], layer, pass, idle);
+        const float* logits = m.to(randn(static_cast<size_t>(T) * kNExp, rng, 3.f));
+        const float* cur = m.to(randn(static_cast<size_t>(T) * kD, rng));
+        int8_t* cq = m.n<int8_t>(static_cast<size_t>(T) * kD);
+        float* cd = m.n<float>(static_cast<size_t>(T) * kD / 32);
+        k_quant<<<static_cast<size_t>(T) * kD / 256, 256>>>(cur, cq, cd, static_cast<size_t>(T) * kD);
+        int* ids[2] = {m.n<int>(pairs), m.n<int>(pairs)};
+        float* w[2] = {m.n<float>(pairs), m.n<float>(pairs)};
+        k_router<<<T, 32>>>(logits, ids[0], w[0]);
+        k_hand_post<<<1, 256>>>(ids[0], cq, cd, h[0], T, 7);
+        k_router_post<<<1, 256>>>(logits, ids[1], w[1], cq, cd, h[1], T, 7);
         CK(cudaDeviceSynchronize());
-        expect_same(given_up ? "fused hand_finish: R, pass given up" : "fused hand_finish: R", R[1], R[0], kDH);
+        expect_bits("fused router_post: ids" + tag, to_host(ids[1], pairs).data(), to_host(ids[0], pairs).data(),
+                    pairs);
+        expect_same("fused router_post: weights" + tag, w[1], w[0], pairs);
+        expect_bits("fused router_post: posted ids" + tag, h[1]->ids, h[0]->ids, kMaxPairs);
+        expect_bits("fused router_post: posted q8_1 values" + tag, h[1]->xq, h[0]->xq, kMaxCols * kD);
+        expect_bits("fused router_post: posted q8_1 scales" + tag, h[1]->xd, h[0]->xd, kMaxCols * kD / 32);
+        expect_bits("fused router_post: posted" + tag, &h[1]->posted.value, &h[0]->posted.value, 1);
+
+        const float *y0 = m.to(randn(static_cast<size_t>(pairs) * kD, rng)),
+                    *sh = m.to(randn(static_cast<size_t>(T) * kD, rng)), *sg = m.to(randn(T, rng)),
+                    *inj = m.to(randn(static_cast<size_t>(T) * kHc, rng, 2.f));
+        const std::vector<float> out = randn(static_cast<size_t>(pairs) * kD, rng),
+                                 R0 = randn(static_cast<size_t>(T) * kDH, rng, 3.f);
+        std::vector<const uint8_t*> ptrs(pairs);  // only null or not matters here
+        for (int k = 0; k < pairs; ++k) ptrs[k] = k % 3 != 1 ? reinterpret_cast<const uint8_t*>(y0) : nullptr;
+        const uint8_t** dptrs = m.to(ptrs);
+        for (const bool given_up : {false, true}) {
+            const unsigned long long layer = given_up ? 9 : 8, pass = given_up ? 9 : 8;
+            float *R[2], *ybuf = m.to(to_host(y0, static_cast<size_t>(pairs) * kD)),
+                         *blk = m.n<float>(static_cast<size_t>(T) * kD);
+            unsigned long long* idle = m.to(std::vector<unsigned long long>(2, 0));
+            for (int i = 0; i < 2; ++i) {
+                R[i] = m.to(R0);
+                std::copy(out.begin(), out.end(), h[i]->out);
+                (given_up ? h[i]->aborted : h[i]->outputs).value = given_up ? pass : layer;
+            }
+            k_hand_wait<<<1, 1>>>(h[0], layer, pass, idle);
+            k_hand_fetch<<<dim3(kD / 256, pairs), 256>>>(h[0], dptrs, ybuf);
+            k_moe_reduce<<<dim3(kD / 256, T), 256>>>(ybuf, w[0], sh, sg, blk);
+            k_hc_post<<<dim3(kDH / 256, T), 256>>>(R[0], blk, inj);
+            k_hand_finish<<<dim3(kD / 256, T), 256>>>(h[1], dptrs, y0, w[0], sh, sg, inj, R[1], layer, pass, idle);
+            CK(cudaDeviceSynchronize());
+            expect_same((given_up ? "fused hand_finish: R, pass given up" : "fused hand_finish: R") + tag, R[1], R[0],
+                        static_cast<size_t>(T) * kDH);
+        }
+        for (Handoff* x : h) CK(cudaFreeHost(x));
     }
-    for (Handoff* x : h) CK(cudaFreeHost(x));
 }
 
 // How a wait counts its time: steps as they are, except those no wait can have between two looks. Then a real wait for
@@ -1216,15 +1227,16 @@ static void check_prediction(std::mt19937& rng) {
     CK(cudaFreeHost(p));
 }
 
-// The shared expert with 8 routed ones of format `code`, some of them null.
-template <int code>
-static void check_fused_experts(const char* name, std::mt19937& rng) {
+// The shared expert with NC * 8 routed ones of format `code`, some of them null.
+template <int code, int NC>
+static void check_fused_experts_nc(const char* name, std::mt19937& rng) {
     using namespace q4x;
     Pool m;
-    const float* cur = m.to(randn(kD, rng));
-    int8_t* cq = m.n<int8_t>(kD);
-    float* cd = m.n<float>(kD / 32);
-    k_quant<<<kD / 256, 256>>>(cur, cq, cd, kD);
+    const int pairs = NC * kNUsed;
+    const float* cur = m.to(randn(static_cast<size_t>(NC) * kD, rng));
+    int8_t* cq = m.n<int8_t>(static_cast<size_t>(NC) * kD);
+    float* cd = m.n<float>(static_cast<size_t>(NC) * kD / 32);
+    k_quant<<<static_cast<size_t>(NC) * kD / 256, 256>>>(cur, cq, cd, static_cast<size_t>(NC) * kD);
     const std::vector<float> inp = randn(kD, rng, 0.05f);
     std::vector<uint8_t> inp_bytes(inp.size() * sizeof(float));
     std::memcpy(inp_bytes.data(), inp.data(), inp_bytes.size());
@@ -1233,8 +1245,8 @@ static void check_fused_experts(const char* name, std::mt19937& rng) {
     const uint8_t* W_up = m.to(random_quant(kTrunkCode, kFf, kD, rng));
     const uint8_t* W_down = m.to(random_quant(kTrunkCode, kD, kFf, rng));
     const size_t up_at = (akd::qt_bytes(code, kD) * kFf + 255) / 256 * 256, down_at = 2 * up_at;
-    std::vector<const uint8_t*> ptrs(kNUsed);
-    for (int k = 0; k < kNUsed; ++k) {
+    std::vector<const uint8_t*> ptrs(pairs);
+    for (int k = 0; k < pairs; ++k) {
         std::vector<uint8_t> w(down_at + akd::qt_bytes(code, kFf) * kD);
         const std::vector<uint8_t> g = random_quant(code, kFf, kD, rng), u = random_quant(code, kFf, kD, rng);
         const std::vector<uint8_t> d = random_quant(code, kD, kFf, rng);
@@ -1249,41 +1261,57 @@ static void check_fused_experts(const char* name, std::mt19937& rng) {
         int8_t *swq, *esq;
     } o[2];
     for (Out& x : o) {
-        x = {m.n<float>(1),            m.n<float>(kFf),          m.n<float>(kFf),
-             m.n<float>(kFf / 32),     m.n<float>(kD),           m.n<float>(kNUsed * kFf),
-             m.n<float>(kNUsed * kFf), m.n<float>(kNUsed * kFf / 32), m.n<float>(kNUsed * kD),
-             m.n<int8_t>(kFf),         m.n<int8_t>(kNUsed * kFf)};
+        x = {m.n<float>(NC),
+             m.n<float>(static_cast<size_t>(NC) * kFf),
+             m.n<float>(static_cast<size_t>(NC) * kFf),
+             m.n<float>(static_cast<size_t>(NC) * kFf / 32),
+             m.n<float>(static_cast<size_t>(NC) * kD),
+             m.n<float>(static_cast<size_t>(pairs) * kFf),
+             m.n<float>(static_cast<size_t>(pairs) * kFf),
+             m.n<float>(static_cast<size_t>(pairs) * kFf / 32),
+             m.n<float>(static_cast<size_t>(pairs) * kD),
+             m.n<int8_t>(static_cast<size_t>(NC) * kFf),
+             m.n<int8_t>(static_cast<size_t>(pairs) * kFf)};
     }
     const Out &a = o[0], &b = o[1];
-    k_fgemv<akd::kQtF32, 1><<<1, 128>>>(W_inp, cur, a.sg, 1, 1, kD, 1);
-    trunk_gemv(W_gate, cq, cd, a.gs, kFf, kD);
-    trunk_gemv(W_up, cq, cd, a.us, kFf, kD);
-    k_swiglu<<<kFf / 256, 256>>>(a.gs, a.us, a.swq, a.swd, kFf);
-    trunk_gemv(W_down, a.swq, a.swd, a.sh, kD, kFf);
-    k_expert_gemv_group<code, 2><<<expert_group_grid(code, 2, kFf, kNUsed), kExpertGroupThreads>>>(
+    k_fgemv<akd::kQtF32, 1><<<dim3(1, NC), 128>>>(W_inp, cur, a.sg, 1, 1, kD, NC);
+    k_gemv_ll<kTrunkCode, 1><<<dim3(kFf / kTrunkRows, NC), 128>>>(W_gate, cq, cd, a.gs, kFf, kFf, kD, NC);
+    k_gemv_ll<kTrunkCode, 1><<<dim3(kFf / kTrunkRows, NC), 128>>>(W_up, cq, cd, a.us, kFf, kFf, kD, NC);
+    k_swiglu<<<dim3(kFf / 256, NC), 256>>>(a.gs, a.us, a.swq, a.swd, kFf);
+    k_gemv_ll<kTrunkCode, 1><<<dim3(kD / kTrunkRows, NC), 128>>>(W_down, a.swq, a.swd, a.sh, kD, kD, kFf, NC);
+    k_expert_gemv_group<code, 2><<<expert_group_grid(code, 2, kFf, pairs), kExpertGroupThreads>>>(
         dptrs, 0, up_at, kNUsed, cq, cd, a.eg, a.eu, kFf, kD);
-    k_swiglu_expert_group<<<dim3(kFf / 256, kNUsed), 256>>>(dptrs, a.eg, a.eu, a.esq, a.esd);
-    k_expert_gemv_group<code, 1><<<expert_group_grid(code, 1, kD, kNUsed), kExpertGroupThreads>>>(
+    k_swiglu_expert_group<<<dim3(kFf / 256, pairs), 256>>>(dptrs, a.eg, a.eu, a.esq, a.esd);
+    k_expert_gemv_group<code, 1><<<expert_group_grid(code, 1, kD, pairs), kExpertGroupThreads>>>(
         dptrs, down_at, 0, 1, a.esq, a.esd, a.y, nullptr, kD, kFf);
 
-    k_experts_in<code><<<kSharedInBlocks + routed_blocks(code, 2, kFf), kFusedThreads>>>(
+    k_experts_in<code, NC><<<kSharedInBlocks + NC * routed_blocks(code, 2, kFf), kFusedThreads>>>(
         cur, cq, cd, W_inp, W_gate, W_up, b.sg, b.gs, b.us, dptrs, up_at, b.eg, b.eu);
-    k_experts_act<<<dim3(kFf / 256, kNUsed + 1), 256>>>(b.gs, b.us, b.swq, b.swd, dptrs, b.eg, b.eu, b.esq, b.esd);
-    k_experts_down<code><<<kSharedDownBlocks + routed_blocks(code, 1, kD), kFusedThreads>>>(
+    k_experts_act<<<dim3(kFf / 256, pairs + NC), 256>>>(b.gs, b.us, b.swq, b.swd, dptrs, b.eg, b.eu, b.esq, b.esd,
+                                                        pairs);
+    k_experts_down<code, NC><<<kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads>>>(
         W_down, b.swq, b.swd, b.sh, dptrs, down_at, b.esq, b.esd, b.y);
     CK(cudaGetLastError());
-    const std::string what = std::string("fused experts ") + name;
-    expect_same(what + " shared gate logit", b.sg, a.sg, 1);
-    expect_same(what + " shared gate", b.gs, a.gs, kFf);
-    expect_same(what + " shared up", b.us, a.us, kFf);
-    expect_same(what + " shared activation values", b.swq, a.swq, kFf);
-    expect_same(what + " shared activation scales", b.swd, a.swd, kFf / 32);
-    expect_same(what + " shared output", b.sh, a.sh, kD);
-    expect_same(what + " gate", b.eg, a.eg, kNUsed * kFf);
-    expect_same(what + " up", b.eu, a.eu, kNUsed * kFf);
-    expect_same(what + " activation values", b.esq, a.esq, kNUsed * kFf);
-    expect_same(what + " activation scales", b.esd, a.esd, kNUsed * kFf / 32);
-    expect_same(what + " outputs", b.y, a.y, kNUsed * kD);
+    const std::string what = std::string("fused experts ") + name + " T " + std::to_string(NC);
+    expect_same(what + " shared gate logit", b.sg, a.sg, NC);
+    expect_same(what + " shared gate", b.gs, a.gs, static_cast<size_t>(NC) * kFf);
+    expect_same(what + " shared up", b.us, a.us, static_cast<size_t>(NC) * kFf);
+    expect_same(what + " shared activation values", b.swq, a.swq, static_cast<size_t>(NC) * kFf);
+    expect_same(what + " shared activation scales", b.swd, a.swd, static_cast<size_t>(NC) * kFf / 32);
+    expect_same(what + " shared output", b.sh, a.sh, static_cast<size_t>(NC) * kD);
+    expect_same(what + " gate", b.eg, a.eg, static_cast<size_t>(pairs) * kFf);
+    expect_same(what + " up", b.eu, a.eu, static_cast<size_t>(pairs) * kFf);
+    expect_same(what + " activation values", b.esq, a.esq, static_cast<size_t>(pairs) * kFf);
+    expect_same(what + " activation scales", b.esd, a.esd, static_cast<size_t>(pairs) * kFf / 32);
+    expect_same(what + " outputs", b.y, a.y, static_cast<size_t>(pairs) * kD);
+}
+
+template <int code>
+static void check_fused_experts(const char* name, std::mt19937& rng) {
+    check_fused_experts_nc<code, 1>(name, rng);
+    check_fused_experts_nc<code, 2>(name, rng);
+    check_fused_experts_nc<code, 3>(name, rng);
+    check_fused_experts_nc<code, 4>(name, rng);
 }
 
 static void check_moe(std::mt19937& rng) {

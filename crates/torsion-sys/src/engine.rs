@@ -256,6 +256,10 @@ pub struct ModelInfo {
     pub max_cols: usize,
     pub n_snapshot_slots: usize,
     pub vram_bytes: u64,
+    /// The engine was created with a placement of routed experts. Those that VRAM has no room for are computed or
+    /// fetched when a column needs them, so that every column makes a pass much slower. From the placement, not from
+    /// the engine.
+    pub routed_experts: bool,
 }
 
 /// A snapshot taken during prefill: the prefix `[0, pos)` goes into `slot`.
@@ -704,6 +708,7 @@ impl EngineDesc {
             max_cols: info.max_cols.max(0) as usize,
             n_snapshot_slots: info.n_snapshot_slots.max(0) as usize,
             vram_bytes: info.vram_bytes,
+            routed_experts: placement.is_some_and(|p| p.n_moe_layers > 0),
         };
         Ok(NativeEngine {
             desc: self.clone(),
