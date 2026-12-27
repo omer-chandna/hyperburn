@@ -193,6 +193,13 @@ struct Arena {
     }
 };
 
+// Bytes of b.ybuf for blocks of bc columns: the outputs of their experts, or those of one column and behind them at
+// least one expert that the VRAM cache does not take (uncached_experts).
+uint64_t ybuf_bytes(const Model& m, int bc) {
+    const uint64_t column = sizeof(float) * kNUsed * kD;
+    return std::max(bc * column, column + align256(uncached_expert_bytes(m)));
+}
+
 // tc columns of a pass, bc of a block.
 void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, Bufs* b, std::vector<Layer>* layers) {
     // What AtColumn moves: kept for all columns of a pass.
@@ -228,7 +235,7 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, Bufs* b, std::
     b->swq = a.take<int8_t>(T * kFf);
     b->swd = a.take<float>(T * kFf / 32);
     b->sh = a.take<float>(T * kD);
-    b->ybuf = a.take<float>(T * kNUsed * kD);
+    b->ybuf = a.take<float>(ybuf_bytes(m, bc) / sizeof(float));
     b->uses = a.take<int>(kWaveUses);
     b->tiles = a.take<ExpertTile>(kWaveUses);
     // One column per use of an expert: up to kMaxPairs for a group, up to kWaveUses for a wave.
@@ -917,37 +924,38 @@ ak_status launch_shared_expert(const Q4Engine& e, const Layer& L, int T) {
 }
 
 // The experts of one column that are too large for the VRAM cache (slot_bytes). They are copied for this column alone,
-// behind its outputs in ybuf.
+// behind its outputs in ybuf: in groups, if there is no room for all at once. The copies are on the compute stream, so
+// a group overwrites the one before only after that was computed.
 ak_status uncached_experts(Q4Engine& e, const Layer& L, int layer, const std::vector<int>& used) {
     ExpertManager& ex = e.ex;
     const uint64_t eb = layer_expert_bytes(L), outputs = sizeof(float) * kNUsed * kD;
-    if (outputs + used.size() * eb > outputs * e.bc) {
-        return torsion_fail(TORSION_ERR_OOM, "qwen4exp: no room in VRAM for the experts of layer %d; "
-                            "a larger pf_block makes some", layer);
-    }
-    std::array<const uint8_t*, kNExp> weights{};
-    uint8_t* dst = reinterpret_cast<uint8_t*>(e.b.ybuf) + outputs;
-    for (const int x : used) {
-        const size_t key = ExpertManager::key(layer, x);
-        ex.touch(key, e.lfu_age);
-        const uint8_t* ram = ex.ram.find(key);
-        const int tier = ram ? TORSION_TIER_RAM : TORSION_TIER_FILE;
-        const int fi = ex.fstage_next;
-        ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
-        TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
-        if (ram) {
-            stage_ram(ex, key, eb, fi);
-        } else {
-            TRY(read_expert(e.io, L, x, ex.h_fstage[fi]));
+    const size_t fit = static_cast<size_t>((ybuf_bytes(e.m, e.bc) - outputs) / eb);
+    for (size_t first = 0; first < used.size(); first += fit) {
+        std::array<const uint8_t*, kNExp> weights{};
+        for (size_t i = first; i < std::min(first + fit, used.size()); ++i) {
+            const int x = used[i];
+            const size_t key = ExpertManager::key(layer, x);
+            ex.touch(key, e.lfu_age);
+            const uint8_t* ram = ex.ram.find(key);
+            const int tier = ram ? TORSION_TIER_RAM : TORSION_TIER_FILE;
+            const int fi = ex.fstage_next;
+            ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
+            TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
+            if (ram) {
+                stage_ram(ex, key, eb, fi);
+            } else {
+                TRY(read_expert(e.io, L, x, ex.h_fstage[fi]));
+            }
+            uint8_t* dst = reinterpret_cast<uint8_t*>(e.b.ybuf) + outputs + (i - first) * eb;
+            TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, e.stream)));
+            TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], e.stream)));
+            weights[x] = dst;
+            count_uses(e, layer, tier, 1);
+            e.bytes_in[tier] += eb;
         }
-        TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, e.stream)));
-        TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], e.stream)));
-        weights[x] = dst;
-        dst += eb;
-        count_uses(e, layer, tier, 1);
-        e.bytes_in[tier] += eb;
+        TRY(expert_group(e, L, 1, static_cast<int>(first / fit), weights));
     }
-    return expert_group(e, L, 1, 0, weights);
+    return AK_OK;
 }
 
 // MoE + shared expert (facts §3.9) of a pass of up to kMaxCols columns with every expert on the GPU: VRAM slot cache

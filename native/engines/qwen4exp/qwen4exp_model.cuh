@@ -659,6 +659,12 @@ uint64_t slot_bytes(const Model& m) {
     return b;
 }
 
+// Bytes of a draft expert that is too large for a slot, 0 if there are none.
+uint64_t uncached_expert_bytes(const Model& m) {
+    const uint64_t b = m.cfg.draft_layer ? layer_expert_bytes(m.layers.back()) : 0;
+    return b > slot_bytes(m) ? b : 0;
+}
+
 uint64_t total_expert_bytes(const Model& m) {
     uint64_t b = 0;
     for (const Layer& L : m.layers) b += layer_expert_bytes(L) * kNExp;

@@ -1,13 +1,18 @@
 // The qwen4exp engine's draft layer (facts §3.10) with the weights of a real model, against the scalar reference
-// R::draft_layer (native/core/ref/qwen4exp_ref.cpp). The engine reads a short prompt in two passes and makes a chain of
-// drafts.
+// R::draft_layer (native/core/ref/qwen4exp_ref.cpp). The engine reads a short prompt in three passes and makes a chain
+// of drafts.
 //
 // First the caches that the prompt filled: the reference gets the trunk's residuals from the engine and nothing else.
 // Then each draft by itself: the reference gets what the engine's draft started from, which is the h, the token and the
 // cache entries of all positions before. It must not start from its own entries. They differ from the engine's in the
 // last bits, as the two add in different orders, and the products, which quantize their inputs to 8 bits, make a
 // hundred times more of that: enough to hide that attention misses a key. From equal entries the two agree to the last
-// bits of a float, except where such a bit decides how a value is rounded to 8 or 16 bits.
+// bits of a float.
+//
+// Unless such a bit decides how a value is rounded to 8 bits, which happens in one draft of several and moves the
+// logits by 1e-2. The reference therefore notes which values are that close to the middle between two steps, a few
+// dozen in a draft. If a draft differs, it must agree with just one of these rounded the other way. No mistake can be
+// undone like that.
 //
 // An error is the root mean square of the differences over that of the values. None of this can tell whether the output
 // mixer is the fused kind or the other (§3.2), which differ in the last bits only. So its output must equal, bit by bit,
@@ -26,6 +31,7 @@
 namespace R = akd::ref::q4x;
 
 constexpr double kFillTolerance = 3e-3, kDraftTolerance = 1e-5;
+constexpr double kTie = 1e-4;  // steps from the middle; the two differ by a few 1e-5
 
 // The GPU's reciprocal of 1.m for every mantissa m, which quantizing uses.
 static __global__ void k_rcp_table(float* out) {
@@ -93,6 +99,10 @@ struct FileWeights : R::DraftWeights {
     const std::vector<float>& rcp;
     int draft_rows;
     mutable std::map<std::string, std::vector<uint8_t>> data;
+    // Values close to a tie since `ties` was set to 0; number `flip` of them is rounded the other way.
+    mutable int ties = 0;
+    int flip = -1;
+    mutable std::string flipped;
 
     FileWeights(const Header& header, Files& f, int n, const std::vector<float>& r, int rows)
         : h(header), files(f), layer("blk." + std::to_string(n) + "."), rcp(r), draft_rows(rows) {}
@@ -114,6 +124,21 @@ struct FileWeights : R::DraftWeights {
 
     const float* vec(const char* name) const override { return reinterpret_cast<const float*>(bytes(name)); }
 
+    void flip_tie(const float* x, int8_t* q, int K) const {
+        for (int b = 0; b < K; b += 32) {
+            float largest = 0.f;
+            for (int i = b; i < b + 32; ++i) largest = std::fmax(largest, std::fabs(x[i]));
+            for (int i = b; i < b + 32 && largest > 0.f; ++i) {
+                const double steps = x[i] * 127.0 / largest, below = std::floor(steps);
+                if (std::fabs(steps - below - 0.5) > kTie || ties++ != flip) continue;
+                const int other = static_cast<int>(2 * below + 1) - q[i];
+                flipped = std::to_string(steps) + " taken for " + std::to_string(other) + ", not " +
+                          std::to_string(q[i]);
+                q[i] = static_cast<int8_t>(other);
+            }
+        }
+    }
+
     void mul(const char* name, const float* x, float* y, int expert) const override {
         const Tensor& t = tensor(name);
         const int code = akd::qt_code(t.type), K = static_cast<int>(t.dims[0]);
@@ -124,7 +149,10 @@ struct FileWeights : R::DraftWeights {
         const bool floats = code == akd::kQtF32 || code == akd::kQtBF16;
         std::vector<int8_t> q(K);
         std::vector<float> d(K / 32);
-        if (!floats) akd::ref::quantize_q8_1_ll(x, q.data(), d.data(), K, rcp.data());
+        if (!floats) {
+            akd::ref::quantize_q8_1_ll(x, q.data(), d.data(), K, rcp.data());
+            flip_tie(x, q.data(), K);
+        }
         const auto part = [&](int from, int to) {
             for (int r = from; r < to; ++r) {
                 y[r] = floats ? akd::ref::fgemv_dot(code, w + r * row, x, K)
@@ -153,13 +181,17 @@ std::vector<float> floats_of(const __half* p, size_t n) {
     return f;
 }
 
-void compare(const std::string& what, const float* got, const float* want, size_t n, double tolerance) {
+double error_of(const float* got, const float* want, size_t n) {
     double diff = 0, size = 0;
     for (size_t i = 0; i < n; ++i) {
         diff += std::pow(static_cast<double>(got[i]) - want[i], 2);
         size += std::pow(static_cast<double>(want[i]), 2);
     }
-    const double err = std::sqrt(diff / size);
+    return std::sqrt(diff / size);
+}
+
+void compare(const std::string& what, const float* got, const float* want, size_t n, double tolerance) {
+    const double err = error_of(got, want, n);
     const bool ok = err <= tolerance;
     std::printf("%-28s error %.2e (at most %.0e)%s\n", what.c_str(), err, tolerance, ok ? "" : "  FAILED");
     if (!ok) ++g_bad;
@@ -187,10 +219,16 @@ int main(int argc, char** argv) {
     pl.n_files = argc - 1;
     const torsion_engine_desc& desc = torsion_qwen4exp_cuda_desc();
 
-    for (const int compute : {1, 0}) {  // the draft layer's missing experts on the CPU, or copied to the GPU
+    // The draft layer's missing experts on the CPU, or copied to the GPU, there also with the smallest buffers: the
+    // draft experts of some files are too large for the VRAM cache and go through these (uncached_experts).
+    struct Setting {
+        int compute, pf_cols;
+    };
+    for (const auto& [compute, pf_cols] : {Setting{1, kPfColsDefault}, Setting{0, kPfColsDefault}, Setting{0, 1}}) {
         std::array<int32_t, kTCount> t{};
         for (int i = 0; i < kTCount; ++i) t[i] = kTunables[i].def;
         t[kTExpertCompute] = compute;
+        t[kTPfCols] = pf_cols;
         t[kTSnapshotSlots] = 0;
         torsion_engine* eng = nullptr;
         torsion_model_info info{};
@@ -198,15 +236,17 @@ int main(int argc, char** argv) {
         Q4Engine& e = *E(eng);
         const int rows = draft_rows(e);
 
-        // The prompt, in two passes: h of the second's first column is a state.
+        // The prompt, in three passes: h of a later one's first column is a state.
         std::vector<float> h;
         const auto keep_h = [&](int columns) {
             const std::vector<float> R = from_gpu(e.b.R, static_cast<size_t>(columns) * kDH);
             h.insert(h.end(), R.begin(), R.end());
         };
         std::array<int32_t, kMaxCols> next{}, drafts{};
-        need(desc.prefill(eng, text.data(), kFirst, 0, nullptr, 0, next.data(), nullptr) == TORSION_OK, "prefill");
-        keep_h(kFirst);
+        need(desc.prefill(eng, text.data(), 1, 0, nullptr, 0, next.data(), nullptr) == TORSION_OK, "prefill");
+        keep_h(1);
+        need(desc.forward(eng, text.data() + 1, kFirst - 1, 1, next.data()) == TORSION_OK, "forward");
+        keep_h(kFirst - 1);
         need(desc.forward(eng, text.data() + kFirst, n - kFirst, kFirst, next.data()) == TORSION_OK, "forward");
         keep_h(n - kFirst);
         // Chains of one, two and three drafts, for what each draft leaves behind.
@@ -243,7 +283,7 @@ int main(int argc, char** argv) {
 
         Header header;
         need(parse_all(argv[1], &pl, &header) == AK_OK, "reading the header");
-        const FileWeights w(header, files, e.m.cfg.n_layers, rcp, rows);
+        FileWeights w(header, files, e.m.cfg.n_layers, rcp, rows);
         R::DraftCache cache;
         std::vector<float> emb(kD), after(kDH), want(rows);
         const auto step = [&](int32_t token, const float* before, bool draft) {
@@ -251,7 +291,7 @@ int main(int argc, char** argv) {
             R::draft_layer(w, cache, emb.data(), before, e.m.cfg.eps, e.m.cfg.theta_scale,
                            draft ? after.data() : nullptr, draft ? want.data() : nullptr, R::libm());
         };
-        std::printf("expert_compute %d\n", compute);
+        std::printf("expert_compute %d, pf_cols %d\n", compute, pf_cols);
         const std::vector<float> zeros(kDH);
         for (int p = 0; p < n; ++p) step(text[p], p == 0 ? zeros.data() : &h[static_cast<size_t>(p - 1) * kDH], false);
         compare("filled keys", kc.data(), cache.k.data(), cache.k.size(), kFillTolerance);
@@ -262,11 +302,25 @@ int main(int argc, char** argv) {
         for (int i = 0; i < kDrafts; ++i) {
             const std::string name = "draft " + std::to_string(i + 1) + ", ";
             const size_t pos = static_cast<size_t>(n + i), blocks = pos / kIdxPool;
-            cache.k.assign(kc.begin(), kc.begin() + pos * kKv);
-            cache.v.assign(vc.begin(), vc.begin() + pos * kKv);
-            cache.idx_raw.assign(raw.begin(), raw.begin() + pos * kIdxHd);
-            cache.idx_pooled.assign(pooled.begin(), pooled.begin() + blocks * kIdxHd);
-            step(i == 0 ? first : drafts[i - 1], i == 0 ? &h[(pos - 1) * kDH] : made[i - 1].h_next.data(), true);
+            const auto agrees = [&](int flip) {
+                cache.k.assign(kc.begin(), kc.begin() + pos * kKv);
+                cache.v.assign(vc.begin(), vc.begin() + pos * kKv);
+                cache.idx_raw.assign(raw.begin(), raw.begin() + pos * kIdxHd);
+                cache.idx_pooled.assign(pooled.begin(), pooled.begin() + blocks * kIdxHd);
+                w.ties = 0;
+                w.flip = flip;
+                step(i == 0 ? first : drafts[i - 1], i == 0 ? &h[(pos - 1) * kDH] : made[i - 1].h_next.data(), true);
+                return error_of(made[i].h_next.data(), after.data(), kDH) <= kDraftTolerance &&
+                       error_of(made[i].logits.data(), want.data(), rows) <= kDraftTolerance;
+            };
+            if (!agrees(-1)) {
+                const int ties = w.ties;
+                int flip = 0;
+                while (flip < ties && !agrees(flip)) ++flip;
+                if (flip == ties) agrees(-1);  // for the errors below
+                std::printf("%s%d values close to a tie, %s\n", name.c_str(), ties,
+                            flip == ties ? "none decides" : w.flipped.c_str());
+            }
             compare(name + "logits", made[i].logits.data(), want.data(), rows, kDraftTolerance);
             compare(name + "residual", made[i].h_next.data(), after.data(), kDH, kDraftTolerance);
             compare(name + "key", &kc[pos * kKv], &cache.k[pos * kKv], kKv, kDraftTolerance);
