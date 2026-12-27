@@ -214,6 +214,10 @@ What the numbers say, before any change:
   distance to llama.cpp's logits (0.366 now, bound 0.3886) is measured with the longer sums. The routed experts would need
   the same sums on the CPU. **Adopting anything that changes the bits is the author's decision**, because every pinned hash
   would have to be made again.
+- *Decided on 2026-12-27: sums of 32 for the trunk's Q8_0 products* (plan Task 17). At 1,024 columns they took 1.7 to 3.9 times
+  less time than today's kernels; the form split with zeros is slower on long rows. Estimated gain: 1.1 s of the 5.7 s of
+  6,144 tokens, none for decoding. The logit distance with them was 0.3700, measured with an emulation. The routed experts
+  keep their sums, so the CPU's kernels do not change.
 
 ## 5. Errors and limits
 

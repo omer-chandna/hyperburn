@@ -16,7 +16,8 @@ Model facts: `docs/specs/2026-12-18-qwen4exp-facts.md`.
 
 ## Global Constraints
 
-- Where, in what width and in which chunk something is computed never changes a bit of any logit. Pinned hashes stay.
+- Where, in what width and in which chunk something is computed never changes a bit of any logit. Pinned hashes stay, except
+  that Task 17 makes them anew once (author's decision, 2026-12-27).
 - The logit gate stays met: `qwen4exp_logits_are_within_llama_cpp_spread` (bound 0.3886). Never edit the bound or the
   reference data.
 - `qwen35` gives the same bits and speed: no change to its translation unit or to functions it uses in `native/cuda/`, except
@@ -186,6 +187,34 @@ and plans.
 - [ ] Implement; make the fused one-column kernels take up to 4 columns if that is faster.
 - [ ] Measure the coding benchmark; try drafts that stop at missing experts and keep them only if faster.
 - [ ] Commit `feat(qwen4exp): decode speculatively`.
+
+### Task 17: Tensor cores for the trunk's products (built right after Task 7)
+
+The author decided on 2026-12-27 to use them, knowing that the last bits of the logits change and every pinned hash is made
+again. Design §4.11 B.
+
+**Files:** Create a header for the kernels in `native/engines/qwen4exp/`. Modify `qwen4exp_cuda.cu`, `qwen4exp_ops.cuh` (`k_hc_mix`),
+`qwen4exp_fused.cuh`, the scalar reference in `native/core/ref/`, `CONTRIBUTING.md`. Test: `check_ops.cu`, `check_draft.cu`,
+`qwen4exp_gpu.rs`, `bench/data/qwen4_35b_reference.json` (only Torsion's own hashes). Not `native/cuda/` functions that `qwen35` uses.
+
+**Interfaces — produces:** one order of sums for the trunk's Q8_0 products, 32 values to an integer sum, at every width.
+
+- [ ] Its own commits, begun after Task 7 is committed and reviewed with today's hashes: a fault of Task 7 must not hide behind
+  new ones.
+- [ ] Failing `check_ops` cases: the tensor-core kernel equals a scalar reference with sums of 32 bit for bit, on every Q8_0 shape
+  of the trunk and the draft layer, at 1, 2, 3, 4, 7, 16, 17, 1,000 and 1,024 columns, with extreme scales and activations.
+- [ ] Every path that computes such a product takes the same order in the same commit: wide passes, narrow passes, the fused
+  one-column kernels, `k_hc_mix`, the draft layer. Narrow passes need not use the tensor cores, only the same sums.
+- [ ] The routed experts keep today's sums, on the GPU and on the CPU.
+- [ ] A card without these instructions gets a kernel with the same sums, or `create` refuses it with a clear message, whichever
+  fits the plugin's minimum; say which. Look the instructions up in NVIDIA's PTX manual.
+- [ ] The width and chunk tests pass before any hash is touched. Then make Torsion's own hashes anew in one commit that does
+  nothing else: `PROMPT_SHAS`, and `logits_sha256` / `prefill_logits_sha256` in the reference file. llama.cpp's tokens and logits,
+  and the bound 0.3886, stay as they are. The logit distance must pass (0.3700 in the experiment).
+- [ ] Measure old against new by turns: prompts of 150, 750, 2,048 and 6,144 tokens; decoding, plain and speculative; passes of
+  1, 2, 3, 4, 6 and 12 columns; the Q6_K file. Expected: about 1.1 s less at 6,144 tokens, nothing for decoding. If a one-column pass
+  gets more than 1 % slower, or 6,144 tokens gain less than 5 %, stop and ask the author before the hashes are changed.
+- [ ] Commits `perf(qwen4exp): multiply the trunk's matrices on the tensor cores`, `test(qwen4exp): pin the logits of the new sums`.
 
 ### Task 8: Measure, then tune what is slowest
 
