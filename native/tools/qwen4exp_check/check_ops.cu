@@ -2232,6 +2232,13 @@ static void check_tc_q8_0(std::mt19937& rng) {
                             reinterpret_cast<const uint32_t*>(to_host(dy, static_cast<size_t>(w) * rows).data()),
                             reinterpret_cast<const uint32_t*>(want.data()), static_cast<size_t>(w) * rows);
             }
+            // Verify k_gemv_s32<1> (gemv_nc < 4 fallback) directly on random and extreme inputs too.
+            CK(cudaMemset(dy, 0xff, want.size() * sizeof(float)));
+            k_gemv_s32<1><<<dim3((rows + 3) / 4, ncols), 128>>>(dw, dxq, dxd, dy, rows, rows, K, ncols);
+            CK(cudaGetLastError());
+            expect_bits(tag + " k_gemv_s32<1> T=17",
+                        reinterpret_cast<const uint32_t*>(to_host(dy, want.size()).data()),
+                        reinterpret_cast<const uint32_t*>(want.data()), want.size());
             // Force both wide tensor-core kernels (1M and 2M) at T=17 to verify tail clamping against scalar ref.
             CK(cudaMemset(dy, 0xff, want.size() * sizeof(float)));
             switch (K) {

@@ -190,6 +190,7 @@ __global__ void __launch_bounds__(128)
     constexpr int NB = K / 32;
     constexpr int NIT = (NB < 16) ? (NB / 8) : 2;
     constexpr int B = NIT * 8;
+    static_assert(NB % B == 0, "k_s32_c1 requires NB to be a multiple of B");
     constexpr size_t rb = static_cast<size_t>(NB) * 34;
     __shared__ float2 sm[WARPS][R][B + 1];
 

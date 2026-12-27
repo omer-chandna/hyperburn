@@ -9,9 +9,10 @@
 //   (f, inj) = hc_mix(R) -> MoE + shared expert (§3.9) -> R = combine(R, o, inj)
 // and logits = output . hc_mix(R) with the output head's mixer (§3.5).
 //
-// Every matrix product goes through the column-batched GEMV family (ruling M3-R1): quantized weights take
-// llama.cpp-exact q8_1 activations through dp4a (qgemv.cuh *_ll), F32/BF16 weights f32 activations (fgemv). Two or more
-// columns are computed in tiles, with the same bits (qgemm_ll.cuh). A column's arithmetic does not depend on how many
+// Quantized matrix products take llama.cpp-exact q8_1 activations, F32/BF16 weights take f32 activations (fgemv).
+// The trunk's and draft layer's Q8_0 matrices use 32-value integer sums via INT8 tensor cores on wide passes and
+// bit-identical dp4a kernels on narrow/fused passes (qwen4exp_tc.cuh); routed experts and non-Q8_0 matrices use the
+// 8-value-sum dp4a GEMV/tiled family (qgemv.cuh *_ll, qgemm_ll.cuh). A column's arithmetic does not depend on how many
 // columns a launch or a tile (gemv_cols) carries, on prefill chunking (pf_cols), or on which tier an expert starts in.
 // The ops between the products are qwen4exp_ops.cuh, compiled with --use_fast_math to reproduce llama.cpp's arithmetic
 // (rulings PF4 / PF5; CMake sets the flag on this file only).
@@ -1820,14 +1821,18 @@ ak_status load_kernels(const Q4Engine& e, const std::set<std::pair<int, int>>& s
     collect_tc_kernels(kernels);
     for (const auto& [code, K] : shapes) {
         for (int tile = 0; tile < kTileWide; ++tile) {
-            if (const auto* t = ll_fns(code, K)) kernels.push_back((*t)[tile].kernel);
+            if (code != akd::kQtQ8_0) {
+                if (const auto* t = ll_fns(code, K)) kernels.push_back((*t)[tile].kernel);
+            }
             if (const auto* t = f_fns(code, K)) kernels.push_back((*t)[tile].kernel);
         }
     }
     // Its input has a column per stream, so up to four times as many as the pass.
     if (e.m.cfg.draft_layer) {
         const Mat& in = e.m.draft.eh_proj;
-        if (const auto* t = ll_fns(in.code, in.K)) kernels.push_back((*t)[kTileWide].kernel);
+        if (in.code != akd::kQtQ8_0) {
+            if (const auto* t = ll_fns(in.code, in.K)) kernels.push_back((*t)[kTileWide].kernel);
+        }
     }
     for (const Layer& L : e.m.layers) {
         ExpertGroup g;

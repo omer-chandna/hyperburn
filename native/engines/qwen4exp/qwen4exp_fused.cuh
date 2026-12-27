@@ -41,9 +41,9 @@ __device__ __forceinline__ void trunk_rows(const uint8_t* W, int row0, int K, co
         kTrunkRows, K, NC);
 }
 
-// ---- Hyper-connection mix, from the down_inject product on: k_hc_lo, k_gemv_ll of `up` and k_hc_pre<FUSED>. Every
-// block computes lo again, then the 4 x 32 rows of `up` that one q8_1 block of cur needs. y: rows of the down product,
-// di_rows per column; inj may be null. The up product and the q8_1 form of lo are not written.
+// ---- Hyper-connection mix, from the down_inject product on: k_hc_lo, 32-value-sum `up` (qwen4exp_tc.cuh) and
+// k_hc_pre<FUSED>. Every block computes lo again, then the 4 x 32 rows of `up` that one q8_1 block of cur needs. y:
+// rows of the down product, di_rows per column; inj may be null. The up product and the q8_1 form of lo are not written.
 // grid (kD / 32, T), kHcUpThreads threads (faster than 256 or 1024 on an RTX 4060).
 constexpr int kHcUpThreads = 512;
 
@@ -104,8 +104,8 @@ __global__ void __launch_bounds__(kHcUpThreads) k_hc_up_pre(const float* y, int 
 constexpr int kSharedInBlocks = 1 + 2 * kFf / kTrunkRows;
 constexpr int kSharedDownBlocks = kD / kTrunkRows;
 
-// The shared expert's gate logit (k_fgemv, F32), gate and up (k_gemv_ll), and k_expert_gemv_group<code, 2> of the pairs'
-// gate and up (off1: where up starts in an expert). grid kSharedInBlocks + NC * routed_blocks(code, 2, kFf),
+// The shared expert's gate logit (k_fgemv, F32), gate and up (32-value-sum Q8_0), and k_expert_gemv_group<code, 2> of
+// the pairs' gate and up (off1: where up starts in an expert). grid kSharedInBlocks + NC * routed_blocks(code, 2, kFf),
 // kFusedThreads threads.
 template <int code, int NC>
 __global__ void __launch_bounds__(kFusedThreads)
@@ -146,8 +146,8 @@ __global__ void __launch_bounds__(256)
     swiglu_expert_block(eg + at, eu + at, esq + at, esd + at / 32);
 }
 
-// The down products: k_gemv_ll of the shared expert's and k_expert_gemv_group<code, 1> of the pairs' (off: where down
-// starts in an expert). grid kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads threads.
+// The down products: 32-value-sum Q8_0 of the shared expert's and k_expert_gemv_group<code, 1> of the pairs' (off:
+// where down starts in an expert). grid kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads threads.
 template <int code, int NC>
 __global__ void __launch_bounds__(kFusedThreads)
     k_experts_down(const uint8_t* sh_down, const int8_t* swq, const float* swd, float* sh, const uint8_t* const* ptrs,
