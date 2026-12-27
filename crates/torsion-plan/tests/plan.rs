@@ -55,6 +55,7 @@ fn q4_layout() -> ModelLayout {
     ModelLayout {
         dense_vram_bytes: 2_560_365_056,
         n_moe_layers: 40,
+        n_draft_layers: 0,
         n_experts: 256,
         expert_bytes,
         table_bytes: 11_869_892_608,
@@ -344,6 +345,28 @@ fn too_small_vram_does_not_fit() {
     ));
 }
 
+/// The engine keeps draft experts that are larger than any of the trunk's out of the VRAM cache (Q6_K has such), so
+/// they ask for no room there.
+#[test]
+fn large_draft_experts_need_no_room_in_the_cache() {
+    let trunk = q4_layout();
+    let engine = 4 * GB + 65_536 * trunk.kv_bytes_per_token;
+    let with_draft_layer = |bytes: u64| {
+        let mut l = q4_layout();
+        l.n_moe_layers += 1;
+        l.n_draft_layers = 1;
+        l.expert_bytes.push(bytes);
+        l
+    };
+    let largest = trunk.expert_bytes[39];
+    // Just enough for the trunk's largest layer at the context asked for.
+    let gpu = hw(engine + 256 * MIB + largest, None, 20 * GB);
+    for bytes in [largest / 2, largest, 2 * largest] {
+        let p = plan(&gpu, &with_draft_layer(bytes), engine, &req(65_536)).unwrap();
+        assert_eq!((p.ctx, p.vram_expert_bytes), (65_536, largest), "{bytes}");
+    }
+}
+
 #[test]
 fn context_falls_back_to_power_of_two() {
     let l = q4_layout();
@@ -485,6 +508,7 @@ fn layout_from_gguf_counts_the_draft_layer() {
             .expect("a model with experts");
         let (layers, extra) = (3 + extra, u64::from(extra));
         assert_eq!(l.n_moe_layers, layers);
+        assert_eq!(u64::from(l.n_draft_layers), extra);
         assert_eq!(l.n_experts, 8);
         assert_eq!(l.expert_bytes, vec![one; layers as usize]);
         // Tables: token_embd (10 rows) + the n-gram table (100 rows) of one block each.

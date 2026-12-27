@@ -79,6 +79,8 @@ pub struct ModelLayout {
     /// Layers with routed experts that the engine loads: the trunk and, behind it, the draft (MTP) layer if the
     /// file has one.
     pub n_moe_layers: u32,
+    /// How many of them, the last ones, are draft layers: 0 or 1.
+    pub n_draft_layers: u32,
     pub n_experts: u32,
     /// Per layer: bytes of all `n_experts` experts (gate + up + down). Every expert of a layer has
     /// the same size.
@@ -93,6 +95,20 @@ pub struct ModelLayout {
 }
 
 impl ModelLayout {
+    /// Bytes of the largest layer whose experts the engine caches in VRAM. A slot of its cache holds the trunk's
+    /// largest expert: a draft layer with larger ones stays out, and one with smaller ones changes nothing.
+    fn largest_cached_layer(&self) -> u64 {
+        let trunk = self
+            .expert_bytes
+            .len()
+            .saturating_sub(self.n_draft_layers as usize);
+        self.expert_bytes[..trunk]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Reads the layout from the tensor table. `None` for a model without routed experts.
     ///
     /// Routed experts are `blk.N.ffn_{gate,up,down}_exps.weight` with the expert count as the third
@@ -227,6 +243,7 @@ impl ModelLayout {
         Ok(Some(Self {
             dense_vram_bytes: dense,
             n_moe_layers: layers,
+            n_draft_layers: layers - trunk,
             n_experts: n_experts as u32,
             expert_bytes,
             table_bytes: table,
@@ -392,7 +409,7 @@ pub fn plan(
             layout.n_experts
         )));
     }
-    let min_cache = layout.expert_bytes.iter().copied().max().unwrap_or(0);
+    let min_cache = layout.largest_cached_layer();
     let engine_at =
         |ctx: u32| engine_vram.saturating_sub(u64::from(req.ctx - ctx) * layout.kv_bytes_per_token);
     let needed_at = |ctx: u32| {
