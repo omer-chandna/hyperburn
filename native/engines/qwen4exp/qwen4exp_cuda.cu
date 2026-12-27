@@ -49,6 +49,7 @@
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_serve.cuh"
 #include "qwen4exp_state.cuh"
+#include "qwen4exp_tc.cuh"
 #include "qwen4exp_wide.cuh"
 
 #include "cpu/expert_pool.h"
@@ -610,6 +611,21 @@ ak_status check_tile(Tile tile, const Mat& m, int ncols) {
 }
 
 ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* xd, float* y, int ystride, int ncols) {
+    if (m.code == akd::kQtQ8_0) {
+        if (m.K % 256 != 0) {
+            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: Q8_0 matrix rows of %d not a multiple of 256",
+                                m.K);
+        }
+        if (e.gemv_nc < 4) {
+            k_gemv_s32<1><<<dim3((m.rows + 3) / 4, ncols), 128, 0, e.stream>>>(m.w, xq, xd, y, ystride, m.rows, m.K,
+                                                                               ncols);
+            return AK_OK;
+        }
+        if (!launch_q8_0_s32(m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream)) {
+            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no Q8_0 tensor-core GEMV for rows of %d", m.K);
+        }
+        return AK_OK;
+    }
     const TileFns<LlFn>* t = ll_fns(m.code, m.K);
     if (!t) {
         return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d, rows of %d", m.code,
@@ -671,9 +687,14 @@ void hc_mix_launch(const Bufs& b, const float* R, const Mat& norm, const Mat& up
                                                             T);
 }
 
+void hc_mix_tc_launch(const Bufs& b, const float* R, const Mat& norm, const Mat& up, int T, cudaStream_t s) {
+    k_hc_mix_tc<<<hc_mix_tc_grid(T), kHcMixTcThreads, 0, s>>>(R, b.inv, fp(norm), up.w, b.loq, b.lod, b.cur, b.cq, b.cd,
+                                                              T);
+}
+
 HcMixFn hc_mix_fn(int code) {
     switch (code) {
-        case akd::kQtQ8_0: return hc_mix_launch<akd::kQtQ8_0>;
+        case akd::kQtQ8_0: return hc_mix_tc_launch;
         case akd::kQtQ4_K: return hc_mix_launch<akd::kQtQ4_K>;
         case akd::kQtQ5_K: return hc_mix_launch<akd::kQtQ5_K>;
         case akd::kQtQ6_K: return hc_mix_launch<akd::kQtQ6_K>;
@@ -1796,6 +1817,7 @@ ak_status load_kernels(const Q4Engine& e, const std::set<std::pair<int, int>>& s
         // Output
         kernel_of(k_argmax), kernel_of(k_argmax_final),
     };
+    collect_tc_kernels(kernels);
     for (const auto& [code, K] : shapes) {
         for (int tile = 0; tile < kTileWide; ++tile) {
             if (const auto* t = ll_fns(code, K)) kernels.push_back((*t)[tile].kernel);

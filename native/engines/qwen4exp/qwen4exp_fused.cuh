@@ -14,6 +14,7 @@
 #include <cstdint>
 
 #include "qwen4exp_ops.cuh"
+#include "qwen4exp_tc.cuh"
 
 namespace q4x {
 
@@ -31,11 +32,11 @@ __host__ __device__ constexpr int routed_blocks(int code, int n_mats, int rows) 
 namespace {
 
 // One block's rows, from row0 on, of the trunk matrix W (rows of K values, their number a multiple of kTrunkRows) times
-// NC q8_1 columns xq, xd: y[c * ystride + 0..kTrunkRows).
+// NC q8_1 columns xq, xd: y[c * ystride + 0..kTrunkRows), with 32-value sums (qwen4exp_tc.cuh).
 template <int NC>
 __device__ __forceinline__ void trunk_rows(const uint8_t* W, int row0, int K, const int8_t* xq, const float* xd,
                                            float* y, int ystride) {
-    akd::qgemv_ll_rows_mc<kTrunkCode, NC>(
+    qgemv_q8_0_s32_rows_mc<NC>(
         W + static_cast<size_t>(row0) * akd::qt_bytes(kTrunkCode, static_cast<size_t>(K)), xq, xd, y, ystride,
         kTrunkRows, K, NC);
 }
@@ -59,12 +60,30 @@ __global__ void __launch_bounds__(kHcUpThreads) k_hc_up_pre(const float* y, int 
     if (inj && blockIdx.x == 0 && threadIdx.x < kHc) inj[c * kHc + threadIdx.x] = hc_inject(yc, threadIdx.x);
     __syncthreads();
     const int i0 = blockIdx.x * 32;
+    // 512 threads = 128 four-lane groups: all 4 streams x 32 rows computed in one pass with 32-value sums.
+    const int grp = threadIdx.x >> 2;
+    const int t = threadIdx.x & 3;
+    const int s = grp >> 5;
+    const int row = grp & 31;
+    const uint8_t* wrow =
+        up + static_cast<size_t>(s * kD + i0 + row) * akd::qt_bytes(kTrunkCode, static_cast<size_t>(kLow));
+    float acc = 0.f;
 #pragma unroll
-    for (int s = 0; s < kHc; ++s) {
-        const size_t row0 = s * kD + i0;
-        akd::qgemv_ll_rows_mc<kTrunkCode, 1>(up + row0 * akd::qt_bytes(kTrunkCode, static_cast<size_t>(kLow)), loq,
-                                             lod, g[s], 0, 32, kLow, 1);
+    for (int b = 0; b < kLow / 32; b += 2) {
+#pragma unroll
+        for (int o = 0; o < 2; ++o) {
+            const int bi = b + o;
+            const TcQ8Row w = tc_load_row(wrow + static_cast<size_t>(bi) * 34, t, o);
+            const int2 x = *reinterpret_cast<const int2*>(loq + bi * 32 + 8 * t);
+            int sum = __dp4a(w.w0, x.x, 0);
+            sum = __dp4a(w.w1, x.y, sum);
+            sum += __shfl_xor_sync(0xffffffff, sum, 2);
+            sum += __shfl_xor_sync(0xffffffff, sum, 1);
+            if (t == 0) acc = __fmaf_rn(__fmul_rn(w.d, lod[bi]), akd::qg_unbias(sum + akd::kQgBiasBits), acc);
+        }
     }
+    if (t == 0) g[s][row] = acc;
+    __syncthreads();
     if (threadIdx.x >= 32) return;
     const int lane = threadIdx.x;
     const float* xnc = xn + c * kDH;

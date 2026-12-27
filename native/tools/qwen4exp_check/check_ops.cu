@@ -21,6 +21,7 @@
 #include "qwen4exp_lookahead.cuh"
 #include "qwen4exp_mtp.cuh"
 #include "qwen4exp_ops.cuh"
+#include "qwen4exp_tc.cuh"
 #include "qwen4exp_ref.h"
 #include "quant_ref.h"
 
@@ -923,8 +924,7 @@ static void check_fused_hc(std::mt19937& rng) {
             int8_t* loq = m.n<int8_t>(static_cast<size_t>(T) * kLow);
             float *lod = m.n<float>(static_cast<size_t>(T) * kLow / 32), *g = m.n<float>(static_cast<size_t>(T) * kDH);
             k_hc_lo<<<T, 256>>>(y, di_rows, loq, lod, head ? nullptr : a.inj);
-            k_gemv_ll<kTrunkCode, 1><<<dim3((kDH + kTrunkRows - 1) / kTrunkRows, T), 128>>>(up, loq, lod, g, kDH, kDH,
-                                                                                            kLow, T);
+            k_gemv_s32<1><<<dim3((kDH + kTrunkRows - 1) / kTrunkRows, T), 128>>>(up, loq, lod, g, kDH, kDH, kLow, T);
             if (head) {
                 k_hc_pre<false><<<dim3(kD / 256, T), 256>>>(xn, g, a.cur, a.cq, a.cd);
                 k_hc_up_pre<false><<<dim3(kD / 32, T), kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr);
@@ -1275,10 +1275,10 @@ static void check_fused_experts_nc(const char* name, std::mt19937& rng) {
     }
     const Out &a = o[0], &b = o[1];
     k_fgemv<akd::kQtF32, 1><<<dim3(1, NC), 128>>>(W_inp, cur, a.sg, 1, 1, kD, NC);
-    k_gemv_ll<kTrunkCode, 1><<<dim3(kFf / kTrunkRows, NC), 128>>>(W_gate, cq, cd, a.gs, kFf, kFf, kD, NC);
-    k_gemv_ll<kTrunkCode, 1><<<dim3(kFf / kTrunkRows, NC), 128>>>(W_up, cq, cd, a.us, kFf, kFf, kD, NC);
+    k_gemv_s32<1><<<dim3(kFf / kTrunkRows, NC), 128>>>(W_gate, cq, cd, a.gs, kFf, kFf, kD, NC);
+    k_gemv_s32<1><<<dim3(kFf / kTrunkRows, NC), 128>>>(W_up, cq, cd, a.us, kFf, kFf, kD, NC);
     k_swiglu<<<dim3(kFf / 256, NC), 256>>>(a.gs, a.us, a.swq, a.swd, kFf);
-    k_gemv_ll<kTrunkCode, 1><<<dim3(kD / kTrunkRows, NC), 128>>>(W_down, a.swq, a.swd, a.sh, kD, kD, kFf, NC);
+    k_gemv_s32<1><<<dim3(kD / kTrunkRows, NC), 128>>>(W_down, a.swq, a.swd, a.sh, kD, kD, kFf, NC);
     k_expert_gemv_group<code, 2><<<expert_group_grid(code, 2, kFf, pairs), kExpertGroupThreads>>>(
         dptrs, 0, up_at, kNUsed, cq, cd, a.eg, a.eu, kFf, kD);
     k_swiglu_expert_group<<<dim3(kFf / 256, pairs), 256>>>(dptrs, a.eg, a.eu, a.esq, a.esd);
@@ -2147,6 +2147,191 @@ static void check_draft_keys(std::mt19937& rng) {
     for (__half* p : cache) CK(cudaFree(p));
 }
 
+// Tensor-core Q8_0 trunk products (qwen4exp_tc.cuh) against akd::ref::qgemv_q8_0_s32_dot, bitwise: every trunk and
+// draft-layer Q8_0 shape, widths 1..1024, random and extreme scales/activations, plus k_hc_mix_tc.
+static void check_tc_q8_0(std::mt19937& rng) {
+    using namespace q4x;
+    const float edges[] = {0.f, std::ldexp(1.f, -24), std::ldexp(3.f, -24), std::ldexp(1023.f, -24), 65504.f};
+    const auto make_acts = [&](int K, int max_cols, bool extreme, std::vector<int8_t>& xq, std::vector<float>& xd) {
+        const size_t n = static_cast<size_t>(max_cols) * K;
+        xq.resize(n);
+        xd.resize(n / 32);
+        for (size_t i = 0; i < n; i += 32) {
+            if (!extreme) {
+                for (size_t j = 0; j < 32; ++j) xq[i + j] = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+                xd[i / 32] = std::ldexp(1.f + static_cast<float>(rng() % 1024) / 1024.f,
+                                        -8 + static_cast<int>(rng() % 6));
+            } else {
+                const bool zero = rng() % 16 == 0;
+                const int kind = static_cast<int>(rng() % 4);
+                for (size_t j = 0; j < 32; ++j) {
+                    int8_t v = kind == 0 ? int8_t{127} : kind == 1 ? int8_t{-128} : ((j & 1) ? int8_t{127} : int8_t{-128});
+                    xq[i + j] = zero ? int8_t{0} : v;
+                }
+                xd[i / 32] = zero ? 0.f : edges[rng() % 5];
+            }
+        }
+    };
+    const auto make_weights = [&](int rows, int K, bool extreme) {
+        std::vector<uint8_t> w = random_quant(akd::kQtQ8_0, rows, K, rng);
+        if (!extreme) return w;
+        const size_t nb = static_cast<size_t>(rows) * (K / 32);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* blk = w.data() + b * 34;
+            const __half h = __float2half(edges[rng() % 5]);
+            std::memcpy(blk, &h, 2);
+            const int kind = static_cast<int>(rng() % 3);
+            for (int j = 0; j < 32; ++j) {
+                blk[2 + j] = static_cast<uint8_t>(kind == 0 ? int8_t{127} : kind == 1 ? int8_t{-128}
+                                                                                      : ((j & 1) ? int8_t{-128} : int8_t{127}));
+            }
+        }
+        return w;
+    };
+
+    struct Shape {
+        int rows, K;
+    };
+    const Shape shapes[] = {
+        {64, 2048},   {256, 8192},  {260, 8192},  {512, 2048}, {2048, 512},
+        {2048, 4096}, {8192, 256},  {8192, 2048}, {12288, 2048},
+    };
+    const int widths[] = {1024, 1000, 17, 16, 12, 8, 7, 6, 4, 3, 2, 1};
+
+    // First verify narrow k_gemv_s32 and both wide tensor-core kernels directly against the CPU scalar reference on all
+    // 5 K values (with non-multiple-of-32/128 rows = 37 and 260), both random and extreme.
+    for (const bool extreme : {false, true}) {
+        for (const int K : {256, 512, 2048, 4096, 8192}) {
+            const int rows = K == 8192 ? 260 : 37;
+            const int ncols = 17;
+            Pool m;
+            const std::vector<uint8_t> hw = make_weights(rows, K, extreme);
+            std::vector<int8_t> hxq;
+            std::vector<float> hxd;
+            make_acts(K, ncols, extreme, hxq, hxd);
+            const size_t rb = static_cast<size_t>(K / 32) * 34;
+            std::vector<float> want(static_cast<size_t>(ncols) * rows);
+            for (int c = 0; c < ncols; ++c) {
+                for (int r = 0; r < rows; ++r) {
+                    want[static_cast<size_t>(c) * rows + r] = akd::ref::qgemv_q8_0_s32_dot(
+                        hw.data() + static_cast<size_t>(r) * rb, hxq.data() + static_cast<size_t>(c) * K,
+                        hxd.data() + static_cast<size_t>(c) * (K / 32), K);
+                }
+            }
+            const uint8_t* dw = m.to(hw);
+            const int8_t* dxq = m.to(hxq);
+            const float* dxd = m.to(hxd);
+            float* dy = m.n<float>(want.size());
+            const std::string tag =
+                std::string(extreme ? "tc Q8_0 extreme " : "tc Q8_0 ") + std::to_string(rows) + "x" + std::to_string(K);
+            for (const int w : {1, 2, 3, 4, 6, 7, 8, 12, 16, 17}) {
+                CK(cudaMemset(dy, 0xff, want.size() * sizeof(float)));
+                if (!launch_q8_0_s32(dw, dxq, dxd, dy, rows, rows, K, w, nullptr)) ++g_bad;
+                CK(cudaGetLastError());
+                expect_bits(tag + " dispatch T=" + std::to_string(w),
+                            reinterpret_cast<const uint32_t*>(to_host(dy, static_cast<size_t>(w) * rows).data()),
+                            reinterpret_cast<const uint32_t*>(want.data()), static_cast<size_t>(w) * rows);
+            }
+            // Force both wide tensor-core kernels (1M and 2M) at T=17 to verify tail clamping against scalar ref.
+            CK(cudaMemset(dy, 0xff, want.size() * sizeof(float)));
+            switch (K) {
+                case 256: tc_launch_cfg<256, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 512: tc_launch_cfg<512, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 2048: tc_launch_cfg<2048, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 4096: tc_launch_cfg<4096, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 8192: tc_launch_cfg<8192, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+            }
+            CK(cudaGetLastError());
+            expect_bits(tag + " wide-1m T=17",
+                        reinterpret_cast<const uint32_t*>(to_host(dy, want.size()).data()),
+                        reinterpret_cast<const uint32_t*>(want.data()), want.size());
+            CK(cudaMemset(dy, 0xff, want.size() * sizeof(float)));
+            switch (K) {
+                case 256: tc2m_launch_cfg<256, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 512: tc2m_launch_cfg<512, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 2048: tc2m_launch_cfg<2048, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 4096: tc2m_launch_cfg<4096, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 8192: tc2m_launch_cfg<8192, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+            }
+            CK(cudaGetLastError());
+            expect_bits(tag + " wide-2m T=17",
+                        reinterpret_cast<const uint32_t*>(to_host(dy, want.size()).data()),
+                        reinterpret_cast<const uint32_t*>(want.data()), want.size());
+        }
+    }
+
+    // Full trunk & draft-layer shapes across all widths 1..1024: k_gemv_s32<1> (already proved bit-equal to scalar ref)
+    // vs launch_q8_0_s32 on every element, with sentinel column past ncols untouched.
+    unsigned int* diff_count = dev_n<unsigned int>(1);
+    for (const Shape& sh : shapes) {
+        Pool m;
+        const std::vector<uint8_t> hw = make_weights(sh.rows, sh.K, false);
+        std::vector<int8_t> hxq;
+        std::vector<float> hxd;
+        make_acts(sh.K, 1024, false, hxq, hxd);
+        const uint8_t* dw = m.to(hw);
+        const int8_t* dxq = m.to(hxq);
+        const float* dxd = m.to(hxd);
+        const size_t ny = static_cast<size_t>(1025) * sh.rows;
+        float *want = m.n<float>(ny), *got = m.n<float>(ny);
+        k_gemv_s32<1><<<dim3((sh.rows + 3) / 4, 1024), 128>>>(dw, dxq, dxd, want, sh.rows, sh.rows, sh.K, 1024);
+        CK(cudaGetLastError());
+        uint64_t bad = 0;
+        size_t total = 0;
+        for (const int T : widths) {
+            const size_t n = static_cast<size_t>(T) * sh.rows;
+            CK(cudaMemset(got, 0x5a, (n + sh.rows) * sizeof(float)));
+            CK(cudaMemset(want + n, 0x5a, sh.rows * sizeof(float)));
+            if (!launch_q8_0_s32(dw, dxq, dxd, got, sh.rows, sh.rows, sh.K, T, nullptr)) ++g_bad;
+            CK(cudaMemset(diff_count, 0, sizeof(unsigned int)));
+            const size_t check_n = n + sh.rows;
+            k_count_diff<<<static_cast<unsigned>((check_n + 255) / 256), 256>>>(
+                reinterpret_cast<const uint32_t*>(got), reinterpret_cast<const uint32_t*>(want), check_n, diff_count);
+            CK(cudaGetLastError());
+            bad += to_host(diff_count, 1)[0];
+            total += check_n;
+        }
+        const std::string label = "tc Q8_0 shape " + std::to_string(sh.rows) + "x" + std::to_string(sh.K);
+        std::printf("%-52s %zu values, bitwise: %llu mismatches%s\n", label.c_str(), total,
+                    static_cast<unsigned long long>(bad), bad ? "  FAILED" : "");
+        if (bad) ++g_bad;
+    }
+    CK(cudaFree(diff_count));
+
+    // k_hc_mix_tc against k_gemv_s32<1> + k_hc_pre<true>, bitwise across widths 1..1024 (sentinel column untouched).
+    const float eps = 1e-6f;
+    for (const int T : {1, 2, 7, 16, 17, 1000, 1024}) {
+        Pool m;
+        const size_t cols = T + 1, n = cols * kDH;
+        std::vector<float> residual = randn(n, rng, 2.f);
+        const float* o = m.to(randn(static_cast<size_t>(T) * kD, rng));
+        const float* inj = m.to(randn(static_cast<size_t>(T) * kHc, rng, 2.f));
+        const float* gamma = m.to(randn(kDH, rng, 0.2f, 1.f));
+        const uint8_t* up = m.to(random_quant(akd::kQtQ8_0, kDH, kLow, rng));
+        int8_t* loq = m.n<int8_t>(static_cast<size_t>(T) * kLow);
+        float* lod = m.n<float>(static_cast<size_t>(T) * kLow / 32);
+        const float* lo = m.to(randn(static_cast<size_t>(T) * kLow, rng));
+        k_quant<<<T, 256>>>(lo, loq, lod, static_cast<size_t>(T) * kLow);
+        float *Ra = m.to(residual), *Rb = m.to(residual), *xn = m.n<float>(n), *inv = m.n<float>(cols * kHc),
+              *g = m.n<float>(n), *ca = m.n<float>(cols * kD), *cb = m.n<float>(cols * kD),
+              *da = m.n<float>(cols * kD / 32), *db = m.n<float>(cols * kD / 32);
+        int8_t *qa = m.n<int8_t>(cols * kD), *qb = m.n<int8_t>(cols * kD);
+        int8_t* xq_tmp = m.n<int8_t>(n);
+        float* xd_tmp = m.n<float>(n / 32);
+        k_hc_post<<<dim3(kDH / 256, T), 256>>>(Ra, o, inj);
+        k_hc_norm<<<dim3(kHc, T), 256>>>(Ra, gamma, xn, xq_tmp, xd_tmp, eps);
+        k_hc_add_norm<true><<<dim3(kHc, T), 256>>>(Rb, o, inj, gamma, inv, xq_tmp, xd_tmp, eps);
+        k_gemv_s32<1><<<dim3(kDH / 4, T), 128>>>(up, loq, lod, g, kDH, kDH, kLow, T);
+        k_hc_pre<true><<<dim3(kD / 256, T), 256>>>(xn, g, ca, qa, da);
+        k_hc_mix_tc<<<hc_mix_tc_grid(T), kHcMixTcThreads>>>(Rb, inv, gamma, up, loq, lod, cb, qb, db, T);
+        CK(cudaGetLastError());
+        const std::string at = " T " + std::to_string(T);
+        expect_same("hc_mix_tc" + at, cb, ca, cols * kD);
+        expect_same("hc_mix_tc q8_1 values" + at, qb, qa, cols * kD);
+        expect_same("hc_mix_tc q8_1 scales" + at, db, da, cols * kD / 32);
+    }
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -2184,6 +2369,7 @@ int main() {
     check_fused_experts<akd::kQtQ6_K>("Q6_K", rng);
     check_fused_experts<akd::kQtIQ4_XS>("IQ4_XS", rng);
     check_gemms(rng);
+    check_tc_q8_0(rng);
     check_rounds(rng);
     check_draft_input<akd::kQtQ5_K>("Q5_K", rng);
     check_draft_input<akd::kQtQ6_K>("Q6_K", rng);

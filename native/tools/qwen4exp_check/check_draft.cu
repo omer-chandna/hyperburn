@@ -10,9 +10,10 @@
 // bits of a float.
 //
 // Unless such a bit decides how a value is rounded to 8 bits, which happens in one draft of several and moves the
-// logits by 1e-2. The reference therefore notes which values are that close to the middle between two steps, a few
-// dozen in a draft. If a draft differs, it must agree with just one of these rounded the other way. No mistake can be
-// undone like that.
+// logits by 1e-2. The reference therefore notes which distinct 32-value blocks have a value that close to the middle
+// between two steps, about a dozen in a draft (a vector the GPU quantizes once, such as emb across streams or cur
+// across projections, counts as one tie). If a draft differs, it must agree with one or two of these rounded the other
+// way. No mistake can be undone like that.
 //
 // An error is the root mean square of the differences over that of the values. None of this can tell whether the output
 // mixer is the fused kind or the other (§3.2), which differ in the last bits only. So its output must equal, bit by bit,
@@ -99,9 +100,10 @@ struct FileWeights : R::DraftWeights {
     const std::vector<float>& rcp;
     int draft_rows;
     mutable std::map<std::string, std::vector<uint8_t>> data;
-    // Values close to a tie since `ties` was set to 0; number `flip` of them is rounded the other way.
-    mutable int ties = 0;
-    int flip = -1;
+    // Distinct 32-value blocks + lane close to a tie since `seen_ties` was cleared; indices `flip1`/`flip2` are rounded
+    // the other way everywhere that exact vector is quantized (the GPU quantizes emb and cur once and reuses them).
+    mutable std::vector<std::array<uint32_t, 33>> seen_ties;
+    int flip1 = -1, flip2 = -1;
     mutable std::string flipped;
 
     FileWeights(const Header& header, Files& f, int n, const std::vector<float>& r, int rows)
@@ -130,10 +132,29 @@ struct FileWeights : R::DraftWeights {
             for (int i = b; i < b + 32; ++i) largest = std::fmax(largest, std::fabs(x[i]));
             for (int i = b; i < b + 32 && largest > 0.f; ++i) {
                 const double steps = x[i] * 127.0 / largest, below = std::floor(steps);
-                if (std::fabs(steps - below - 0.5) > kTie || ties++ != flip) continue;
+                if (std::fabs(steps - below - 0.5) > kTie) continue;
+                std::array<uint32_t, 33> key{};
+                std::memcpy(key.data(), x + b, 32 * sizeof(uint32_t));
+                key[32] = static_cast<uint32_t>(i - b);
+                int id = -1;
+                for (size_t k = 0; k < seen_ties.size(); ++k) {
+                    if (seen_ties[k] == key) {
+                        id = static_cast<int>(k);
+                        break;
+                    }
+                }
+                const bool fresh = id < 0;
+                if (fresh) {
+                    id = static_cast<int>(seen_ties.size());
+                    seen_ties.push_back(key);
+                }
+                if (id != flip1 && id != flip2) continue;
                 const int other = static_cast<int>(2 * below + 1) - q[i];
-                flipped = std::to_string(steps) + " taken for " + std::to_string(other) + ", not " +
-                          std::to_string(q[i]);
+                if (fresh) {
+                    if (!flipped.empty()) flipped += "; ";
+                    flipped += std::to_string(steps) + " taken for " + std::to_string(other) + ", not " +
+                               std::to_string(q[i]);
+                }
                 q[i] = static_cast<int8_t>(other);
             }
         }
@@ -153,9 +174,11 @@ struct FileWeights : R::DraftWeights {
             akd::ref::quantize_q8_1_ll(x, q.data(), d.data(), K, rcp.data());
             flip_tie(x, q.data(), K);
         }
+        const bool s32 = t.dims.size() < 3 && code == akd::kQtQ8_0;
         const auto part = [&](int from, int to) {
             for (int r = from; r < to; ++r) {
                 y[r] = floats ? akd::ref::fgemv_dot(code, w + r * row, x, K)
+                       : s32  ? akd::ref::qgemv_q8_0_s32_dot(w + r * row, q.data(), d.data(), K)
                               : akd::ref::qgemv_ll_dot(code, w + r * row, q.data(), d.data(), K);
             }
         };
@@ -303,24 +326,32 @@ int main(int argc, char** argv) {
         for (int i = 0; i < kDrafts; ++i) {
             const std::string name = "draft " + std::to_string(i + 1) + ", ";
             const size_t pos = static_cast<size_t>(n + i), blocks = pos / kIdxPool;
-            const auto agrees = [&](int flip) {
+            const auto agrees = [&](int f1, int f2 = -1) {
                 cache.k.assign(kc.begin(), kc.begin() + pos * kKv);
                 cache.v.assign(vc.begin(), vc.begin() + pos * kKv);
                 cache.idx_raw.assign(raw.begin(), raw.begin() + pos * kIdxHd);
                 cache.idx_pooled.assign(pooled.begin(), pooled.begin() + blocks * kIdxHd);
-                w.ties = 0;
-                w.flip = flip;
+                w.seen_ties.clear();
+                w.flipped.clear();
+                w.flip1 = f1;
+                w.flip2 = f2;
                 step(i == 0 ? first : drafts[i - 1], i == 0 ? &h[(pos - 1) * kDH] : made[i - 1].h_next.data(), true);
                 return error_of(made[i].h_next.data(), after.data(), kDH) <= kDraftTolerance &&
                        error_of(made[i].logits.data(), want.data(), rows) <= kDraftTolerance;
             };
             if (!agrees(-1)) {
-                const int ties = w.ties;
-                int flip = 0;
-                while (flip < ties && !agrees(flip)) ++flip;
-                if (flip == ties) agrees(-1);  // for the errors below
+                const int ties = static_cast<int>(w.seen_ties.size());
+                bool ok = false;
+                for (int f1 = 0; f1 < ties && !ok; ++f1) ok = agrees(f1);
+                for (int f1 = 0; f1 < ties && !ok; ++f1) {
+                    agrees(f1);
+                    if (error_of(&kc[pos * kKv], &cache.k[pos * kKv], kKv) > kDraftTolerance) continue;
+                    const int ties2 = static_cast<int>(w.seen_ties.size());
+                    for (int f2 = f1 + 1; f2 < ties2 && !ok; ++f2) ok = agrees(f1, f2);
+                }
+                if (!ok) agrees(-1);  // for the errors below
                 std::printf("%s%d values close to a tie, %s\n", name.c_str(), ties,
-                            flip == ties ? "none decides" : w.flipped.c_str());
+                            ok ? w.flipped.c_str() : "none decides");
             }
             compare(name + "logits", made[i].logits.data(), want.data(), rows, kDraftTolerance);
             compare(name + "residual", made[i].h_next.data(), after.data(), kDH, kDraftTolerance);

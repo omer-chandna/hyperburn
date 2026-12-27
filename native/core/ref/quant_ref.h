@@ -31,6 +31,10 @@ float div_approx_ftz(float a, float b, const float* rcp_mant);
 // activations xq[K], xd[K / 32].
 float qgemv_ll_dot(int code, const uint8_t* row, const int8_t* xq, const float* xd, int K);
 
+// One output of qwen4exp's trunk Q8_0 products (qwen4exp_tc.cuh): exact 32-value integer dot per Q8_0 block,
+// accumulated sequentially over blocks b = 0 .. K/32 - 1 via std::fma(h2f(blk) * xd[b], float(sumi), acc).
+float qgemv_q8_0_s32_dot(const uint8_t* row, const int8_t* xq, const float* xd, int K);
+
 // One output of fgemv_rows_mc: row . x for code kQtBF16 or kQtF32, f32 activations.
 float fgemv_dot(int code, const uint8_t* row, const float* x, int K);
 
