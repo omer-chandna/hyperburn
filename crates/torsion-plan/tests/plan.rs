@@ -2,8 +2,8 @@ use torsion_gguf::testutil::GgufBuilder;
 use torsion_gguf::{GgmlType, GgufModel, Value};
 use torsion_hw::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, RamInfo};
 use torsion_plan::{
-    HOST_RUNTIME_BYTES, ModelLayout, Plan, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM,
-    pinned_ram_cap, plan,
+    HOST_RUNTIME_BYTES, ModelLayout, Plan, PlanError, PlanRequest, SNAPSHOT_SLOT_BYTES, TIER_FILE,
+    TIER_RAM, TIER_VRAM, pinned_ram_cap, plan,
 };
 
 const GB: u64 = 1_000_000_000;
@@ -81,6 +81,7 @@ fn req(ctx: u32) -> PlanRequest {
         ram_budget: None,
         ram_safety: 2 * GB,
         vram_reserve: 256 * MIB,
+        snapshot_slots: 0,
         expert_uses: None,
     }
 }
@@ -145,6 +146,28 @@ fn ordinary_memory_takes_what_may_not_be_pinned() {
     let p = plan(&hw, &l, 4 * GB, &r).unwrap();
     assert_split(&p, &l, pin_cap, 6 * GB);
     assert_eq!(p.ram_pageable_bytes, 0);
+}
+
+/// Snapshot slots are pinned: they come out of the RAM tier, and out of its pinned part first.
+#[test]
+fn snapshot_slots_are_counted() {
+    let l = q4_layout();
+    let hw = author_hw(20 * GB);
+    let mut r = req(32768);
+    r.snapshot_slots = 8;
+    let slots = 8 * SNAPSHOT_SLOT_BYTES;
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES + slots;
+    let pin_cap = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes - slots;
+    let p = plan(&hw, &l, 4 * GB, &r).unwrap();
+    assert_split(&p, &l, pin_cap, 18 * GB - own);
+    // An explicit budget is the experts' alone, but less of it can be pinned.
+    r.ram_budget = Some(17 * GB);
+    let p = plan(&hw, &l, 4 * GB, &r).unwrap();
+    assert_split(&p, &l, pin_cap, 17 * GB);
+    // No RAM for all of them: no tier, and no wrap-around.
+    r.ram_budget = None;
+    let p = plan(&author_hw(3 * GB), &l, 4 * GB, &r).unwrap();
+    assert_eq!(p.ram_bytes(), 0);
 }
 
 /// With little free RAM the whole tier stays within it, less the margin, and can all be pinned.

@@ -245,6 +245,7 @@ __global__ void __launch_bounds__(256) k_hc_post(float* R, const float* o, const
 // `save` the T columns go into the state at once, and nothing may be due.
 
 // ---- Gated DeltaNet (facts §3.7).
+constexpr int kLinearState = 3 * kConvC + kHv * kDk * kDk;  // floats: the conv's history, then the delta rule's state
 constexpr int kGdnSaved = kConvC + 2 * kHv;  // floats that a column saves: the conv's input, then beta and alpha
 // Causal conv (ssm-conv.cu: sumf = 0; sumf += x[j] * w[j] oldest first -> an FMA chain from 0; sumf += 0 (no bias);
 // silu) over the `due` columns of saved [due][kGdnSaved] and T columns of `in`: out [due + T][C]; state [3][C] oldest

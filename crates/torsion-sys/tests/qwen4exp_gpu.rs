@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "cuda")]
 use torsion_sys::engine::{
-    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, RoundOut, Status,
+    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, RoundOut, Snap, Status,
 };
 #[cfg(feature = "cuda")]
 use torsion_sys::io::{
@@ -44,6 +44,10 @@ use torsion_sys::plugin::CudaPlugin;
 /// Bytes of the model's largest expert.
 #[cfg(feature = "cuda")]
 const LARGEST_EXPERT: u64 = 2_301_952;
+
+/// Bytes of a snapshot slot: the state of 30 linear layers and the history of the n-gram convolution.
+#[cfg(feature = "cuda")]
+const SLOT_BYTES: u64 = 30 * 4 * (3 * 8192 + 32 * 128 * 128) + 4 * 9 * 8192;
 
 /// Context for unit tests that do not test 32K placement.
 #[cfg(feature = "cuda")]
@@ -140,6 +144,14 @@ fn create(desc: &EngineDesc, max_seq: usize, overrides: &[(&str, i32)]) -> Nativ
     create_with_placement(desc, max_seq, overrides, &placement)
 }
 
+/// The snapshot slots an engine with these settings makes if there is RAM for them.
+#[cfg(feature = "cuda")]
+fn snapshot_slots(desc: &EngineDesc, overrides: &[(&str, i32)]) -> usize {
+    let all = desc.tunables();
+    let i = all.iter().position(|t| t.name == "snapshot_slots");
+    tunables(desc, overrides)[i.expect("the tunable snapshot_slots")] as usize
+}
+
 /// Builds a planner placement for Qwen4 35B-A3B on this machine, with optional RAM-budget override.
 #[cfg(feature = "cuda")]
 fn planned_placement(
@@ -167,6 +179,7 @@ fn planned_placement(
     let hw = torsion_hw::detect();
     let mut req = torsion_plan::PlanRequest::new(max_seq as u32);
     req.ram_budget = ram_budget;
+    req.snapshot_slots = snapshot_slots(desc, overrides) as u32;
     let plan = torsion_plan::plan(&hw, &layout, engine_vram, &req).expect("plan");
     base.vram_expert_bytes = plan.vram_expert_bytes;
     base.ram_expert_bytes = plan.ram_expert_bytes;
@@ -641,13 +654,12 @@ fn qwen4exp_loads_and_reports_info() {
     assert_eq!(info.d_model, 2048);
     assert_eq!(info.max_seq, MAX_SEQ);
     assert!(!info.has_mtp);
-    assert_eq!(info.n_snapshot_slots, 0);
+    assert_eq!(info.n_snapshot_slots, snapshot_slots(&desc, &[]));
     assert!(info.vram_bytes >= vram);
 
-    // It has no snapshots.
-    assert_eq!(eng.snapshot(0).unwrap_err().status, Status::Unsupported);
-    assert_eq!(eng.restore(0).unwrap_err().status, Status::Unsupported);
-    // And no sequence yet.
+    // It has no sequence yet, and nothing in its slots.
+    assert_eq!(eng.snapshot(0).unwrap_err().status, Status::Invalid);
+    assert_eq!(eng.restore(0).unwrap_err().status, Status::Invalid);
     assert_eq!(round(&mut eng, 1, &[]).unwrap_err().status, Status::Invalid);
     assert_eq!(eng.commit(1).unwrap_err().status, Status::Invalid);
 
@@ -964,7 +976,10 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
             .expect("forward");
         assert_eq!(next[0], task.greedy_tokens[1], "{fits} MiB");
         let st = eng.expert_stats().expect("expert_stats");
-        let room = (fits as u64) << 20;
+        // The snapshot slots are made first.
+        let slots = eng.info().n_snapshot_slots as u64;
+        assert_eq!(slots > 0, fits > 0, "{fits} MiB");
+        let room = ((fits as u64) << 20) - slots * SLOT_BYTES;
         let got = st.ram_pinned_bytes + st.ram_pageable_bytes;
         assert!(got <= room, "{fits} MiB: {st:?}");
         assert!(got + LARGEST_EXPERT > room, "{fits} MiB: {st:?}");
@@ -1204,20 +1219,22 @@ fn commit_limited_child() {
     let desc = qwen4exp();
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
-    let planned = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    // Without snapshot slots, whose number would differ between the engine measured and the others.
+    let set = [("snapshot_slots", 0)];
+    let planned = planned_placement(&desc, MAX_SEQ, &set, Some(4 << 30));
     let pl = with_pinned(&planned, 2 << 30);
     let total = planned.ram_expert_bytes + planned.ram_pageable_bytes;
 
     let mut no_tier = pl.clone();
     no_tier.expert_tier.fill(TIER_FILE);
-    let eng = create_with_placement(&desc, MAX_SEQ, &[], &no_tier);
+    let eng = create_with_placement(&desc, MAX_SEQ, &set, &no_tier);
     let needs = commit::used();
     drop(eng);
     let free = free_vram_after_drop();
     let job = commit::Job::enter();
     job.limit(Some(needs + room));
 
-    let mut eng = match try_create(&desc, MAX_SEQ, &[], &pl) {
+    let mut eng = match try_create(&desc, MAX_SEQ, &set, &pl) {
         Ok(eng) => eng,
         Err(e) => {
             assert!(room < 256 << 20, "create: {e}");
@@ -1225,7 +1242,7 @@ fn commit_limited_child() {
             // The shortage passes: the same process can load the model.
             job.limit(None);
             assert_eq!(vram_missing(free), 0, "MiB of VRAM kept after: {e}");
-            let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+            let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
             assert_eq!(
                 prefill_sha(&mut eng, &task.prompt_tokens),
                 pinned_sha("implement")
@@ -2055,6 +2072,370 @@ fn qwen4exp_rounds_equal_plain_decoding() {
                 );
             }
         }
+    }
+}
+
+/// The first q tokens of `text`, then `n` of its tokens from `from` on.
+#[cfg(feature = "cuda")]
+fn branch(text: &[i32], q: usize, from: usize, n: usize) -> Vec<i32> {
+    [&text[..q], &text[from..from + n]].concat()
+}
+
+/// Goes back to `slot`, which holds text[..q], and on from there with other tokens, by a step and rounds of which
+/// some columns count and most do not. The last round is only committed if `commit`, which leaves columns due to the
+/// recurrent state; without, it is as when a client disconnects.
+#[cfg(feature = "cuda")]
+fn write_beyond(e: &mut NativeEngine, slot: usize, q: usize, other: &[i32], commit: bool) {
+    e.restore(slot).expect("restore");
+    e.forward(&other[..1], q).expect("forward");
+    round(e, other[1], &other[2..13]).expect("round");
+    e.commit(3).expect("commit");
+    round(e, other[4], &other[20..22]).expect("round");
+    e.commit(1).expect("commit");
+    round(e, other[5], &other[30..38]).expect("round");
+    if commit {
+        e.commit(2).expect("commit");
+    }
+}
+
+/// Lengths of what is read after a restore: a token, a few, too many for a narrow pass, and enough for two blocks.
+#[cfg(feature = "cuda")]
+const TAILS: [usize; 4] = [1, 7, 40, 300];
+
+/// Where the tokens come from that the snapshot tests put after a restored prefix, and those they write there
+/// first.
+#[cfg(feature = "cuda")]
+const TAIL_FROM: usize = 700;
+#[cfg(feature = "cuda")]
+const OTHER_FROM: usize = 1500;
+
+/// A snapshot that a prompt takes at any position (of an indexer block, a block of columns or a pass) changes no bit
+/// of the prompt's logits. Once restored, its prefix goes on as if it had just been read, whatever was written after it
+/// in between: that is, the indexer's keys of the open block below it still stand.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_snapshots_inside_a_prompt_equal_fresh_prefills() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    // Blocks of columns end at multiples of 64 or, in the default shape, 16; attention selects blocks from 2,051 on.
+    type Prompts<'a> = &'a [(usize, &'a [usize])];
+    let shapes: [(&[(&str, i32)], Prompts); 3] = [
+        (
+            &[],
+            &[
+                (90, &[1, 40, 41, 42, 43, 89]),
+                (2400, &[1203, 2100, 2101, 2102, 2103, 2399]),
+            ],
+        ),
+        (
+            &[("pf_cols", 1024), ("pf_block", 64)],
+            &[(2120, &[1, 63, 64, 65, 1023, 1024, 1025, 2049])],
+        ),
+        // Narrow passes alone.
+        (
+            &[("pf_cols", 16)],
+            &[(12, &[1, 4, 11]), (60, &[15, 16, 17, 31, 32, 34, 35, 59])],
+        ),
+    ];
+    for (shape, prompts) in shapes {
+        let mut set = shape.to_vec();
+        set.push(("snapshot_slots", 8));
+        let pl = planned_placement(&desc, 8192, &set, None);
+        let mut eng = create_with_placement(&desc, 8192, &set, &pl);
+        assert_eq!(eng.info().n_snapshot_slots, 8);
+        for (n, at) in prompts {
+            let prompt = &text[..*n];
+            let plain = logits_from(&mut eng, prompt, 0);
+            // All of them now: reading a prefix again would write what a restore has to find.
+            let tails = |k: usize| [TAILS[0], TAILS[1 + k % 3]];
+            let mut fresh = Vec::new();
+            for (k, &q) in at.iter().enumerate() {
+                fresh.push(
+                    tails(k).map(|t| logits_from(&mut eng, &branch(&text, q, TAIL_FROM, t), 0)),
+                );
+            }
+            let snaps: Vec<Snap> = at
+                .iter()
+                .enumerate()
+                .map(|(slot, &pos)| Snap { pos, slot })
+                .collect();
+            let pf = eng.prefill(prompt, 0, &snaps, true).expect("prefill");
+            let bits: Vec<u32> = pf.logits.unwrap().iter().map(|v| v.to_bits()).collect();
+            assert!(bits == plain, "{shape:?}: {n} tokens with snapshots {at:?}");
+            // From the last on: going on from a prefix ends those that are longer.
+            for (k, &q) in at.iter().enumerate().rev() {
+                for (i, (t, want)) in tails(k).into_iter().zip(&fresh[k]).enumerate() {
+                    write_beyond(&mut eng, k, q, &text[OTHER_FROM..], (k + i) % 2 == 0);
+                    eng.restore(k).expect("restore");
+                    let got = logits_from(&mut eng, &branch(&text, q, TAIL_FROM, t), q);
+                    assert!(
+                        got == *want,
+                        "{shape:?}: {t} tokens after a snapshot at {q} of {n}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The same for snapshots taken between calls: after a prompt, a step, and rounds with columns that do not count.
+/// The sequence goes on from a snapshot as without it.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_snapshots_between_calls_equal_fresh_prefills() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let set = [("snapshot_slots", 8)];
+    let pl = planned_placement(&desc, 8192, &set, None);
+    let mut eng = create_with_placement(&desc, 8192, &set, &pl);
+    let text = all_prompts();
+    for start in [57, 2101] {
+        // The columns that count of a call after `start`; the first one is a step, the others are rounds of 6.
+        let steps = [1, 1, 2, 3, 6, 4];
+        let ends: Vec<usize> = steps
+            .iter()
+            .scan(start, |p, n| {
+                *p += n;
+                Some(*p)
+            })
+            .collect();
+        let end = ends[steps.len() - 1];
+        let at: Vec<usize> = std::iter::once(start).chain(ends).collect();
+        let tails = |k: usize| [TAILS[0], TAILS[1 + k % 3]];
+        let mut fresh = Vec::new();
+        for (k, &q) in at.iter().enumerate() {
+            fresh.push(tails(k).map(|t| logits_from(&mut eng, &branch(&text, q, TAIL_FROM, t), 0)));
+        }
+        let plain = logits_from(&mut eng, &text[..end + 1], 0);
+
+        eng.prefill(&text[..start], 0, &[], false).expect("prefill");
+        eng.snapshot(0).expect("snapshot");
+        for (k, n) in steps.into_iter().enumerate() {
+            let p = at[k];
+            if k == 0 {
+                eng.forward(&text[p..p + 1], p).expect("forward");
+            } else {
+                let mut drafts = text[p + 1..p + 6].to_vec();
+                if n < 6 {
+                    drafts[n - 1] += 1;
+                }
+                round(&mut eng, text[p], &drafts).expect("round");
+                assert_eq!(
+                    eng.snapshot(7).unwrap_err().status,
+                    Status::Invalid,
+                    "a pending round"
+                );
+                eng.commit(n).expect("commit");
+            }
+            eng.snapshot(k + 1).expect("snapshot");
+        }
+        assert!(
+            logits_from(&mut eng, &text[..end + 1], end) == plain,
+            "after snapshots from {start} on"
+        );
+        for (k, &q) in at.iter().enumerate().rev() {
+            for (i, (t, want)) in tails(k).into_iter().zip(&fresh[k]).enumerate() {
+                write_beyond(&mut eng, k, q, &text[OTHER_FROM..], (k + i) % 2 == 0);
+                eng.restore(k).expect("restore");
+                let got = logits_from(&mut eng, &branch(&text, q, TAIL_FROM, t), q);
+                assert!(got == *want, "{t} tokens after a snapshot at {q}");
+            }
+        }
+    }
+}
+
+/// `restore` gives back a prefix only as long as the KV cache holds it (engine.h). What snapshot, restore and
+/// prefill refuse leaves the sequence and the slots as they were.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_restore_needs_the_prefix_in_the_kv_cache() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let set = [("snapshot_slots", 3)];
+    let pl = planned_placement(&desc, MAX_SEQ, &set, Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+    assert_eq!(eng.info().n_snapshot_slots, 3);
+    let text = all_prompts();
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    let snap = |pos, slot| Snap { pos, slot };
+    let prompt = &text[..100];
+    let set_up = |eng: &mut NativeEngine| {
+        let snaps = [snap(30, 0), snap(60, 1)];
+        eng.prefill(prompt, 0, &snaps, false).expect("prefill");
+        eng.snapshot(2).expect("snapshot");
+    };
+    let other = branch(&text, 45, TAIL_FROM, 40);
+
+    set_up(&mut eng);
+    // Nothing of this touches the sequence or a slot.
+    for snaps in [
+        &[snap(100, 0)][..],
+        &[snap(120, 0)],
+        &[snap(110, 3)],
+        &[snap(110, 0), snap(110, 1)],
+        &[snap(111, 0), snap(110, 1)],
+    ] {
+        invalid(eng.prefill(&text[..120], 100, snaps, false).map(drop));
+    }
+    invalid(eng.snapshot(3));
+    invalid(eng.restore(3));
+    invalid(eng.drop_slot(3));
+    eng.forward(&text[100..101], 100).expect("forward");
+    // Going back and forth between prefixes of what the KV cache holds.
+    for slot in [0, 2, 1, 2, 0] {
+        eng.restore(slot).expect("restore");
+    }
+    // After a restore only its own end goes on, and not with a round.
+    invalid(round(&mut eng, text[30], &[]).map(drop));
+    invalid(eng.commit(1));
+    invalid(eng.forward(&text[60..61], 60).map(drop));
+    eng.forward(&text[30..31], 30).expect("forward");
+    round(&mut eng, text[31], &[]).expect("round");
+    // That pass began before the end of the longer prefixes, and stopped short of it.
+    invalid(eng.restore(1));
+    invalid(eng.restore(2));
+    eng.restore(0).expect("restore");
+
+    // A pass that begins at 0, with the same tokens as far as a prefix goes.
+    set_up(&mut eng);
+    eng.prefill(&other, 0, &[], false).expect("prefill");
+    invalid(eng.restore(1));
+    invalid(eng.restore(2));
+    eng.restore(0).expect("restore");
+    // Another text altogether, and then the first one again.
+    eng.prefill(&text[TAIL_FROM..TAIL_FROM + 80], 0, &[], false)
+        .expect("prefill");
+    invalid(eng.restore(0));
+    eng.prefill(&text[..61], 0, &[], false).expect("prefill");
+    invalid(eng.restore(2));
+    eng.restore(1).expect("restore");
+
+    // Drafts that were rejected never count as held, nor does a round that waits for its commit once it was taken back.
+    set_up(&mut eng);
+    eng.restore(0).expect("restore");
+    eng.forward(&text[30..31], 30).expect("forward");
+    round(&mut eng, text[31], &text[32..40]).expect("round");
+    eng.commit(2).expect("commit");
+    invalid(eng.restore(1));
+
+    eng.restore(0).expect("restore");
+    eng.drop_slot(0).expect("drop");
+    invalid(eng.restore(0));
+    // The sequence itself is still there.
+    assert!(
+        logits_from(&mut eng, &text[..50], 30) == logits_from(&mut eng, &text[..50], 0),
+        "after the slot was dropped"
+    );
+
+    // A prompt that fails to start a pass drops nothing; new settings drop all, as for a new engine.
+    set_up(&mut eng);
+    eng.set_tunables(&tunables(&desc, &set))
+        .expect("set_tunables");
+    for slot in 0..3 {
+        invalid(eng.restore(slot));
+    }
+    let e = eng.set_tunables(&tunables(&desc, &[("snapshot_slots", 4)]));
+    assert_eq!(e.unwrap_err().status, Status::Unsupported);
+}
+
+/// A prompt whose read fails, or that is given up, leaves the prefixes before it: they go on as before.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_a_failed_prompt_leaves_the_prefix_it_went_on_from() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let set = [("snapshot_slots", 2)];
+    // Every pass reads experts from the files.
+    let mut pl = planned_placement(&desc, MAX_SEQ, &set, Some(0));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let mut eng = desc
+        .create_with(
+            &pl.files[0],
+            MAX_SEQ,
+            &tunables(&desc, &set),
+            Some(&pl),
+            Some(io.clone()),
+        )
+        .expect("qwen4exp engine creates");
+    let text = all_prompts();
+    let q = 42;
+    for t in [12, 60] {
+        let go_on = branch(&text, q, TAIL_FROM, t);
+        let want = logits_from(&mut eng, &go_on, 0);
+        let snaps = [Snap { pos: q, slot: 0 }];
+        eng.prefill(&text[..90], 0, &snaps, false).expect("prefill");
+        eng.restore(0).expect("restore");
+        io.arm(20);
+        let snaps = [Snap {
+            pos: q + 3,
+            slot: 1,
+        }];
+        let e = eng.prefill(&go_on, q, &snaps, false).unwrap_err();
+        io.disarm();
+        assert_eq!(e.status, Status::Io, "{e}");
+        assert_eq!(eng.snapshot(1).unwrap_err().status, Status::Invalid);
+        assert_eq!(eng.restore(1).unwrap_err().status, Status::Invalid);
+        eng.restore(0).expect("restore");
+        assert!(
+            logits_from(&mut eng, &go_on, q) == want,
+            "{t} tokens after a failure"
+        );
+    }
+}
+
+/// With too little RAM an engine makes fewer slots than it was asked for, and says how many. Without any, it has no
+/// snapshots.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_makes_as_many_slots_as_fit() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    const MARGIN_MIB: i32 = 1000;
+    let slot_mib = (SLOT_BYTES >> 20) as i32 + 1;
+    // MiB beside the margin (0 = as many as there are), slots asked for, slots.
+    for (fits, asked, slots) in [
+        (3 * slot_mib, 8, 3),
+        (slot_mib / 2, 8, 0),
+        (0, 0, 0),
+        (0, 16, 16),
+    ] {
+        let mut set = vec![("snapshot_slots", asked), ("ram_margin_mib", MARGIN_MIB)];
+        if fits > 0 {
+            set.push(("ram_available_mib", MARGIN_MIB + fits));
+        }
+        let pl = planned_placement(&desc, MAX_SEQ, &set, Some(2 << 30));
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+        let what = format!("{asked} slots in {fits} MiB");
+        assert_eq!(eng.info().n_snapshot_slots, slots, "{what}");
+        eng.prefill(&text[..40], 0, &[], false).expect("prefill");
+        if slots == 0 {
+            for r in [eng.snapshot(0), eng.restore(0), eng.drop_slot(0)] {
+                assert_eq!(r.unwrap_err().status, Status::Unsupported, "{what}");
+            }
+            let snaps = [Snap { pos: 20, slot: 0 }];
+            let e = eng.prefill(&text[..40], 0, &snaps, false).unwrap_err();
+            assert_eq!(e.status, Status::Invalid, "{what}");
+            continue;
+        }
+        let want = logits_from(&mut eng, &text[..50], 40);
+        eng.prefill(&text[..40], 0, &[], false).expect("prefill");
+        eng.snapshot(slots - 1).expect("snapshot");
+        assert_eq!(
+            eng.snapshot(slots).unwrap_err().status,
+            Status::Invalid,
+            "{what}"
+        );
+        eng.forward(&text[..1], 40).expect("forward");
+        eng.restore(slots - 1).expect("restore");
+        assert!(logits_from(&mut eng, &text[..50], 40) == want, "{what}");
     }
 }
 

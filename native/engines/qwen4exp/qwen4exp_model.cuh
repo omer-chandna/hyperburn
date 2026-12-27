@@ -257,8 +257,8 @@ struct Layer {
     Mat idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;       // QSA indexer
     Mat router, sh_gate_inp, sh_gate, sh_up, sh_down;         // MoE dense part
     ExpertMat e_gate, e_up, e_down;
-    float* conv_state = nullptr;
-    float* gdn_state = nullptr;
+    float* conv_state = nullptr;  // [3][kConvC]
+    float* gdn_state = nullptr;   // [kHv][kDk][kDk], right behind it
     float* saved = nullptr;  // [kMaxCols][kGdnSaved], what the last pass adds to them (qwen4exp_state.cuh)
     __half* kc = nullptr;
     __half* vc = nullptr;

@@ -37,6 +37,7 @@
 #include "qwen4exp_engine.cuh"
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_serve.cuh"
+#include "qwen4exp_state.cuh"
 
 #include <cuda_runtime.h>
 
@@ -91,16 +92,11 @@ const std::array<TilesFn, kTileCols.size()>* tiles_fns(int code) {
 // Which of kTileCols to take for `left` columns.
 int tile_kind(int left) { return left > 12 ? 0 : left > 4 ? 1 : 2; }
 
-// Copies between VRAM and pinned memory, see k_move_words.
-void move_words(const void* from, void* to, size_t bytes, cudaStream_t s) {
-    const int n = static_cast<int>(bytes / sizeof(int));
-    k_move_words<<<(n + 255) / 256, 256, 0, s>>>(static_cast<const int*>(from), static_cast<int*>(to), n);
-}
-
 // ---- What a pass does with the experts of the layer it is at
 
 struct WideBlock {
-    int c0, n;  // columns [c0, c0 + n) of the pass
+    int c0, n;    // columns [c0, c0 + n) of the pass
+    Snaps snaps;  // that lie in it, columns counted from c0
 };
 
 enum class At : uint8_t {
@@ -146,11 +142,18 @@ int uses_left(const WideLayer& at, int x, int blocks) {
 // Cuts T columns into blocks of at most `cols`, into two at least if they are not too small: what is copied and
 // computed for the first while the GPU is at the second costs no time. More blocks are slower, because the GPU computes
 // few columns less efficiently.
-std::vector<WideBlock> wide_blocks(int T, int cols) {
+// A snapshot needs no block of its own.
+std::vector<WideBlock> wide_blocks(int T, int cols, const Snaps& snaps) {
     const int n = std::max({1, (T + cols - 1) / cols, std::min(kWideMinBlocks, T / kWideMinCols)});
     const int each = std::min(cols, ((T + n - 1) / n + 15) / 16 * 16);
     std::vector<WideBlock> blocks;
-    for (int c0 = 0; c0 < T; c0 += each) blocks.push_back({c0, std::min(each, T - c0)});
+    auto next = snaps.begin();
+    for (int c0 = 0; c0 < T; c0 += each) {
+        blocks.push_back({c0, std::min(each, T - c0), {}});
+        for (; next != snaps.end() && next->pos <= c0 + each; ++next) {
+            blocks.back().snaps.push_back({next->pos - c0, next->slot});
+        }
+    }
     return blocks;
 }
 

@@ -123,9 +123,19 @@ hybrid passes of 16 columns for prompts of 48 columns or more (up to 32 there is
   k, v, decay and beta, and the n-gram convolution's inputs, in one of two buffers. The next pass replays the accepted
   columns first. Attention keys and values are indexed by position and simply overwritten. A pooled indexer key is only read
   once its 4 positions are complete, and is made again when they are written again.
-- **Snapshots.** 8 slots of about 66 MB. **(my call)** They live in pinned RAM, not VRAM: 8 slots would displace 300 experts
-  from VRAM, and a copy takes 20 ms. Taken at message boundaries, also inside a prompt pass. The planner counts them.
-- `restore` keeps the contract of `engine.h`: it fails once the KV cache no longer holds the prefix.
+- **Snapshots.** Up to 16 slots of 66 MB (tunable `snapshot_slots`), 4 by default. They live in pinned RAM, not VRAM, and
+  the planner counts them. A copy takes 20 ms in either direction.
+  - *How many.* Their RAM is missing for experts: 8 slots cost 1 % of the decoding speed and up to 3.5 % of the prompt
+    speed on the author's machine, 4 less than 1 % of either. There is one KV sequence, and the prefix cache asks for at
+    most three points of it, so an agent's tool loop uses four: those and the one it goes on from.
+  - *Inside a prompt pass.* Only the recurrent state's kernels are launched in parts, up to the snapshot's column and from
+    it on, with the copy in between. Blocks of columns stay as they are. In a narrow pass the saved columns are replayed up
+    to it instead.
+  - *Copies out* go by a kernel on the pass's own stream, not by the copy engine (4.3). Copying to VRAM first and from there
+    on another stream was tried and is no faster.
+- `restore` keeps the contract of `engine.h`: it fails once the KV cache no longer holds the prefix. The engine keeps the
+  tokens whose keys and values are there, which after a restore may be more than the sequence. Pooled indexer keys need no
+  saving: the block that is open at the prefix's end is pooled again by the pass that completes it.
 - The generic prefix cache of `torsion-runtime` then works unchanged.
 
 ### 4.5 Speculative decoding
@@ -212,7 +222,8 @@ What the numbers say, before any change:
 - Out of VRAM for the save buffers or the draft layer: `create` fails with the sizes, as today; the planner counts them, so
   a planned placement fits.
 - A file without the draft layer: `has_mtp = 0`; lookup drafts still work.
-- Not enough RAM for the snapshot slots: fewer slots, down to none, reported in `ModelInfo`.
+- Not enough RAM for the snapshot slots: fewer slots, down to none, reported in `ModelInfo`. They are allocated before the
+  RAM tier.
 
 ## 6. Tests
 

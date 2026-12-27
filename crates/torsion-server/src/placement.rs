@@ -52,12 +52,14 @@ impl std::fmt::Display for PlaceError {
 
 /// Plans the placement of `model` on `hw`. `engine_vram` returns the engine's VRAM need at the
 /// requested context for a placement with no expert cache (the engine's `vram_bytes_with`).
-/// `None` for a model without routed experts. `hw` is called only for a model that has some (a dense
-/// model never pays for hardware detection).
+/// `snapshot_slots` is how many of them the engine will be created with. `None` for a model without
+/// routed experts. `hw` is called only for a model that has some (a dense model never pays for
+/// hardware detection).
 pub fn plan_placement(
     model: &GgufModel,
     hw: &dyn Fn() -> HardwareProfile,
     want: &PlaceRequest<'_>,
+    snapshot_slots: u32,
     engine_vram: &mut dyn FnMut(&Placement) -> Result<u64, String>,
 ) -> Result<Option<(Placement, Plan)>, PlaceError> {
     let layout = match ModelLayout::from_gguf(model) {
@@ -74,6 +76,7 @@ pub fn plan_placement(
     let mut req = PlanRequest::new(ctx);
     req.ram_budget = want.ram_budget;
     req.ram_safety = want.ram_safety;
+    req.snapshot_slots = snapshot_slots;
     req.expert_uses = want.expert_uses.map(<[u64]>::to_vec);
     let plan = torsion_plan::plan(&hw(), &layout, need, &req).map_err(|e| match e {
         PlanError::BadLayout(_) | PlanError::BadRequest(_) => PlaceError::Failed(e.to_string()),
@@ -113,17 +116,30 @@ pub fn place(
             .vram_bytes_with(gguf, want.ctx, want.tunables, Some(p))
             .map_err(|e| format!("cannot size the engine for `{}`: {e}", gguf.display()))
     };
-    let Some((placement, plan)) = plan_placement(&model, hw, want, &mut need)? else {
+    let tunables = engine.tunables();
+    let slots = snapshot_slots(&tunables, want.tunables);
+    let Some((placement, plan)) = plan_placement(&model, hw, want, slots, &mut need)? else {
         return Ok(None);
     };
     let io = ShardIo::open(&placement.files)
         .map_err(|e| PlaceError::Failed(format!("cannot open the model files: {e}")))?;
     Ok(Some(Placed {
         placement,
-        tunables: with_ram_margin(&engine.tunables(), want.tunables, want.ram_safety),
+        tunables: with_ram_margin(&tunables, want.tunables, want.ram_safety),
         io: Arc::new(io),
         plan,
     }))
+}
+
+/// The snapshot slots an engine with these tunables makes room for (`values` empty = the defaults), 0 if it has no
+/// such tunable.
+fn snapshot_slots(tunables: &[Tunable], values: &[i32]) -> u32 {
+    tunables
+        .iter()
+        .position(|t| t.name == "snapshot_slots")
+        .map_or(0, |i| values.get(i).copied().unwrap_or(tunables[i].default))
+        .try_into()
+        .unwrap_or(0)
 }
 
 /// `values` (empty = the defaults) with the engine's `ram_margin_mib` set to `margin` bytes, if it has
@@ -242,6 +258,7 @@ mod tests {
             &m,
             &|| hw(vram, 1 << 30),
             &want(Some(10_000), 2_000_000_000),
+            0,
             &mut need,
         )
         .unwrap()
@@ -267,6 +284,7 @@ mod tests {
             &m,
             &|| hw(vram, 30_000),
             &want(Some(26_112), 0),
+            0,
             &mut |_: &Placement| Ok(1000),
         )
         .unwrap()
@@ -295,6 +313,37 @@ mod tests {
         assert!(with_ram_margin(&ts[..1], &[], 4_000_000_000).is_empty());
     }
 
+    /// The slots an engine is created with come out of the RAM tier it is planned.
+    #[test]
+    fn the_snapshot_slots_reach_the_plan() {
+        let t = |name: &str, default| Tunable {
+            name: name.into(),
+            kind: TunableKind::Int,
+            min: 0,
+            max: 16,
+            default,
+        };
+        let ts = [t("a", 7), t("snapshot_slots", 8)];
+        assert_eq!(snapshot_slots(&ts, &[]), 8);
+        assert_eq!(snapshot_slots(&ts, &[7, 3]), 3);
+        assert_eq!(snapshot_slots(&ts[..1], &[]), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let m = moe(dir.path());
+        let vram = 1000 + torsion_plan::DEFAULT_VRAM_RESERVE + 8 * 3 * 544;
+        // RAM for the engine without its slots, and for all experts.
+        let l = ModelLayout::from_gguf(&m).unwrap().unwrap();
+        let ram = l.host_pinned_bytes + torsion_plan::HOST_RUNTIME_BYTES + (16 << 20);
+        for (slots, some) in [(0, true), (1, false)] {
+            let w = want(None, 0);
+            let (p, _) = plan_placement(&m, &|| hw(vram, ram), &w, slots, &mut |_| Ok(1000))
+                .unwrap()
+                .expect("placement");
+            let tier = p.ram_expert_bytes + p.ram_pageable_bytes;
+            assert_eq!(tier > 0, some, "{slots} slots: {tier} B");
+        }
+    }
+
     #[test]
     fn a_model_that_does_not_fit_names_the_sizes() {
         let dir = tempfile::tempdir().unwrap();
@@ -304,6 +353,7 @@ mod tests {
             &m,
             &|| hw(1_000_000_000, 1 << 30),
             &want(None, 2_000_000_000),
+            0,
             &mut need,
         )
         .expect_err("does not fit");
@@ -336,7 +386,7 @@ mod tests {
         uses[8 + 7] = 9;
         let mut w = want(Some(2 * 3 * 544), 0);
         w.expert_uses = Some(&uses);
-        let (p, _) = plan_placement(&m, &|| hw(vram, 1 << 30), &w, &mut |_| Ok(1000))
+        let (p, _) = plan_placement(&m, &|| hw(vram, 1 << 30), &w, 0, &mut |_| Ok(1000))
             .unwrap()
             .expect("placement");
         let ram: Vec<usize> = (0..16)
@@ -404,6 +454,7 @@ mod tests {
                 &m,
                 &|| hw(1 << 33, 1 << 33),
                 &want(None, 2_000_000_000),
+                0,
                 &mut need
             )
             .unwrap()

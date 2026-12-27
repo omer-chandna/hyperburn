@@ -291,6 +291,38 @@ fn a_refused_request_leaves_the_cache_alone() {
     assert!(matches!(err, RuntimeError::Invalid(_)), "{err:?}");
 }
 
+/// An agent's tool loop needs four slots: those of the three points that `snap_points` gives, and the one it goes on
+/// from while the next is taken. More find no longer prefix, fewer do (qwen4exp's default rests on this).
+#[test]
+fn four_slots_serve_an_agent() {
+    // The prefix that each request finds, for three user messages with four steps of a tool loop after each.
+    let found = |slots: usize| {
+        let mut cache = PrefixCache::new(slots);
+        let system = 40;
+        let mut ids = toks(1, system);
+        let mut found = Vec::new();
+        for turn in 0..3 {
+            ids.extend(toks(10 + turn, 20));
+            let after_user = ids.len();
+            for step in 0..4 {
+                let prompt = ids.len();
+                ids.extend(toks(100 + 10 * turn + step, 3));
+                let reuse = cache.plan(&ids, &[system, after_user, prompt]);
+                cache.committed(&ids, &reuse);
+                found.push(reuse.start);
+                ids.extend(toks(200 + 10 * turn + step, 15));
+            }
+            // The template renders the replies after a user message anew once the next one arrives.
+            ids.truncate(after_user);
+            ids.extend(toks(300 + turn, 50));
+        }
+        found
+    };
+    assert_eq!(found(4), found(16));
+    assert_ne!(found(3), found(4));
+    assert!(found(4)[1..].iter().all(|&n| n > 0));
+}
+
 #[test]
 fn plan_skips_points_it_cannot_use() {
     let mut cache = PrefixCache::new(4);

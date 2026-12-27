@@ -26,8 +26,9 @@
 // Memory: dense trunk weights in VRAM (one allocation), expert VRAM slot cache (LFU with aging, or full preload),
 // chunked RAM expert tier (pinned memory, then ordinary memory), token_embd (Q5_K, 1408 B per row) in pinned host
 // memory with one row copied per token, an fp16 KV cache and fp16 raw + pooled QSA indexer caches for the ten attention
-// layers, f32 GDN states, and a 9-token PLE conv history. Everything is read through torsion_host_io from the shards
-// placement->files names, a pass's n-gram rows through its queue and the rest with read_at; the model is never mapped.
+// layers, f32 GDN states, and a 9-token PLE conv history. Snapshots of the last two are in pinned memory
+// (qwen4exp_state.cuh). Everything is read through torsion_host_io from the shards placement->files names, a pass's
+// n-gram rows through its queue and the rest with read_at; the model is never mapped.
 //
 // This file and the headers of its folder are one translation unit: qwen4exp_model.cuh (GGUF headers, model
 // description), qwen4exp_experts.cuh (the experts' memory), qwen4exp_lookahead.cuh (predicting experts),
@@ -95,6 +96,7 @@ constexpr int kRamMarginMibDefault = 1908;  // 2 GB, as the planner's
 constexpr int kLookaheadDefault = 1;
 constexpr int kLookaheadExtraDefault = 0;
 constexpr int kCpuThreadsDefault = 4;   // more do not help: they share the RAM's bandwidth
+constexpr int kSnapshotSlotsDefault = 4;  // as many as the prefix cache uses for one agent
 constexpr int kFlushLayers = 4;         // Windows holds launches back until something flushes them
 constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime, as qwen35
 constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dense weights
@@ -104,7 +106,7 @@ constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dens
 // ------------------------------------------------------------------------------------------------
 
 enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTRamMargin,
-       kTRamAvailable, kTRefuseVram, kTLookahead, kTLookaheadExtra, kTPfBlock, kTPfSplit, kTCount };
+       kTRamAvailable, kTRefuseVram, kTLookahead, kTLookaheadExtra, kTPfBlock, kTPfSplit, kTSnapshotSlots, kTCount };
 
 // pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pf_block: the most columns that a pass of more than kMaxCols computes at a time (qwen4exp_wide.cuh). Larger blocks
@@ -116,9 +118,10 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // (0 = no limit), so that a refusal can be tested on any machine. What is called a test hook here can be set like the
 // others (`torsion bench --set`), but is no stable interface: it may change or go at any time.
 // ram_margin_mib is the RAM the RAM tier leaves available when it is allocated, whatever the placement allows. The host
-// sets it to the margin it planned with. ram_available_mib is a test hook: that many MiB were available before the RAM
-// tier was allocated (0 = ask the system). refuse_vram is one too: after the n-th VRAM allocation of create (1 the
-// weights, 2 the buffers, 3 the experts) the host memory counts as used up, and create fails.
+// sets it to the margin it planned with. The snapshot slots leave as much. ram_available_mib is a test hook: that many
+// MiB were available before the slots and the RAM tier were allocated (0 = ask the system). refuse_vram is one too:
+// after the n-th VRAM allocation of create (1 the weights, 2 the buffers, 3 the experts) the host memory counts as used
+// up, and create fails.
 // expert_compute says where passes of up to kMaxCols columns compute experts missing in VRAM: 0 on the GPU, after
 // copying them; 1 on the CPU; 2 on the CPU, along with a pseudo-random half of the uses found in VRAM (a test hook).
 // cpu_threads 0 is one per physical core, at most kCpuThreadsDefault. promote_max bounds the experts such a pass copies
@@ -126,6 +129,8 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // lookahead: with expert_compute 1 or 2, how many layers ahead passes of one column predict the experts, to read them
 // from the files in time: kNUsed + lookahead_extra experts for each layer. 0 = not at all. It does nothing if every
 // expert has a place in RAM, or if there is no RAM tier to read into. Neither changes a bit of the output.
+// snapshot_slots: 63 MiB of pinned RAM each, which the experts then lack: 8 cost 1 % of the decoding speed and up to
+// 3.5 % of the reading speed. With too little RAM there are fewer.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a drive too slow for that a prefill from position 0 runs again as with
@@ -145,6 +150,7 @@ const torsion_tunable kTunables[kTCount] = {
     {"lookahead_extra", 0, 0, kMaxLookaheadExtra, kLookaheadExtraDefault, nullptr},
     {"pf_block", 0, 64, 8192, kPfBlockDefault, nullptr},
     {"pf_split", 0, 0, 2, kPfSplitDefault, nullptr},
+    {"snapshot_slots", 0, 0, 16, kSnapshotSlotsDefault, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -243,8 +249,8 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, Bufs* b, std::
     b->arg = a.take<int>(kMaxCols);
     for (Layer& L : *layers) {
         if (L.linear) {
-            L.conv_state = a.take<float>(3 * kConvC);
-            L.gdn_state = a.take<float>(static_cast<uint64_t>(kHv) * kDk * kDk);
+            L.conv_state = a.take<float>(kLinearState);
+            L.gdn_state = L.conv_state ? L.conv_state + 3 * kConvC : nullptr;
             L.saved = a.take<float>(static_cast<uint64_t>(kMaxCols) * kGdnSaved);
         } else {
             L.kc = a.take<__half>(static_cast<uint64_t>(max_seq) * kHkv * kHd);
@@ -479,6 +485,7 @@ void destroy_engine(Q4Engine* e) {
     }
     e->ex.release();
     e->wide.release();
+    e->slots.release();
     if (e->ev_ids) cudaEventDestroy(e->ev_ids);
     if (e->copy_stream) cudaStreamDestroy(e->copy_stream);
     if (e->stream) cudaStreamDestroy(e->stream);
@@ -672,13 +679,17 @@ ak_status hc_mix_many(const Q4Engine& e, bool combine, const Mat& norm, const Ma
     return AK_OK;
 }
 
-ak_status gdn_block(Q4Engine& e, int layer, int T, bool save) {
+ak_status gdn_block(Q4Engine& e, int layer, int T, bool save, const Snaps& snaps) {
     const Layer& L = e.m.layers[layer];
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     TRY(gemv(e, L.qkvz, b.cq, b.cd, b.qkvz, kQkvz, T));
     TRY(gemv(e, L.ba, b.cq, b.cd, gdn_ba(e, layer), 2 * kHv, T));
-    launch_gdn_state(e, layer, T, save);
+    if (save) {
+        launch_gdn_state(e, layer, 0, T, true);
+    } else {
+        launch_with_snaps(e, layer, T, snaps, [&](int c0, int n) { launch_gdn_state(e, layer, c0, n, false); });
+    }
     k_gdn_gated_norm<<<dim3(kHv, T), 128, 0, s>>>(b.o, b.qkvz, fp(L.ssm_norm), b.oq, b.od, e.m.cfg.eps);
     return gemv(e, L.ssm_out, b.oq, b.od, b.blk, kD, T);
 }
@@ -1153,8 +1164,8 @@ ak_status await_ple_rows(Q4Engine& e, HybridPass& hp) {
 }
 
 // §3.6: Per-layer n-gram embedding injection before layer 1's hc_attn mix, for columns [c0, c0 + T) of the pass.
-// save: as for the kernels of the recurrent state.
-ak_status ple_block(Q4Engine& e, int c0, int T, bool save) {
+// save: as for the kernels of the recurrent state; without it, snapshots may be taken at columns of the T.
+ak_status ple_block(Q4Engine& e, int c0, int T, bool save, const Snaps& snaps = {}) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     const size_t col_bytes = kPleHeads * e.m.ple_row_bytes;
@@ -1169,7 +1180,11 @@ ak_status ple_block(Q4Engine& e, int c0, int T, bool save) {
     k_ple_gate_norm<<<dim3(kHc, T), 256, 0, s>>>(b.g, b.ple_val, b.R, fp(e.m.ple_norm_key), fp(e.m.ple_norm_query),
                                                  fp(e.m.ple_norm_conv), b.ple_gv, b.ple_nv, e.m.cfg.eps,
                                                  1.0f / std::sqrt(static_cast<float>(kD)));
-    launch_ple_state(e, T, save);
+    if (save) {
+        launch_ple_state(e, 0, T, true);
+    } else {
+        launch_with_snaps(e, e.m.cfg.n_layers, T, snaps, [&](int at, int n) { launch_ple_state(e, at, n, false); });
+    }
     return AK_OK;
 }
 
@@ -1187,9 +1202,10 @@ ak_status embed_block(const Q4Engine& e, const int32_t* tokens, int c0, int T) {
     return AK_OK;
 }
 
-// A layer up to the input of its MoE, for T columns from position pos on. save: as for ple_block. combine: the layer
-// before has left its combine to this one (combines_later).
-ak_status layer_trunk(Q4Engine& e, int layer, int T, int pos, bool save, bool combine = false) {
+// A layer up to the input of its MoE, for T columns from position pos on. save, snaps: as for ple_block. combine: the
+// layer before has left its combine to this one (combines_later).
+ak_status layer_trunk(Q4Engine& e, int layer, int T, int pos, bool save, bool combine = false,
+                      const Snaps& snaps = {}) {
     const Layer& L = e.m.layers[layer];
     const Bufs& b = e.b;
     const bool many = T > kMaxCols;
@@ -1199,7 +1215,7 @@ ak_status layer_trunk(Q4Engine& e, int layer, int T, int pos, bool save, bool co
         TRY(hc_mix(e, b.R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, false, T));
     }
     if (L.linear) {
-        TRY(gdn_block(e, layer, T, save));
+        TRY(gdn_block(e, layer, T, save, snaps));
     } else {
         TRY(attn_block(e, L, T, pos));
     }
@@ -1252,15 +1268,15 @@ bool combines_later(const Q4Engine& e, int layer, int T) {
 
 // Block b of a layer up to its router, and what the host needs of it on its way there.
 ak_status launch_trunk(Q4Engine& e, const WidePass& wp, const int32_t* tokens, int pos0, int layer, int b) {
-    const auto [c0, T] = wp.blocks[b];
+    const auto& [c0, T, snaps] = wp.blocks[b];
     const AtColumn here(e, c0);
     const Bufs& d = e.b;
     cudaStream_t s = e.stream;
     Wide& w = e.wide;
     const Layer& L = e.m.layers[layer];
     if (layer == 0) TRY(embed_block(e, tokens, c0, T));
-    if (layer == e.m.cfg.ple_layer) TRY(ple_block(e, c0, T, false));
-    TRY(layer_trunk(e, layer, T, pos0 + c0, false, layer > 0 && combines_later(e, layer - 1, T)));
+    if (layer == e.m.cfg.ple_layer) TRY(ple_block(e, c0, T, false, snaps));
+    TRY(layer_trunk(e, layer, T, pos0 + c0, false, layer > 0 && combines_later(e, layer - 1, T), snaps));
     TRY(launch_router(e, L, T));
     TRY(fgemv(e, L.sh_gate_inp, d.cur, d.sg, 1, T));
     const size_t c = static_cast<size_t>(c0);
@@ -1281,7 +1297,7 @@ ak_status take_routes(Q4Engine& e, WidePass& wp, int b) {
     const double t0 = now_ms();
     TRY(ck(cudaEventSynchronize(w.ev_routed[b])));
     const double t1 = now_ms();
-    const auto [c0, T] = wp.blocks[b];
+    const int c0 = wp.blocks[b].c0, T = wp.blocks[b].n;
     // Between two routers the host has waited for, the GPU has computed one block.
     const bool waited = t1 - t0 > 0.05;
     if (waited && at.routed_ms > 0) w.ms_per_col += 0.1 * ((t1 - at.routed_ms) / T - w.ms_per_col);
@@ -1434,11 +1450,11 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
 }
 
 // A pass of more than kMaxCols columns. After it, the residual of all of them is in b.R.
-ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out) {
+ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, const Snaps& snaps) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
     WidePass wp;
-    wp.blocks = wide_blocks(T, e.bc);
+    wp.blocks = wide_blocks(T, e.bc, snaps);
     wp.cpu = e.hy.on && e.pf_split != 0 && !ex.full_preload;
     wp.at.uses.resize(wp.blocks.size());
     wp.at.begin.resize(wp.blocks.size());
@@ -1488,8 +1504,10 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
 
 // T columns at positions pos0.. through the trunk; the output head on the last `n_out` columns (logits[0..n_out)).
 // A narrow pass (T <= kMaxCols) leaves its columns out of the recurrent state: accept_columns says how many belong
-// there. may_wait: it may be a hybrid one, whose waits for the host have a limit.
-ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, bool may_wait) {
+// there, and which snapshots they give. A wide one takes `snaps` on its way. may_wait: it may be a hybrid one, whose
+// waits for the host have a limit.
+ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, bool may_wait,
+               const Snaps& snaps = {}) {
     const bool hybrid = may_wait && e.hy.on && T <= kMaxCols;
     if (hybrid) {
         e.hy.pool->begin();
@@ -1501,7 +1519,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
     if (T > kMaxCols) {
         TRY(flush_replay(e));
         TRY(nothing_due(e));
-        return wide_pass(e, tokens, T, pos0, n_out);
+        return wide_pass(e, tokens, T, pos0, n_out, snaps);
     }
     TRY(embed_block(e, tokens, 0, T));
     TRY(submit_ple_rows(e, tokens, T, pos0));
@@ -1887,9 +1905,16 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     }
     apply_tunables(*e, t);
     TRY(ck(cudaStreamSynchronize(e->stream)));
-    // Last, so that it takes what is left and not what the others need.
+    // Last, so that they take what is left and not what the others need. The slots first: one more of them saves a
+    // prompt of thousands of tokens, 30 more experts in RAM save little.
     auto mib = [&](int tunable) { return static_cast<uint64_t>(t[tunable]) << 20; };
-    TRY(load_ram_tier(e->ex, e->m, e->io, *placement, {mib(kTRamMargin), mib(kTRamAvailable), mib(kTPinLimit)}));
+    uint64_t available = mib(kTRamAvailable);
+    make_slots(*e, t[kTSnapshotSlots], mib(kTRamMargin), available);
+    // 0 would ask the system.
+    if (available > 0) {
+        available = std::max<uint64_t>(1, available - e->slots.count() * slot_floats(e->m) * sizeof(float));
+    }
+    TRY(load_ram_tier(e->ex, e->m, e->io, *placement, {mib(kTRamMargin), available, mib(kTPinLimit)}));
     apply_tunables(*e, t);  // again: the lookahead depends on the RAM tier. Allocates nothing now
     info->vocab = e->m.cfg.vocab;
     info->n_layers = e->m.cfg.n_layers;
@@ -1897,7 +1922,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     info->max_seq = max_seq;
     info->has_mtp = 0;
     info->max_cols = kMaxCols;
-    info->n_snapshot_slots = 0;
+    info->n_snapshot_slots = e->slots.count();
     info->vram_bytes = e->vram;
     *out = reinterpret_cast<torsion_engine*>(e.release());
     return TORSION_OK;
@@ -1953,18 +1978,51 @@ torsion_status check_committed(const Q4Engine& e, const char* fn) {
     return torsion_fail(TORSION_ERR_INVALID, "%s: the previous round has not been committed (call commit)", fn);
 }
 
-torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, int32_t start, const torsion_snap*,
-                         int32_t n_snaps, int32_t* first, float* last_logits) {
+torsion_status check_slot(const Q4Engine& e, int32_t slot, const char* fn) {
+    if (slot >= 0 && slot < e.slots.count()) return TORSION_OK;
+    return torsion_fail(TORSION_ERR_INVALID, "%s: slot %d outside 0..%d", fn, slot, e.slots.count() - 1);
+}
+
+// For snapshot, restore and drop_slot.
+torsion_status check_slot_call(const torsion_engine* eng, int32_t slot, const char* fn) {
+    if (!eng) return torsion_fail(TORSION_ERR_INVALID, "%s: NULL engine", fn);
+    const Q4Engine& e = *reinterpret_cast<const Q4Engine*>(eng);
+    if (e.slots.count() == 0) return torsion_fail(TORSION_ERR_UNSUPPORTED, "%s: this engine has no snapshot slots", fn);
+    return check_slot(e, slot, fn);
+}
+
+torsion_status check_snaps(const Q4Engine& e, const torsion_snap* snaps, int32_t n_snaps, int32_t start, int32_t n) {
+    if (n_snaps > 0 && e.slots.count() == 0) {
+        return torsion_fail(TORSION_ERR_INVALID, "prefill: this engine has no snapshot slots");
+    }
+    int32_t before = start;
+    for (int32_t i = 0; i < n_snaps; ++i) {
+        const auto [pos, slot] = snaps[i];
+        TRY(check_slot(e, slot, "prefill"));
+        if (pos <= before || pos >= n) {
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: snapshot pos %d (slot %d) outside %d..%d", pos, slot,
+                                before + 1, n - 1);
+        }
+        before = pos;
+    }
+    return TORSION_OK;
+}
+
+torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, int32_t start,
+                         const torsion_snap* snaps, int32_t n_snaps, int32_t* first, float* last_logits) {
     return torsion_guard([&]() -> torsion_status {
-        if (!eng || !tokens || !first) return torsion_fail(TORSION_ERR_INVALID, "prefill: NULL argument");
+        if (!eng || !tokens || !first || (n_snaps > 0 && !snaps)) {
+            return torsion_fail(TORSION_ERR_INVALID, "prefill: NULL argument");
+        }
+        if (n_snaps < 0) return torsion_fail(TORSION_ERR_INVALID, "prefill: n_snaps %d", n_snaps);
         Q4Engine& e = *E(eng);
         if (n < 1 || n > e.max_seq) return torsion_fail(TORSION_ERR_INVALID, "prefill: n %d outside 1..%d", n, e.max_seq);
         if (start < 0 || start >= n) {
             return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d outside 0..%d", start, n - 1);
         }
-        if (n_snaps != 0) return torsion_fail(TORSION_ERR_INVALID, "prefill: qwen4exp has no snapshot slots");
+        TRY(check_snaps(e, snaps, n_snaps, start, n));
         TRY(check_tokens(e, tokens, n, "prefill"));
-        // Without snapshot slots the only position to continue from is the committed end.
+        // The only position to continue from is the committed end, which restore moves.
         if (start > 0) {
             if (!e.ready) return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d but no sequence is loaded", start);
             TRY(check_committed(e, "prefill"));
@@ -1978,27 +2036,38 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         }
         TRY(use_device(e));
         e.ready = false;
+        for (const torsion_snap* s = snaps; s != snaps + n_snaps; ++s) e.slots.drop(s->slot);
         int32_t f0 = 0;
         Call call(e);
         if (start == 0) {
             e.p = 0;
             TRY(reset_state(e));
         }
+        // From here on the attention caches hold no more than the passes that ended have written.
+        e.seq_tokens.resize(static_cast<size_t>(start));
+        const torsion_snap* next = snaps;
+        Snaps here;
         for (int c0 = start; c0 < n; c0 += e.pf_cols) {
             const int T = std::min(e.pf_cols, n - c0);
             const bool last = c0 + T == n;
+            here.clear();
+            for (; next != snaps + n_snaps && next->pos <= c0 + T; ++next) here.push_back({next->pos - c0, next->slot});
             if (T > kMaxCols) {
-                TRY(pass(e, tokens + c0, T, c0, last ? 1 : 0, true));
+                TRY(pass(e, tokens + c0, T, c0, last ? 1 : 0, true, here));
                 if (last) TRY(fetch(e, 1, &f0, last_logits));
             } else {
                 TRY(narrow_pass(e, call, tokens + c0, T, c0, last ? 1 : 0, &f0, last_logits));
-                accept_columns(e, T);
+                TRY(accept_with_snaps(e, T, here));
             }
             e.seq_tokens.insert(e.seq_tokens.end(), tokens + c0, tokens + c0 + T);
+        }
+        for (const torsion_snap* s = snaps; s != snaps + n_snaps; ++s) {
+            e.slots.prefix[s->slot].assign(tokens, tokens + s->pos);
         }
         call.ok = true;
         e.p = n;
         e.ready = true;
+        e.restored = false;
         *first = f0;
         return TORSION_OK;
     });
@@ -2008,6 +2077,7 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
 torsion_status decode(Q4Engine& e, const int32_t* tokens, int T, int32_t* argmax) {
     TRY(use_device(e));
     e.ready = false;
+    e.seq_tokens.resize(static_cast<size_t>(e.p));  // a restore leaves more
     Call call(e);
     TRY(narrow_pass(e, call, tokens, T, e.p, T, argmax, nullptr));
     call.ok = true;
@@ -2033,6 +2103,7 @@ torsion_status q_forward(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         TRY(decode(e, tokens, n, argmax));
         accept_columns(e, n);
         e.p += n;
+        e.restored = false;
         return TORSION_OK;
     });
 }
@@ -2053,6 +2124,7 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
                                 kTunables[i].name);
         }
         e.ready = false;
+        e.slots.drop_all();
         stop_reads(e);
         TRY(use_device(e));
         TRY(finish_promotions(e, true));
@@ -2069,6 +2141,10 @@ torsion_status q_round(torsion_engine* eng, const torsion_round_in* in, torsion_
         Q4Engine& e = *E(eng);
         if (!e.ready) return torsion_fail(TORSION_ERR_INVALID, "round: no sequence (call prefill)");
         TRY(check_committed(e, "round"));
+        if (e.restored) {
+            return torsion_fail(TORSION_ERR_INVALID, "round: a slot was just restored; call prefill (start = %d) or "
+                                "forward first", e.p);
+        }
         if (in->kind < TORSION_ROUND_MTP || in->kind > TORSION_ROUND_LOOKUP_GATED) {
             return torsion_fail(TORSION_ERR_INVALID, "round: unknown kind %d", in->kind);
         }
@@ -2120,16 +2196,56 @@ torsion_status q_commit(torsion_engine* eng, int32_t n) {
     return TORSION_OK;
 }
 
-torsion_status q_snapshot(torsion_engine*, int32_t) {
-    return torsion_fail(TORSION_ERR_UNSUPPORTED, "snapshot: qwen4exp has no snapshot slots");
+torsion_status q_snapshot(torsion_engine* eng, int32_t slot) {
+    return torsion_guard([&]() -> torsion_status {
+        TRY(check_slot_call(eng, slot, "snapshot"));
+        Q4Engine& e = *E(eng);
+        if (!e.ready) return torsion_fail(TORSION_ERR_INVALID, "snapshot: no sequence (call prefill)");
+        TRY(check_committed(e, "snapshot"));
+        TRY(use_device(e));
+        e.slots.drop(slot);
+        e.ready = false;
+        Call call(e);
+        TRY(flush_replay(e));
+        TRY(save_states(e, slot));
+        TRY(ck(cudaStreamSynchronize(e.stream)));
+        call.ok = true;
+        e.slots.prefix[slot].assign(e.seq_tokens.begin(), e.seq_tokens.begin() + e.p);
+        e.ready = true;
+        return TORSION_OK;
+    });
 }
 
-torsion_status q_restore(torsion_engine*, int32_t) {
-    return torsion_fail(TORSION_ERR_UNSUPPORTED, "restore: qwen4exp has no snapshot slots");
+torsion_status q_restore(torsion_engine* eng, int32_t slot) {
+    return torsion_guard([&]() -> torsion_status {
+        TRY(check_slot_call(eng, slot, "restore"));
+        Q4Engine& e = *E(eng);
+        const std::vector<int32_t>& prefix = e.slots.prefix[slot];
+        if (prefix.empty()) return torsion_fail(TORSION_ERR_INVALID, "restore: slot %d is empty", slot);
+        if (e.seq_tokens.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), e.seq_tokens.begin())) {
+            return torsion_fail(TORSION_ERR_INVALID,
+                                "restore: the KV cache no longer holds the %zu tokens of slot %d (prefill them again)",
+                                prefix.size(), slot);
+        }
+        TRY(use_device(e));
+        e.ready = false;
+        Call call(e);
+        TRY(load_states(e, slot));
+        TRY(ck(cudaStreamSynchronize(e.stream)));
+        call.ok = true;
+        accept_columns(e, 0);
+        e.round = 0;
+        e.p = static_cast<int>(prefix.size());
+        e.restored = true;
+        e.ready = true;
+        return TORSION_OK;
+    });
 }
 
-torsion_status q_drop_slot(torsion_engine*, int32_t) {
-    return torsion_fail(TORSION_ERR_UNSUPPORTED, "drop_slot: qwen4exp has no snapshot slots");
+torsion_status q_drop_slot(torsion_engine* eng, int32_t slot) {
+    TRY(check_slot_call(eng, slot, "drop_slot"));
+    E(eng)->slots.drop(slot);
+    return TORSION_OK;
 }
 
 // TODO(M6): no profile kinds are measured yet; every kind reads 0.

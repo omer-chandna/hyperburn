@@ -186,6 +186,22 @@ struct UseCounts {
     std::vector<size_t> since;  // the experts that ExpertManager::uses has counted once more since then, by key
 };
 
+// Snapshots of the recurrent states (qwen4exp_state.cuh).
+struct Slots {
+    std::vector<float*> state;                  // by slot, pinned
+    std::vector<std::vector<int32_t>> prefix;   // by slot: the tokens whose state it holds, empty = none
+
+    int count() const { return static_cast<int>(state.size()); }
+    void drop(int slot) { prefix[slot].clear(); }
+    void drop_all() {
+        for (std::vector<int32_t>& p : prefix) p.clear();
+    }
+    void release() {
+        for (float* p : state) cudaFreeHost(p);
+        state.clear();
+    }
+};
+
 // Columns of the last pass that belong to the sequence, but which a recurrent state lacks (qwen4exp_state.cuh).
 struct Due {
     std::vector<int> gdn;  // by layer, 0 for the attention layers
@@ -229,8 +245,12 @@ struct Q4Engine {
     int p = 0;                           // committed positions
     int round = 0;                       // columns of a round that waits for its commit
     Due due;
-    std::vector<int32_t> seq_tokens;     // of the committed positions, for PLE n-gram hashing, and of such a round
+    // The tokens whose keys and values the attention caches hold: those of the committed positions, which PLE's n-gram
+    // hashing reads too, and of such a round. After a restore, also the later ones, until a pass writes there.
+    std::vector<int32_t> seq_tokens;
     bool ready = false;
+    Slots slots;
+    bool restored = false;               // and no pass has run since
     // expert statistics by tier (VRAM = 0, RAM = 1, FILE = 2)
     uint64_t hits[3] = {0, 0, 0};
     uint64_t bytes_in[3] = {0, 0, 0};

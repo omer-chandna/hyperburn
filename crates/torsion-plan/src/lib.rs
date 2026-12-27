@@ -8,7 +8,7 @@
 //!    one layer's experts, else the model does not fit.
 //! 2. The RAM tier gets the RAM available at load minus a safety margin (`ram_safety`, 2 GB by
 //!    default, from `memory.ram_safety_gb`) and what the engine takes besides the tier
-//!    ([`ModelLayout::host_pinned_bytes`] and [`HOST_RUNTIME_BYTES`]), or the `ram_budget`
+//!    ([`ModelLayout::host_pinned_bytes`], its snapshot slots and [`HOST_RUNTIME_BYTES`]), or the `ram_budget`
 //!    override, which is for the tier alone. It is pinned memory, from which the GPU can copy, up
 //!    to [`pinned_ram_cap`] less what the engine pins besides the tier, and ordinary memory for
 //!    the rest. Among the experts that start in RAM (rule 3), those with the lowest ids of every
@@ -51,6 +51,9 @@ pub const HOST_BUFFER_BYTES: u64 = 128 << 20;
 /// the driver's per pinned chunk. No layout tells it; 70 to 190 MiB were measured with qwen4exp on
 /// Windows.
 pub const HOST_RUNTIME_BYTES: u64 = 256 << 20;
+/// Pinned host memory of one snapshot slot: the recurrent state after a prefix. A round figure above qwen4exp's
+/// 63.1 MiB. An engine that finds too little RAM for a slot makes fewer.
+pub const SNAPSHOT_SLOT_BYTES: u64 = 64 << 20;
 /// File-tier staging buffers an engine pins, one expert each (qwen4exp's `kFileStage`).
 pub const FILE_STAGE_SLOTS: u64 = 16;
 
@@ -251,6 +254,8 @@ pub struct PlanRequest {
     pub ram_safety: u64,
     /// VRAM left unused on top of the engine's need.
     pub vram_reserve: u64,
+    /// Snapshot slots the engine is created with, [`SNAPSHOT_SLOT_BYTES`] each. They come out of the RAM tier.
+    pub snapshot_slots: u32,
     /// `[n_moe_layers * n_experts]` how often each expert was used, from a tuning run: the most used ones of
     /// each layer start in RAM. `None` = nothing is known, and the first ones do.
     pub expert_uses: Option<Vec<u64>>,
@@ -263,6 +268,7 @@ impl PlanRequest {
             ram_budget: None,
             ram_safety: RAM_SAFETY_BYTES,
             vram_reserve: DEFAULT_VRAM_RESERVE,
+            snapshot_slots: 0,
             expert_uses: None,
         }
     }
@@ -442,6 +448,9 @@ pub fn plan(
         });
     }
 
+    // What the engine pins besides the RAM tier.
+    let engine_pinned =
+        layout.host_pinned_bytes + u64::from(req.snapshot_slots) * SNAPSHOT_SLOT_BYTES;
     let available_ram = hw.ram.available_bytes;
     let budget = match req.ram_budget {
         Some(b) => {
@@ -455,7 +464,7 @@ pub fn plan(
         // The engine's own memory comes out of the available RAM too.
         None => available_ram
             .saturating_sub(req.ram_safety)
-            .saturating_sub(layout.host_pinned_bytes + HOST_RUNTIME_BYTES),
+            .saturating_sub(engine_pinned + HOST_RUNTIME_BYTES),
     };
     let budget = budget.min(total);
 
@@ -491,7 +500,7 @@ pub fn plan(
     // Pinned memory first, in the engine's order: expert 0 of every layer, then expert 1, ... It ends
     // before the first expert that does not fit, so that the two sizes hold the tier exactly.
     let cap = pinned_ram_cap(hw);
-    let pin_cap = cap.saturating_sub(layout.host_pinned_bytes);
+    let pin_cap = cap.saturating_sub(engine_pinned);
     let mut pinned = 0u64;
     for (x, l) in (0..n_experts).flat_map(|x| (0..n_layers).map(move |l| (x, l))) {
         if expert_tier[l * n_experts + x] == TIER_RAM {
@@ -504,11 +513,11 @@ pub fn plan(
     if pinned < used {
         notes.push(format!(
             "{} MiB of the RAM tier are ordinary memory: pinned memory is kept to {} MiB ({}% of physical \
-             RAM on this OS), less {} MiB the engine pins for token_embd and staging",
+             RAM on this OS), less {} MiB the engine pins for token_embd, staging and snapshots",
             (used - pinned) >> 20,
             cap >> 20,
             pinned_ram_percent(hw),
-            layout.host_pinned_bytes >> 20
+            engine_pinned >> 20
         ));
     }
     let n_file = expert_tier.iter().filter(|t| **t == TIER_FILE).count();
