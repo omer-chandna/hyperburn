@@ -1,12 +1,18 @@
 // The qwen4exp engine's draft layer (facts §3.10) with the weights of a real model, against the scalar reference
-// R::draft_layer (native/core/ref/qwen4exp_ref.cpp). The engine reads a short prompt in two passes. The reference gets
-// the trunk's residuals from it and nothing else, and must find the same keys and values for every position, and the
-// same drafts, logits and residuals for a chain of drafts.
+// R::draft_layer (native/core/ref/qwen4exp_ref.cpp). The engine reads a short prompt in two passes and makes a chain of
+// drafts.
 //
-// The two add in different orders, so they are compared within a tolerance: each error is the root mean square of the
-// differences over that of the values. The products quantize their inputs to 8 bits, which makes much of little: with h
-// changed in its last bit, the reference's own logits move by 1e-2. A draft goes on from the one before, errors and
-// all.
+// First the caches that the prompt filled: the reference gets the trunk's residuals from the engine and nothing else.
+// Then each draft by itself: the reference gets what the engine's draft started from, which is the h, the token and the
+// cache entries of all positions before. It must not start from its own entries. They differ from the engine's in the
+// last bits, as the two add in different orders, and the products, which quantize their inputs to 8 bits, make a
+// hundred times more of that: enough to hide that attention misses a key. From equal entries the two agree to the last
+// bits of a float, except where such a bit decides how a value is rounded to 8 or 16 bits.
+//
+// An error is the root mean square of the differences over that of the values. None of this can tell whether the output
+// mixer is the fused kind or the other (§3.2), which differ in the last bits only. So its output must equal, bit by bit,
+// what the engine's mixer of the right kind makes of the same residual, and not what the other makes; check_ops.cu
+// compares both kinds with the reference.
 //
 // This program contains the engine: it needs what the engine keeps to itself. Exit code 1 on any failure. Build with
 // --use_fast_math, see CONTRIBUTING.md ("Kernel bit-equality checks"), and give it every shard of the model.
@@ -19,7 +25,7 @@
 
 namespace R = akd::ref::q4x;
 
-constexpr double kFillTolerance = 3e-3, kDraftTolerance = 5e-2;
+constexpr double kFillTolerance = 3e-3, kDraftTolerance = 1e-5;
 
 // The GPU's reciprocal of 1.m for every mantissa m, which quantizing uses.
 static __global__ void k_rcp_table(float* out) {
@@ -203,9 +209,25 @@ int main(int argc, char** argv) {
         keep_h(kFirst);
         need(desc.forward(eng, text.data() + kFirst, n - kFirst, kFirst, next.data()) == TORSION_OK, "forward");
         keep_h(n - kFirst);
-        std::vector<float> logits(e.m.cfg.vocab);
-        need(draft_chain(e, next[n - kFirst - 1], kDrafts, drafts.data(), logits.data()) == AK_OK, "draft_chain");
-        const std::vector<float> last_h = from_gpu(e.b.mtp_next, kDH);
+        // Chains of one, two and three drafts, for what each draft leaves behind.
+        struct Draft {
+            std::vector<float> logits, h_next;
+        };
+        std::array<Draft, kDrafts> made;
+        const int32_t first = next[n - kFirst - 1];
+        for (int i = 0; i < kDrafts; ++i) {
+            std::vector<float> logits(e.m.cfg.vocab);
+            need(draft_chain(e, first, i + 1, drafts.data(), logits.data()) == AK_OK, "draft_chain");
+            const auto of_last = logits.begin() + static_cast<std::ptrdiff_t>(i) * rows;
+            made[i] = {{of_last, of_last + rows}, from_gpu(e.b.mtp_next, kDH)};
+        }
+        const std::vector<float> mixed = from_gpu(e.b.cur, kD);
+        bool same[2];
+        for (const bool fused : {false, true}) {
+            const DraftMats& d = e.m.draft;
+            need(hc_mix(e, e.b.mtp_next, d.head_norm, d.head_down, d.head_up, fused, nullptr, 1) == AK_OK, "hc_mix");
+            same[fused] = from_gpu(e.b.cur, kD) == mixed;
+        }
         const Layer& L = *e.m.draft_layer();
         const int all = n + kDrafts;
         const std::vector<float> kc = floats_of(L.kc, static_cast<size_t>(all) * kKv);
@@ -223,41 +245,44 @@ int main(int argc, char** argv) {
         need(parse_all(argv[1], &pl, &header) == AK_OK, "reading the header");
         const FileWeights w(header, files, e.m.cfg.n_layers, rcp, rows);
         R::DraftCache cache;
-        std::vector<float> emb(kD), before(kDH), after(kDH), want(rows);
-        const auto step = [&](int32_t token, bool draft) {
+        std::vector<float> emb(kD), after(kDH), want(rows);
+        const auto step = [&](int32_t token, const float* before, bool draft) {
             akd::ref::dequant_row(e.m.embd_code, e.embd.row(token), emb.data(), kD);
-            R::draft_layer(w, cache, emb.data(), before.data(), e.m.cfg.eps, e.m.cfg.theta_scale,
+            R::draft_layer(w, cache, emb.data(), before, e.m.cfg.eps, e.m.cfg.theta_scale,
                            draft ? after.data() : nullptr, draft ? want.data() : nullptr, R::libm());
         };
         std::printf("expert_compute %d\n", compute);
-        for (int p = 0; p < n; ++p) {
-            step(text[p], false);
-            std::copy_n(&h[static_cast<size_t>(p) * kDH], kDH, before.begin());
-        }
-        int32_t token = next[n - kFirst - 1];
+        const std::vector<float> zeros(kDH);
+        for (int p = 0; p < n; ++p) step(text[p], p == 0 ? zeros.data() : &h[static_cast<size_t>(p - 1) * kDH], false);
+        compare("filled keys", kc.data(), cache.k.data(), cache.k.size(), kFillTolerance);
+        compare("filled values", vc.data(), cache.v.data(), cache.v.size(), kFillTolerance);
+        compare("filled indexer keys", raw.data(), cache.idx_raw.data(), cache.idx_raw.size(), kFillTolerance);
+        compare("filled pooled keys", pooled.data(), cache.idx_pooled.data(), cache.idx_pooled.size(), kFillTolerance);
+
         for (int i = 0; i < kDrafts; ++i) {
-            step(token, true);
-            before = after;
-            token = static_cast<int32_t>(std::max_element(want.begin(), want.end()) - want.begin());
-            const std::string name = "draft " + std::to_string(i + 1);
-            if (static_cast<size_t>(i + 1) * rows <= logits.size()) {
-                compare(name + ", logits", &logits[static_cast<size_t>(i) * rows], want.data(), rows, kDraftTolerance);
+            const std::string name = "draft " + std::to_string(i + 1) + ", ";
+            const size_t pos = static_cast<size_t>(n + i), blocks = pos / kIdxPool;
+            cache.k.assign(kc.begin(), kc.begin() + pos * kKv);
+            cache.v.assign(vc.begin(), vc.begin() + pos * kKv);
+            cache.idx_raw.assign(raw.begin(), raw.begin() + pos * kIdxHd);
+            cache.idx_pooled.assign(pooled.begin(), pooled.begin() + blocks * kIdxHd);
+            step(i == 0 ? first : drafts[i - 1], i == 0 ? &h[(pos - 1) * kDH] : made[i - 1].h_next.data(), true);
+            compare(name + "logits", made[i].logits.data(), want.data(), rows, kDraftTolerance);
+            compare(name + "residual", made[i].h_next.data(), after.data(), kDH, kDraftTolerance);
+            compare(name + "key", &kc[pos * kKv], &cache.k[pos * kKv], kKv, kDraftTolerance);
+            compare(name + "value", &vc[pos * kKv], &cache.v[pos * kKv], kKv, kDraftTolerance);
+            compare(name + "indexer key", &raw[pos * kIdxHd], &cache.idx_raw[pos * kIdxHd], kIdxHd, kDraftTolerance);
+            if (cache.idx_pooled.size() > blocks * kIdxHd) {
+                compare(name + "pooled key", &pooled[blocks * kIdxHd], &cache.idx_pooled[blocks * kIdxHd], kIdxHd,
+                        kDraftTolerance);
             }
-            std::printf("%s: token %d, by the reference %d\n", name.c_str(), drafts[i], token);
+            const int32_t token = static_cast<int32_t>(std::max_element(want.begin(), want.end()) - want.begin());
+            std::printf("%stoken %d, by the reference %d\n", name.c_str(), drafts[i], token);
             if (drafts[i] != token) ++g_bad;
         }
-        compare("residual of the last draft", last_h.data(), after.data(), kDH, kDraftTolerance);
-        // What the prompt filled, and behind it what the drafts wrote.
-        const auto compare_cache = [&](const char* what, const std::vector<float>& got, const std::vector<float>& ref,
-                                       size_t filled) {
-            compare(std::string("filled ") + what, got.data(), ref.data(), filled, kFillTolerance);
-            compare(std::string("the drafts' ") + what, &got[filled], &ref[filled], got.size() - filled,
-                    kDraftTolerance);
-        };
-        compare_cache("keys", kc, cache.k, static_cast<size_t>(n) * kKv);
-        compare_cache("values", vc, cache.v, static_cast<size_t>(n) * kKv);
-        compare_cache("indexer keys", raw, cache.idx_raw, static_cast<size_t>(n) * kIdxHd);
-        compare_cache("pooled keys", pooled, cache.idx_pooled, static_cast<size_t>(n / kIdxPool) * kIdxHd);
+        const bool right = same[true] && !same[false];
+        std::printf("output mixer: %s\n", right ? "fused" : "not the fused kind  FAILED");
+        if (!right) ++g_bad;
         desc.destroy(eng);
     }
     std::printf(g_bad == 0 ? "OK: 0 failures\n" : "FAIL: %d failures\n", g_bad);
