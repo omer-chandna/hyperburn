@@ -20,14 +20,24 @@ const TOO_SLOW: f64 = 1.2;
 /// Candidates between two runs of the defaults.
 const DEFAULTS_EVERY: usize = 3;
 
-/// The settings that are tuned. None of them changes what is computed, only where and when. Left out:
-/// `lookahead_extra` and `lfu_age`, for which no other value than the default was ever measured to be better;
-/// `pf_cols` and `gemv_cols`, which are about reading prompts and not decoding; and those that are for tests or
-/// limit memory.
-const SWEPT: [&str; 4] = ["cpu_threads", "promote_max", "lookahead", "expert_compute"];
+/// The decode settings that are tuned. None of them changes what is computed, only where and when.
+const DECODE_SWEPT: [&str; 5] = [
+    "cpu_threads",
+    "promote_max",
+    "lookahead",
+    "lookahead_extra",
+    "expert_compute",
+];
+/// The wide-pass prompt settings that are tuned on a longer prompt probe. None of them changes any bit.
+const PROMPT_SWEPT: [&str; 2] = ["pf_block", "pf_split"];
 
 pub(crate) fn is_swept(name: &str) -> bool {
-    SWEPT.contains(&name)
+    DECODE_SWEPT.contains(&name) || PROMPT_SWEPT.contains(&name)
+}
+
+/// Whether `name` is a prompt-reading setting timed on [`Sweep::prompt_probe`] rather than decode steps.
+pub fn is_prompt_setting(name: &str) -> bool {
+    PROMPT_SWEPT.contains(&name)
 }
 
 /// Whether an engine with these tunables has anything to tune.
@@ -49,25 +59,21 @@ impl std::fmt::Display for Candidate {
 }
 
 /// What to try on an engine with these tunables, the most promising first, because the time may run out.
-/// Empty if it has nothing to tune, and with `all_in_vram`: they are about experts that are not in VRAM, so
-/// with every one of them there (`Plan::all_in_vram`) all would be the same engine.
+/// Uses `physical_cores` for both physical and logical counts; prefer [`candidates_for`] when logical
+/// cores are known so SMT thread counts are tried too.
 pub fn candidates(tunables: &[Tunable], physical_cores: u32, all_in_vram: bool) -> Vec<Candidate> {
-    if all_in_vram {
-        return Vec::new();
-    }
-    let cores = i32::try_from(physical_cores).unwrap_or(i32::MAX);
-    // The automatic number of threads is one per core and at most 4.
-    let mut threads: Vec<i32> = [cores, cores - 1, 8, 3, 2]
-        .into_iter()
-        .filter(|t| (2..=cores).contains(t) && *t != cores.min(4))
-        .collect();
-    let mut seen = Vec::new();
-    threads.retain(|t| {
-        !seen.contains(t) && {
-            seen.push(*t);
-            true
-        }
-    });
+    candidates_for(tunables, physical_cores, physical_cores, all_in_vram)
+}
+
+/// Like [`candidates`], also including SMT `cpu_threads` counts up to `logical_cores` and wide-pass
+/// prompt settings (`pf_block`, `pf_split`). With `all_in_vram`, only GPU-side prompt block size
+/// (`pf_block`) is tried, since decode settings only affect experts missing in VRAM.
+pub fn candidates_for(
+    tunables: &[Tunable],
+    physical_cores: u32,
+    logical_cores: u32,
+    all_in_vram: bool,
+) -> Vec<Candidate> {
     let mut order = Vec::new();
     let mut add = |name: &str, values: &[i32]| {
         order.extend(values.iter().map(|v| Candidate {
@@ -75,10 +81,36 @@ pub fn candidates(tunables: &[Tunable], physical_cores: u32, all_in_vram: bool) 
             value: *v,
         }));
     };
-    add("cpu_threads", &threads);
-    add("lookahead", &[2, 0]);
-    add("promote_max", &[128, 32]);
-    add("expert_compute", &[0]);
+    if !all_in_vram {
+        let cores = i32::try_from(physical_cores).unwrap_or(i32::MAX);
+        let logical = i32::try_from(logical_cores.max(physical_cores)).unwrap_or(i32::MAX);
+        // The automatic number of threads is one per core and at most 4.
+        let mut threads: Vec<i32> = [cores, cores - 1, 8, 3, 2]
+            .into_iter()
+            .filter(|t| (2..=cores).contains(t) && *t != cores.min(4))
+            .collect();
+        if logical > cores {
+            for t in [logical.saturating_sub(2), logical] {
+                if t > cores && t <= logical {
+                    threads.push(t);
+                }
+            }
+        }
+        let mut seen = Vec::new();
+        threads.retain(|t| {
+            !seen.contains(t) && {
+                seen.push(*t);
+                true
+            }
+        });
+        add("cpu_threads", &threads);
+        add("lookahead", &[2, 0]);
+        add("lookahead_extra", &[2, 4]);
+        add("promote_max", &[128, 32]);
+        add("expert_compute", &[0]);
+        add("pf_split", &[0]);
+    }
+    add("pf_block", &[512, 256, 2048]);
     order.retain(|c| {
         tunables
             .iter()
@@ -195,6 +227,9 @@ pub struct Sweep {
     pub candidates: Vec<Candidate>,
     /// Token ids. The candidates are timed on the first, the winner on all of them.
     pub prompts: Vec<Vec<i32>>,
+    /// Optional longer prompt token ids used to time prompt-reading candidates (`pf_block`, `pf_split`).
+    /// When `None`, prompt-only candidates in `candidates` are skipped.
+    pub prompt_probe: Option<Vec<i32>>,
     /// Tokens decoded after each prompt.
     pub n_gen: usize,
     /// How often each prompt is run with the winner, and as often with the defaults, to confirm it. Fewer times,
@@ -241,6 +276,8 @@ pub struct Outcome {
     pub rows: Vec<Row>,
     /// The candidates that were faster, together, against the defaults in fresh runs. `None`: there were none.
     pub confirmation: Option<Row>,
+    /// Confirmation row for winning prompt-reading settings (`pf_block`, `pf_split`), if any.
+    pub prompt_confirmation: Option<Row>,
     /// By layer and expert, how many passes used it, over one run of the prompts. Empty if the engine has no
     /// experts.
     pub expert_uses: Vec<Vec<u64>>,
@@ -413,7 +450,17 @@ impl Sweep {
         let mut best: BTreeMap<String, (i32, f64, bool)> = BTreeMap::new();
         // The last candidate was rejected or could not be changed to, and the engine is gone.
         let mut lost = false;
-        for (i, c) in self.candidates.iter().enumerate() {
+        let decode_candidates: Vec<&Candidate> = self
+            .candidates
+            .iter()
+            .filter(|c| !is_prompt_setting(&c.name))
+            .collect();
+        let prompt_candidates: Vec<&Candidate> = self
+            .candidates
+            .iter()
+            .filter(|c| is_prompt_setting(&c.name))
+            .collect();
+        for (i, c) in decode_candidates.iter().enumerate() {
             let row = |gain, verdict| Row {
                 setting: c.to_string(),
                 gain,
@@ -470,6 +517,7 @@ impl Sweep {
             noise: 0.0,
             rows,
             confirmation: None,
+            prompt_confirmation: None,
             expert_uses: if n_experts > 0 {
                 uses.chunks(n_experts).map(<[u64]>::to_vec).collect()
             } else {
@@ -507,6 +555,226 @@ impl Sweep {
                 out.tunables = tunables;
             }
             out.confirmation = Some(row);
+        }
+
+        // Prompt-reading sweep (`pf_block`, `pf_split`) on `prompt_probe`, if provided and time remains.
+        // Overlays any confirmed decode winners as the baseline so `pf_split` is timed with them.
+        if !prompt_candidates.is_empty()
+            && let Some(probe) = self.prompt_probe.as_deref().filter(|p| !p.is_empty())
+        {
+            let prompt_base = self.values(out.tunables.iter().map(|(k, v)| (k.as_str(), *v)));
+            let prompt_values = |set: &[(&str, i32)]| {
+                let mut v = prompt_base.clone();
+                for &(name, value) in set {
+                    if let Some(i) = self.tunables.iter().position(|t| t.name == name) {
+                        v[i] = value;
+                    }
+                }
+                v
+            };
+            let run_probe = |rig: &mut dyn Rig,
+                             values: &[i32],
+                             want: Option<Hash>|
+             -> Result<(f64, Hash), Verdict> {
+                let e = match rig.engine(values) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        rig.discard();
+                        return Err(Verdict::Rejected(err.to_string()));
+                    }
+                };
+                let t0 = clock.now();
+                let prefill = e.prefill(probe, 0, &[], true);
+                let ms = (clock.now() - t0).as_secs_f64() * 1e3;
+                let h = match prefill.and_then(|p| hash(p.logits)) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        rig.discard();
+                        return Err(Verdict::Rejected(err.to_string()));
+                    }
+                };
+                if let Some(expected) = want
+                    && h != expected
+                {
+                    rig.discard();
+                    return Err(Verdict::Rejected("other logits after the prompt".into()));
+                }
+                Ok((ms, h))
+            };
+
+            let mut prompt_defaults: Vec<f64> = Vec::new();
+            let mut probe_hash: Option<Hash> = None;
+            // Budget check before baseline probes: at least `create_if(lost)` + two probe runs (conservatively
+            // estimated from `one` decode run) must fit before `self.until`.
+            let mut p_lost = lost;
+            let base_est = create_if(p_lost) + one * 2;
+            let mut base_ok = clock.now() + base_est <= self.until;
+            if base_ok {
+                for _ in 0..2 {
+                    match run_probe(rig, &prompt_base, probe_hash) {
+                        Ok((ms, h)) => {
+                            probe_hash = Some(h);
+                            prompt_defaults.push(ms);
+                            p_lost = false;
+                        }
+                        Err(_) => {
+                            base_ok = false;
+                            p_lost = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if base_ok && let Some(ref_hash) = probe_hash {
+                let p_mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len() as f64;
+                let p_noise = |xs: &[f64]| {
+                    let max = xs.iter().copied().fold(f64::MIN, f64::max);
+                    let min = xs.iter().copied().fold(f64::MAX, f64::min);
+                    max / min - 1.0
+                };
+                let one_probe = Duration::from_secs_f64(p_mean(&prompt_defaults) / 1e3);
+                let p_round = |new: bool| (one_probe + create_if(new)) * 2;
+                let mut best_p: BTreeMap<String, (i32, f64, bool)> = BTreeMap::new();
+                let mut rig_dirty = false; // current rig holds a create-only non-base candidate
+                for c in prompt_candidates {
+                    let row = |gain, verdict| Row {
+                        setting: c.to_string(),
+                        gain,
+                        verdict,
+                    };
+                    let best_p_new = best_p.values().any(|b| b.2);
+                    let spare = create_if(!best_p.is_empty());
+                    let fits = |new: bool, is_lost: bool| {
+                        let this = create_if(is_lost) + one_probe + create_if(new);
+                        let confirm = p_round(new || best_p_new) + spare;
+                        clock.now() + this + confirm <= self.until
+                    };
+                    if !fits(false, p_lost) {
+                        out.rows.push(row(None, Verdict::NotTried));
+                        continue;
+                    }
+                    let values = prompt_values(&[(c.name.as_str(), c.value)]);
+                    if p_lost && rig.engine(&prompt_base).is_err() {
+                        out.rows.push(row(None, Verdict::NotTried));
+                        continue;
+                    }
+                    p_lost = false;
+                    let change = rig.change(&values);
+                    let new = change != Change::Made;
+                    if new && !fits(true, false) {
+                        p_lost = change == Change::NoEngine;
+                        out.rows.push(row(None, Verdict::NotTried));
+                        continue;
+                    }
+                    let r = match run_probe(rig, &values, Some(ref_hash)) {
+                        Ok((ms, _)) => {
+                            if new {
+                                rig_dirty = true;
+                            }
+                            let gain = p_mean(&prompt_defaults) / ms - 1.0;
+                            let v = if gain > p_noise(&prompt_defaults).max(LEAST_GAIN) {
+                                Verdict::Faster
+                            } else {
+                                Verdict::NotFaster
+                            };
+                            row(Some(gain), v)
+                        }
+                        Err(v) => {
+                            p_lost = true;
+                            row(None, v)
+                        }
+                    };
+                    progress(&r.to_string());
+                    if r.verdict == Verdict::Faster
+                        && let Some(g) = r.gain
+                        && best_p.get(&c.name).is_none_or(|b| g > b.1)
+                    {
+                        best_p.insert(c.name.clone(), (c.value, g, new));
+                    }
+                    out.rows.push(r);
+                }
+                if !best_p.is_empty() {
+                    let p_tunables: BTreeMap<String, i32> =
+                        best_p.iter().map(|(k, v)| (k.clone(), v.0)).collect();
+                    let setting = p_tunables
+                        .iter()
+                        .map(|(k, v)| format!("{k} {v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    progress(&format!("confirming {setting}"));
+                    let pairs: Vec<(&str, i32)> =
+                        p_tunables.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                    let values = prompt_values(&pairs);
+                    let p_new = best_p.values().any(|b| b.2);
+                    let first_create = create_if(p_lost || rig_dirty);
+                    let left = self.until.saturating_sub(clock.now() + first_create);
+                    let round_s = p_round(p_new).as_secs_f64();
+                    let rounds = if round_s > 0.0 {
+                        ((left.as_secs_f64() / round_s) as usize)
+                            .clamp(1, self.confirm_rounds.max(1))
+                    } else {
+                        self.confirm_rounds.max(1)
+                    };
+                    let (mut def_ms, mut cand_ms) = (0.0, 0.0);
+                    let mut verdict = None;
+                    'confirm: for r_idx in 0..rounds {
+                        for turn in 0..2 {
+                            if (r_idx + turn) % 2 == 0 {
+                                match run_probe(rig, &prompt_base, Some(ref_hash)) {
+                                    Ok((ms, _)) => {
+                                        prompt_defaults.push(ms);
+                                        def_ms += ms;
+                                    }
+                                    Err(v) => {
+                                        verdict = Some(v);
+                                        break 'confirm;
+                                    }
+                                }
+                            } else {
+                                match run_probe(rig, &values, Some(ref_hash)) {
+                                    Ok((ms, _)) => cand_ms += ms,
+                                    Err(v) => {
+                                        verdict = Some(v);
+                                        break 'confirm;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let row = if let Some(v) = verdict {
+                        Row {
+                            setting,
+                            gain: None,
+                            verdict: v,
+                        }
+                    } else {
+                        let gain = def_ms / cand_ms - 1.0;
+                        let v = if gain > p_noise(&prompt_defaults).max(LEAST_GAIN) {
+                            Verdict::Faster
+                        } else {
+                            Verdict::NotFaster
+                        };
+                        Row {
+                            setting,
+                            gain: Some(gain),
+                            verdict: v,
+                        }
+                    };
+                    progress(&row.to_string());
+                    if row.verdict == Verdict::Faster {
+                        out.tunables.extend(p_tunables);
+                    }
+                    out.prompt_confirmation = Some(row);
+                }
+            } else {
+                for c in prompt_candidates {
+                    out.rows.push(Row {
+                        setting: c.to_string(),
+                        gain: None,
+                        verdict: Verdict::NotTried,
+                    });
+                }
+            }
         }
         out.noise = m.defaults.noise();
         out.default_tok_s = speed(all.iter().map(|p| m.defaults.mean(*p)).sum());
