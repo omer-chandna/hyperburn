@@ -27,11 +27,12 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-28, M6 in progress)
+## 2. Current Status Snapshot (2026-12-28, M6 built & benchmarked)
 
-- **State:** M6 is being built on `feat/m6-speculation-kv-prefill` (no PR yet): design
-  `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`, plan `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`.
-  Tasks 1–11, 16, and 17 are done, reviewed and green. Next is **Task 12 (KV cache in RAM, 256K)**, then Tasks 13–15.
+- **State:** All M6 plan tasks (Tasks 1–17) are implemented, reviewed, and benchmarked on `feat/m6-speculation-kv-prefill`
+  (no PR merged yet; awaiting author review before PR/merge). Design:
+  `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`, plan: `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`,
+  final numbers & v1.0 met/missed table: `docs/perf/2026-12-26-m6.md` §6.
   Details in Track B, "M6 Detailed Progress".
 - **To resume:** on the author's PC, read `.superpowers/sdd/2026-12-26-m6-speculation-kv-prefill/HANDOFF.md` first (not
   committed, like the ledger `progress.md`, briefs and reports beside it). Without that PC the GPU tests are not
@@ -105,7 +106,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
-| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress: plan Tasks 1–11, 16 and 17 done; 12–15 open | `feat/m6-speculation-kv-prefill` |
+| **M6** | Speculative decoding, prefix cache, compressed + tiered KV, sampling (ABI 5), release workflow, perf push | Tasks 1–17 done & benchmarked (`docs/perf/2026-12-26-m6.md` §6); awaiting author review before PR/merge | `feat/m6-speculation-kv-prefill` |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
 ### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine-v2`)
@@ -166,20 +167,22 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | 12 tiered KV in RAM (256K) | Done (`kv_vram_mib` create-only tunable, O(1) LRU per-layer VRAM block cache + pinned RAM backing with batched `k_kv_gather`/`k_kv_scatter`; planner budgets VRAM+RAM and subtracts KV RAM from experts/pin cap; `recommend` reports 256K; `check_ops` 0 failures; `qwen4exp_gpu` bitwise == untiered at 8K & 30K + 512 tok at min 89/45/36 MiB incl. MTP rounds & non-mod-4 restores; 32K vs 256K measured in `docs/perf/2026-12-26-m6.md` §4; pinned hashes & logit gate `0.3700 <= 0.3886` unchanged, server 3/3) |
 | 13 remaining speed candidates & `torsion tune` | Done (all §4.9 candidates decided with numbers in `docs/perf/2026-12-26-m6.md` §5; threshold-filtered `k_idx_topk` kept: 0 mismatches in `check_ops` up to 65,536 blks, 32K prefill `35.2 -> 32.7s`, 256K prefill `851 -> 800s`, 256K plain `21.57 -> 26.70 tok/s` (+23.8%), 256K spec `28.51 -> 32.96 tok/s` (+15.6%); `torsion-tune` sweeps SMT `cpu_threads`, `lookahead_extra`, `pf_block`, `pf_split` with bitwise prompt probe — confirmed `pf_block 256` `+10.2%` on `UD-Q4_K_M`) |
 | 14 release workflow | Done (`.github/workflows/release.yml`, `CONTRIBUTING.md`, `README.md`; Windows x64 `.zip` + Linux x64 `.tar.gz` with CUDA plugin & `SHA256SUMS.txt` + extracted smoke test; `workflow_dispatch` uploads artifacts only, `v*` tag push publishes Release; no tag pushed) |
-| 15 benchmark suites, docs, whole-branch review & v1.0 report | **Next: Task 15** |
+| 15 benchmark suites, docs, whole-branch review & v1.0 report | Done (`torsion bench --suite coding\|agent\|long`, same-day `UD-Q4_K_M` & `UD-Q6_K` vs `llama.cpp b13259` incl. `draft-mtp` & `llama-bench`, 256K `fp16` & `kv8`, `UD-Q6_K` GPU verification, live streaming tool-call agent check, `docs/perf/2026-12-26-m6.md` §6, main design §2/§6.8/§8, `README.md`, whole-branch review) |
 
-- **Measured on `UD-Q4_K_M`, `--ctx 32768`:** speculative decoding 61.8 tok/s geomean (thinking on) and 76.5 tok/s (thinking
-  off) in the quiet GPU test (plain 43.9 tok/s; goal 75; +37.5% median in alternating bench under desktop bursts; Q6_K +26.8%). A first prompt of 6,144
-  tokens takes **5.59 s** (1,098.5 tok/s; goal 6 s met; 34.1 s before M6, 6.83 s before Task 17; Q6_K 9.23 s -> 8.42 s). Follow-ups:
-  0.46 s for 150 tokens (goal 0.5 s), 1.17–1.25 s for 750 (goal 1 s). Logit distance **0.3700** (bound 0.3886, 374/384 next tokens equal).
+- **Final M6 measurements (2026-12-28, `--ctx 32768`, `UD-Q4_K_M` / `UD-Q6_K`, `docs/perf/2026-12-26-m6.md` §6):**
+  - Coding decode geomean (default think=on): `UD-Q4_K_M` **`57.4 tok/s`** (`61.8` quiet; `76.5` think=off quiet; v1.0 goal 75 missed on think=on) vs `llama.cpp b13259` best `37.7 tok/s` (`draft-mtp`, **`+52.3%`**); `UD-Q6_K` **`50.3 tok/s`** vs `34.9 tok/s` (**`+44.1%`**).
+  - Agent turns (`UD-Q4_K_M`, 32K): `first_6k` **`5.98 s`** (`1,027.4 tok/s`, goal `<= 6 s` **met**; `llama.cpp` `30.8 s`, `5.1×` faster), `followup_150` **`0.494 s`** default / **`0.469 s`** tuned (goal `<= 0.5 s` **met**; `llama.cpp` `2.69 s`, `5.4–5.7×` faster), `followup_750` **`1.302 s`** default / **`1.276 s`** tuned (goal `<= 1.0 s` **missed**; `llama.cpp` `5.28 s`, `4.1×` faster); `UD-Q6_K` `7.07 s` / `0.939 s` / `2.034 s`.
+  - Long context (`UD-Q4_K_M`, 256K): default `fp16` (tiered RAM) `799.6 s` prefill, `26.70 tok/s` plain (`-26.4%` vs 32K) / `32.96 tok/s` spec (`-54.9%`, goal `<= 15%` **missed** on 32 GB RAM); explicit `--kv kv8` fits 256K in VRAM, `408.2 s` prefill (`637 tok/s`), **`44.2 tok/s`** vs `44.6 tok/s` at 32K (**`-0.9%`**).
+  - Correctness: `qwen4exp` logit distance **`0.3700`** (bound `0.3886`, `374/384` next tokens equal); `qwen35` 6/6 and `qwen35_gpu` unchanged; `UD-Q6_K` GPU verification (`loads_and_reports_info`, `rounds_with_drafts_equal_plain_decoding`) passed `2/2`; streaming 4-turn OpenAI tool-call loop passed against `torsion serve` (`ALL_TESTS_PASSED`, `opencode` usage attribution, prefix reuse `0->588`).
 - **Draft layer:** its first draft is the next greedy token in 75–94 % of the cases, depending on the prompt.
 - **Rules that must stay true:** speculative output equals plain greedy output, token for token; pinned hashes, the logit bound
   and the reference data are not edited; `qwen35` keeps its bits, speed and draft policy. One exception: Task 17 makes
   Torsion's own hashes anew, once. llama.cpp's reference and the bound (0.3886) stay.
 - **Open points:** the cause of a rare "GPU gave up waiting" after 1 s is not proven; the GPU's timer stepping back is
-  suspected. Such jumps no longer end a wait and are logged. The GPU suite has not been run on `UD-Q6_K` in M6.
+  suspected. Such jumps no longer end a wait and are logged. Headless `opencode run --standalone` v2.3.2 hung in its own
+  Windows `serve --stdio` startup, so the interactive OpenCode C1 live gate remains on the manual checklist alongside C2–C4.
 - **For `git bisect`:** `04af0e7`, `84e2ba6`, `cf60a64` and `f87f9aa` do not build alone; `d3f808b` repairs them.
-- **After M6:** the rename of code, CLI and documents to Hyperburn, on a branch of its own.
+- **After M6:** author decision on remaining v1.0 gaps vs follow-up perf work, and the rename of code, CLI and documents to Hyperburn on a branch of its own.
 
 ---
 
