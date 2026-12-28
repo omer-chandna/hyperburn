@@ -1,6 +1,14 @@
 # torsion
 an open source inference engine for your pc 
 
+## Prebuilt releases
+
+Release archives for Windows x64 (`.zip`) and Linux x64 (`.tar.gz`) are published on GitHub Releases
+for tagged versions (`v*`), along with `SHA256SUMS.txt`. Each archive contains the `torsion` binary
+and its CUDA plugin (`torsion_cuda.dll` / `libtorsion_cuda.so`, built for Ampere through Blackwell,
+`sm_80`–`sm_120`). Extract the archive, keep the plugin next to the binary, and verify with
+`torsion --version` and `torsion recommend`.
+
 ## Build from source
 
 Prerequisites: Rust (install with [rustup](https://rustup.rs)), CMake 3.24 or newer, and a C++17 compiler.

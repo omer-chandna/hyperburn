@@ -1,0 +1,199 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TORSION_CUDA_ARCHS: "80-real;86-real;89-real;90-real;120-real;120-virtual"
+
+jobs:
+  build-linux:
+    name: release (linux-x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    env:
+      CUDA_PATH: /usr/local/cuda
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates git cmake ninja-build build-essential tar
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Determine archive label
+        id: meta
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            ver="${GITHUB_REF_NAME}"
+          else
+            ver="dry-run-${GITHUB_SHA::7}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "stem=torsion-${ver}-x86_64-unknown-linux-gnu" >> "$GITHUB_OUTPUT"
+      - name: Build release binary and CUDA plugin
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --release --features cuda -p torsion-cli
+      - name: Package archive and checksum
+        env:
+          STEM: ${{ steps.meta.outputs.stem }}
+        run: |
+          stage="$RUNNER_TEMP/stage/$STEM"
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$stage" "$dist"
+          cp target/release/torsion "$stage/torsion"
+          cp target/release/libtorsion_cuda.so "$stage/libtorsion_cuda.so"
+          cp LICENSE README.md "$stage/"
+          tar -C "$RUNNER_TEMP/stage" -czf "$dist/${STEM}.tar.gz" "$STEM"
+          (cd "$dist" && sha256sum "${STEM}.tar.gz" > "${STEM}.tar.gz.sha256")
+          cat "$dist/${STEM}.tar.gz.sha256"
+      - name: Smoke test extracted archive
+        env:
+          STEM: ${{ steps.meta.outputs.stem }}
+        run: |
+          smoke="$RUNNER_TEMP/smoke"
+          home="$RUNNER_TEMP/smoke-home"
+          mkdir -p "$smoke" "$home"
+          tar -xzf "$RUNNER_TEMP/dist/${STEM}.tar.gz" -C "$smoke"
+          test -x "$smoke/$STEM/torsion"
+          test -f "$smoke/$STEM/libtorsion_cuda.so"
+          TORSION_HOME="$home" "$smoke/$STEM/torsion" --version
+          TORSION_HOME="$home" "$smoke/$STEM/torsion" recommend
+      - name: Upload Linux archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            ${{ runner.temp }}/dist/*.tar.gz
+            ${{ runner.temp }}/dist/*.sha256
+          if-no-files-found: error
+
+  build-windows:
+    name: release (windows-x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Install Ninja
+        shell: pwsh
+        run: choco install ninja -y --no-progress
+      - name: Install CUDA Toolkit 12.8.1
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.8.1'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+      - name: Determine archive label
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME
+          } else {
+            $ver = "dry-run-" + $env:GITHUB_SHA.Substring(0, 7)
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "stem=torsion-$ver-x86_64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Build release binary and CUDA plugin
+        shell: pwsh
+        run: |
+          if (-not $env:CUDA_PATH) { throw "CUDA_PATH is not set" }
+          $env:TORSION_CUDA_PATH = $env:CUDA_PATH
+          cargo build --release --features cuda -p torsion-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package archive and checksum
+        shell: pwsh
+        env:
+          STEM: ${{ steps.meta.outputs.stem }}
+        run: |
+          $stem = $env:STEM
+          $stage = Join-Path $env:RUNNER_TEMP "stage\$stem"
+          $dist = Join-Path $env:RUNNER_TEMP "dist"
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+          Copy-Item "target\release\torsion.exe" (Join-Path $stage "torsion.exe")
+          Copy-Item "target\release\torsion_cuda.dll" (Join-Path $stage "torsion_cuda.dll")
+          Copy-Item "LICENSE", "README.md" $stage
+          $zip = Join-Path $dist "$stem.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $stem.zip" | Set-Content -Path "$zip.sha256" -NoNewline -Encoding ascii
+          "`n" | Add-Content -Path "$zip.sha256" -NoNewline -Encoding ascii
+          Get-Content "$zip.sha256"
+      - name: Smoke test extracted archive
+        shell: pwsh
+        env:
+          STEM: ${{ steps.meta.outputs.stem }}
+        run: |
+          $stem = $env:STEM
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke"
+          $homeDir = Join-Path $env:RUNNER_TEMP "smoke-home"
+          New-Item -ItemType Directory -Force -Path $smoke, $homeDir | Out-Null
+          Expand-Archive -Path (Join-Path $env:RUNNER_TEMP "dist\$stem.zip") -DestinationPath $smoke -Force
+          $exe = Join-Path $smoke "$stem\torsion.exe"
+          $dll = Join-Path $smoke "$stem\torsion_cuda.dll"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          if (-not (Test-Path $dll)) { throw "missing $dll" }
+          $env:TORSION_HOME = $homeDir
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe recommend
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            ${{ runner.temp }}/dist/*.zip
+            ${{ runner.temp }}/dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: checksums and release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*-x86_64
+          path: dist
+          merge-multiple: true
+      - name: Assemble SHA256SUMS.txt
+        run: |
+          cd dist
+          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload combined checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/*.tar.gz \
+            dist/*.zip \
+            dist/SHA256SUMS.txt \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

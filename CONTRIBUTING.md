@@ -39,6 +39,20 @@ Enable it with the `cuda` cargo feature (`cargo build --features cuda`); it need
 The plugin is copied next to the `torsion` binary in `target/<profile>/`. CI has a compile-only CUDA
 job (no GPU).
 
+## Release archives
+
+`.github/workflows/release.yml` builds Windows x64 (`.zip`) and Linux x64 (`.tar.gz`) release
+archives containing the `torsion` binary, the CUDA plugin (`torsion_cuda.dll` / `libtorsion_cuda.so`,
+compiled for `TORSION_CUDA_ARCHS="80-real;86-real;89-real;90-real;120-real;120-virtual"`), `LICENSE`,
+and `README.md`, alongside `SHA256SUMS.txt`. Each build extracts the archive into a clean directory
+and smoke-tests `torsion --version` and `torsion recommend`.
+
+- **Dry run (on demand):** trigger the `Release` workflow manually (`workflow_dispatch`) to build,
+  smoke-test, and upload the archives and `SHA256SUMS.txt` as workflow artifacts without publishing a
+  GitHub Release.
+- **Publish (tag push):** pushing a `v*` tag (e.g. `v1.0.0`) runs the same builds and publishes the
+  archives and `SHA256SUMS.txt` as a GitHub Release. Tagging and publishing stay with the maintainer.
+
 ## GPU and model tests
 
 Tests that need an NVIDIA GPU, a real model or llama.cpp are `#[ignore]`d, so `cargo test` skips
