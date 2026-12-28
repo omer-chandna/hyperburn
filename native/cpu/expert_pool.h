@@ -10,6 +10,9 @@ namespace torsion::cpu {
 // The physical cores this process may use, at least 1. Logical processors where the cores cannot be told apart.
 int physical_core_count();
 
+// Logical processors (including SMT threads) available to this process, at least physical_core_count().
+int logical_core_count();
+
 // Tells the CPU that the calling thread spins.
 void cpu_pause();
 

@@ -397,10 +397,11 @@ bool coin(uint64_t n) {
     return ((z ^ (z >> 31)) & 1) != 0;
 }
 
-void run_jobs(Hybrid& hy) {
+void run_jobs(Hybrid& hy, torsion::cpu::ExpertPool* pool = nullptr) {
     if (hy.jobs.empty()) return;
+    torsion::cpu::ExpertPool* p = pool ? pool : hy.pool.get();
     const auto t0 = std::chrono::steady_clock::now();
-    hy.pool->run(hy.jobs.data(), static_cast<int>(hy.jobs.size()));
+    p->run(hy.jobs.data(), static_cast<int>(hy.jobs.size()));
     hy.cpu_ms += ms_since(t0);
     hy.jobs.clear();
 }
@@ -644,6 +645,7 @@ public:
             cudaGetLastError();  // a failed launch would fail the next call as well
         }
         if (e.hy.pool) e.hy.pool->end();
+        if (e.hy.wide_pool) e.hy.wide_pool->end();
     }
     Call(const Call&) = delete;
     Call& operator=(const Call&) = delete;
@@ -658,6 +660,7 @@ public:
         if (!e.hy.timed_out || cudaPeekAtLastError() != cudaSuccess || !abandon()) return false;
         if (cudaStreamQuery(e.stream) != cudaSuccess || cudaStreamQuery(e.copy_stream) != cudaSuccess) return false;
         if (e.hy.pool) e.hy.pool->end();  // passes that do not wait do not need it
+        if (e.hy.wide_pool) e.hy.wide_pool->end();
         begin();
         may_wait = false;
         return true;

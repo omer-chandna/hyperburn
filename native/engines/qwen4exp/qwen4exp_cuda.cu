@@ -2080,7 +2080,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
             }
         }
     } guard{e};
-    if (wp.cpu) e.hy.pool->begin();
+    if (wp.cpu) (e.hy.wide_pool ? e.hy.wide_pool : e.hy.pool)->begin();
     if (!ex.full_preload) {
         // The counts are whole numbers: among equals, what was known before decides.
         for (size_t k = 0; k < w.worth.size(); ++k) {
@@ -2531,6 +2531,18 @@ void apply_tunables(Q4Engine& e, const std::array<int32_t, kTCount>& t) {
     if (threads != hy.threads) {
         hy.pool.reset(new torsion::cpu::ExpertPool(threads));
         hy.threads = threads;
+    }
+    const int wide_threads = t[kTCpuThreads] > 0
+                                 ? threads
+                                 : std::min(kCpuThreadsDefault * 2, torsion::cpu::logical_core_count());
+    if (wide_threads > threads) {
+        if (wide_threads != hy.wide_threads) {
+            hy.wide_pool.reset(new torsion::cpu::ExpertPool(wide_threads));
+            hy.wide_threads = wide_threads;
+        }
+    } else {
+        hy.wide_pool.reset();
+        hy.wide_threads = 0;
     }
     hy.on = t[kTExpertCompute] != 0;
     hy.scatter = t[kTExpertCompute] == 2;

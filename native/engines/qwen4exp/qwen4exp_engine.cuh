@@ -154,7 +154,9 @@ struct Wide {
 struct Hybrid {
     Handoff* h = nullptr;  // pinned
     std::unique_ptr<torsion::cpu::ExpertPool> pool;
+    std::unique_ptr<torsion::cpu::ExpertPool> wide_pool;  // SMT pool for wide passes when cpu_threads == 0
     int threads = 0;        // asked of the pool
+    int wide_threads = 0;   // asked of wide_pool (0 = use pool)
     bool on = false;        // expert_compute 1 or 2; needs h and pool
     std::vector<torsion::cpu::ExpertJob> jobs;
     bool scatter = false;   // expert_compute 2
