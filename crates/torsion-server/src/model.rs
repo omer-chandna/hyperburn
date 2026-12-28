@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
-use torsion_gguf::GgufFile;
+use torsion_gguf::{GgufFile, SamplingDefaults};
 use torsion_runtime::{Finish, GenRequest, PrefixCache, RuntimeError, snap_points};
 use torsion_sys::engine::{Engine, EngineDesc, ModelInfo, NativeEngine, Status};
 use torsion_tokenizer::{ChatTemplate, Tokenizer};
@@ -287,6 +287,7 @@ struct Text {
     im_start: Option<i32>,
     user: Vec<i32>,
     tool_user: Vec<i32>,
+    sampling: SamplingDefaults,
 }
 
 struct Loaded {
@@ -540,6 +541,7 @@ impl Worker {
             max_new,
             stop: t.tok.stop_ids(),
             reuse: None,
+            sampling: req.resolve_sampling(t.sampling),
         };
         let run = l
             .cache
@@ -662,12 +664,14 @@ fn load_text(path: &Path) -> Result<Text, (Unusable, String)> {
     let gguf = GgufFile::open(path).map_err(|e| show(Unusable::NotGguf, &e))?;
     let tok = Tokenizer::from_gguf(&gguf).map_err(|e| show(Unusable::Unsupported, &e))?;
     let template = ChatTemplate::from_gguf(&gguf).map_err(|e| show(Unusable::Unsupported, &e))?;
+    let sampling = gguf.sampling_defaults();
     Ok(Text {
         im_start: tok.id("<|im_start|>"),
         user: tok.encode("user"),
         tool_user: tok.encode("user\n<tool_response>"),
         tok,
         template,
+        sampling,
     })
 }
 
@@ -811,8 +815,7 @@ fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<
     // On failure `engine` is dropped here, so nothing stays loaded.
     check_loaded(&spec.name, info)?;
     eprintln!(
-        "[serve] loaded {} on {} (context {}, {} MiB of VRAM); decoding is greedy, so \
-         temperature, top_p and top_k are ignored",
+        "[serve] loaded {} on {} (context {}, {} MiB of VRAM)",
         spec.name,
         spec.engine.name(),
         info.max_seq,

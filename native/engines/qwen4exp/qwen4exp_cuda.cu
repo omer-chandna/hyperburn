@@ -43,6 +43,7 @@
 #include "qwen4exp_columns.cuh"
 #include "qwen4exp_engine.cuh"
 #include "qwen4exp_experts.cuh"
+#include "sample.cuh"
 #include "qwen4exp_fused.cuh"
 #include "qwen4exp_hybrid.cuh"
 #include "qwen4exp_model.cuh"
@@ -1347,11 +1348,19 @@ ak_status lm_head(const Q4Engine& e, int n, int vocab) {
     return ck(cudaGetLastError());
 }
 
-// §3.5: output head mixer, LM head and argmax for the last n_out of T columns (logits[0..n_out)).
-ak_status output_head(const Q4Engine& e, int T, int n_out) {
+// §3.5: output head mixer, LM head and argmax (or sampling) for the last n_out of T columns at
+// positions pos0 + (T - n_out) .. pos0 + T - 1 (logits[0..n_out)).
+ak_status output_head(const Q4Engine& e, int T, int pos0, int n_out) {
     const float* Rl = e.b.R + static_cast<size_t>(T - n_out) * kDH;
     TRY(hc_mix(e, Rl, e.m.out_hc_norm, e.m.out_hc_down, e.m.out_hc_up, false, nullptr, n_out));
-    return lm_head(e, n_out, e.m.cfg.vocab);
+    if (!e.sampling_on) return lm_head(e, n_out, e.m.cfg.vocab);
+    const Bufs& b = e.b;
+    const int vocab = e.m.cfg.vocab;
+    Mat output = e.m.output;
+    output.rows = vocab;
+    TRY(gemv(e, output, b.cq, b.cd, b.logits, vocab, n_out));
+    return ck(torsion::cuda::launch_sample_columns(b.logits, vocab, n_out, pos0 + (T - n_out), e.sampling, b.arg,
+                                                   e.stream));
 }
 
 // ---- The draft layer (§3.10, qwen4exp_mtp.cuh)
@@ -1669,7 +1678,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
         TRY(wide_experts(e, wp, tokens, pos0, l));
     }
     TRY(ck(cudaGetLastError()));
-    if (n_out > 0) TRY(output_head(e, T, n_out));
+    if (n_out > 0) TRY(output_head(e, T, pos0, n_out));
     if (e.m.cfg.draft_layer) {
         TRY(mtp_fill(e, T, pos0));
         const auto keep = [&](int pos, float* to) {
@@ -1747,7 +1756,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
     TRY(ck(cudaGetLastError()));
     {
         const Away away(e);
-        if (n_out > 0) TRY(output_head(e, T, n_out));
+        if (n_out > 0) TRY(output_head(e, T, pos0, n_out));
         if (e.m.cfg.draft_layer) {
             TRY(ck(cudaEventRecord(e.ev_fill[0], e.stream)));
             TRY(mtp_fill(e, T, pos0));
@@ -1819,7 +1828,7 @@ ak_status load_kernels(const Model& m, const std::set<std::pair<int, int>>& shap
         kernel_of(k_hand_post), kernel_of(k_hand_table), kernel_of(k_hand_wait), kernel_of(k_hand_fetch),
         kernel_of(k_predict),
         // Output
-        kernel_of(k_argmax), kernel_of(k_argmax_final),
+        kernel_of(k_argmax), kernel_of(k_argmax_final), kernel_of(torsion::cuda::k_sample_columns),
     };
     collect_tc_kernels(kernels);
     for (const auto& [code, K] : shapes) {
@@ -2648,6 +2657,21 @@ torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
     return TORSION_OK;
 }
 
+torsion_status q_set_sampling(torsion_engine* eng, const torsion_sampling* s) {
+    if (!eng) return torsion_fail(TORSION_ERR_INVALID, "set_sampling: NULL engine");
+    const char* msg = nullptr;
+    if (!torsion::sample::validate(s, &msg)) return torsion_fail(TORSION_ERR_INVALID, "%s", msg);
+    Q4Engine& e = *E(eng);
+    if (torsion::sample::is_greedy(s)) {
+        e.sampling_on = false;
+        e.sampling = {};
+    } else {
+        e.sampling_on = true;
+        e.sampling = *s;
+    }
+    return TORSION_OK;
+}
+
 const char* const kArchitectures[] = {"qwen4exp"};
 
 }  // namespace
@@ -2656,7 +2680,7 @@ const torsion_engine_desc& torsion_qwen4exp_cuda_desc() {
     static const torsion_engine_desc desc = {
         "qwen4exp",   "cuda",     kArchitectures, 1,          80,        kTunables, kTCount,
         q_vram_bytes, q_create,   q_destroy,      q_prefill,  q_forward, q_round,   q_commit,
-        q_snapshot,   q_restore,  q_drop_slot,    q_profile,  q_expert_stats, q_set_tunables,
+        q_snapshot,   q_restore,  q_drop_slot,    q_profile,  q_expert_stats, q_set_tunables, q_set_sampling,
     };
     return desc;
 }

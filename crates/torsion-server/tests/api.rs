@@ -917,3 +917,175 @@ async fn stream_with_tool_call_keeps_chunk_order() {
     want.extend(["tool_calls", "finish", "usage", "done"]);
     assert_eq!(kinds, want, "{events:?}");
 }
+
+#[tokio::test]
+async fn sampling_reaches_the_engine_across_all_apis_and_uses_file_defaults() {
+    use torsion_gguf::Value as GgufValue;
+    use torsion_gguf::testutil::GgufBuilder;
+    use torsion_server::{AppState, ModelSource, ModelSpec, ServeError, router};
+    use torsion_sys::engine::builtin_engines;
+
+    struct SampleSource {
+        _dir: tempfile::TempDir,
+        plain: std::path::PathBuf,
+        with_defaults: std::path::PathBuf,
+    }
+    impl ModelSource for SampleSource {
+        fn resolve(&self, name: &str) -> Result<ModelSpec, ServeError> {
+            let gguf = match name {
+                "toy-plain" => self.plain.clone(),
+                "toy-defaults" => self.with_defaults.clone(),
+                other => return Err(ServeError::UnknownModel(other.into())),
+            };
+            let engine = builtin_engines()
+                .into_iter()
+                .find(|d| d.name() == "toy")
+                .unwrap();
+            Ok(ModelSpec {
+                name: name.into(),
+                gguf,
+                engine,
+            })
+        }
+        fn list(&self) -> Vec<String> {
+            vec!["toy-plain".into(), "toy-defaults".into()]
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.gguf");
+    std::fs::write(&plain, model_gguf(false)).unwrap();
+    let base_gguf = torsion_gguf::GgufFile::open(&plain).unwrap();
+    let mut b = GgufBuilder::new();
+    for (k, v) in base_gguf.metadata {
+        b = b.kv(&k, v);
+    }
+    let with_defaults = dir.path().join("defaults.gguf");
+    std::fs::write(
+        &with_defaults,
+        b.kv("general.sampling.temp", GgufValue::F32(1.4))
+            .kv("general.sampling.top_p", GgufValue::F32(0.85))
+            .kv("general.sampling.top_k", GgufValue::I32(12))
+            .build(),
+    )
+    .unwrap();
+
+    let cfg = config(8192);
+    let state = AppState::new(
+        &cfg,
+        Arc::new(SampleSource {
+            _dir: dir,
+            plain,
+            with_defaults,
+        }),
+    )
+    .unwrap();
+    let listener = torsion_server::bind(&cfg).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router(state)).await });
+
+    // 1. OpenAI /v1/chat/completions: greedy vs seeded sampling vs edge values vs 400 validation.
+    let greedy_req = json!({"model": "toy-plain", "max_tokens": 24,
+        "messages": [{"role": "user", "content": "hello sampling"}]});
+    let (st, greedy) = post_json(addr, "/v1/chat/completions", &greedy_req).await;
+    assert_eq!(st, 200, "{greedy}");
+
+    let sampled_req = json!({"model": "toy-plain", "max_tokens": 24,
+        "temperature": 1.4, "top_p": 0.85, "top_k": 12, "seed": 4242,
+        "messages": [{"role": "user", "content": "hello sampling"}]});
+    let (st, s1) = post_json(addr, "/v1/chat/completions", &sampled_req).await;
+    assert_eq!(st, 200, "{s1}");
+    let (st, s2) = post_json(addr, "/v1/chat/completions", &sampled_req).await;
+    assert_eq!(st, 200, "{s2}");
+    assert_eq!(content(&s1), content(&s2), "same seed must match");
+    assert_ne!(
+        content(&s1),
+        content(&greedy),
+        "sampling must differ from greedy"
+    );
+
+    // Edge cases: temperature 0, top_p 0, top_k 1 all produce greedy; huge temp succeeds.
+    for extra in [
+        json!({"temperature": 0.0, "top_p": 0.8, "top_k": 8, "seed": 4242}),
+        json!({"temperature": 1.4, "top_p": 0.0, "top_k": 8, "seed": 4242}),
+        json!({"temperature": 1.4, "top_p": 0.8, "top_k": 1, "seed": 4242}),
+    ] {
+        let mut req = greedy_req.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let (st, r) = post_json(addr, "/v1/chat/completions", &req).await;
+        assert_eq!(st, 200, "{r}");
+        assert_eq!(content(&r), content(&greedy), "edge case {extra}");
+    }
+    let mut huge = greedy_req.clone();
+    huge["temperature"] = json!(1e30);
+    huge["seed"] = json!(7);
+    let (st, r_huge) = post_json(addr, "/v1/chat/completions", &huge).await;
+    assert_eq!(st, 200, "{r_huge}");
+    assert!(r_huge["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+
+    // Invalid parameters return 400.
+    for bad in [
+        json!({"temperature": -0.5}),
+        json!({"top_p": 1.5}),
+        json!({"top_k": -1}),
+    ] {
+        let mut req = greedy_req.clone();
+        for (k, v) in bad.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let (st, _) = post_json(addr, "/v1/chat/completions", &req).await;
+        assert_eq!(st, 400, "bad={bad}");
+    }
+
+    // 2. File defaults (`general.sampling.*`) apply when the request omits them, and are
+    // overridden by explicit request fields.
+    let from_file = json!({"model": "toy-defaults", "max_tokens": 24, "seed": 4242,
+        "messages": [{"role": "user", "content": "hello sampling"}]});
+    let (st, d_out) = post_json(addr, "/v1/chat/completions", &from_file).await;
+    assert_eq!(st, 200, "{d_out}");
+    assert_eq!(
+        content(&d_out),
+        content(&s1),
+        "omitted fields should inherit general.sampling.*"
+    );
+    let override_greedy = json!({"model": "toy-defaults", "max_tokens": 24, "temperature": 0,
+        "messages": [{"role": "user", "content": "hello sampling"}]});
+    let (st, d_greedy) = post_json(addr, "/v1/chat/completions", &override_greedy).await;
+    assert_eq!(st, 200, "{d_greedy}");
+    assert_eq!(content(&d_greedy), content(&greedy));
+
+    // 3. Anthropic `/v1/messages` propagates sampling and inherits file defaults.
+    let anth_req = json!({"model": "toy-defaults", "max_tokens": 24, "seed": 4242,
+        "messages": [{"role": "user", "content": "hello sampling"}]});
+    let (st, a_def) = post_json(addr, "/v1/messages", &anth_req).await;
+    assert_eq!(st, 200, "{a_def}");
+    assert_eq!(a_def["content"][0]["text"].as_str().unwrap(), content(&s1));
+    let anth_zero = json!({"model": "toy-defaults", "max_tokens": 24, "temperature": 0,
+        "messages": [{"role": "user", "content": "hello sampling"}]});
+    let (st, a_g) = post_json(addr, "/v1/messages", &anth_zero).await;
+    assert_eq!(st, 200, "{a_g}");
+    assert_eq!(
+        a_g["content"][0]["text"].as_str().unwrap(),
+        content(&greedy)
+    );
+
+    // 4. OpenAI Responses `/v1/responses` propagates sampling and inherits file defaults.
+    let resp_req = json!({"model": "toy-defaults", "max_output_tokens": 24, "seed": 4242,
+        "input": "hello sampling"});
+    let (st, r_def) = post_json(addr, "/v1/responses", &resp_req).await;
+    assert_eq!(st, 200, "{r_def}");
+    assert_eq!(
+        r_def["output"][0]["content"][0]["text"].as_str().unwrap(),
+        content(&s1)
+    );
+    let resp_zero = json!({"model": "toy-defaults", "max_output_tokens": 24, "temperature": 0,
+        "input": "hello sampling"});
+    let (st, r_g) = post_json(addr, "/v1/responses", &resp_zero).await;
+    assert_eq!(st, 200, "{r_g}");
+    assert_eq!(
+        r_g["output"][0]["content"][0]["text"].as_str().unwrap(),
+        content(&greedy)
+    );
+}

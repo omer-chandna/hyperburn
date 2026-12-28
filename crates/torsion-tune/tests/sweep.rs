@@ -163,6 +163,12 @@ impl Engine for Toy {
         self.values = values.to_vec();
         Ok(())
     }
+    fn set_sampling(
+        &mut self,
+        sampling: Option<torsion_sys::engine::Sampling>,
+    ) -> Result<(), EngineError> {
+        self.inner.set_sampling(sampling)
+    }
 }
 
 /// `cpu_threads` 0..16 and `lookahead` 0..4, default 0 and 1.

@@ -65,7 +65,7 @@ impl IntoResponse for AnthropicError {
 }
 
 /// A Messages request as the internal chat request (spec §5.4). Fields it does not use (`thinking`, `metadata`,
-/// `temperature`, `cache_control`, ...) are ignored.
+/// `cache_control`, ...) are ignored.
 pub(crate) fn to_chat(body: &Value) -> Result<ChatRequest, AnthropicError> {
     let turns = body
         .get("messages")
@@ -107,7 +107,33 @@ pub(crate) fn to_chat(body: &Value) -> Result<ChatRequest, AnthropicError> {
         .map(|ts| ts.iter().filter_map(function).collect())
         .unwrap_or_default();
     let none = body.pointer("/tool_choice/type").and_then(Value::as_str) == Some("none");
-    Ok(ChatRequest {
+    let opt_f64 = |name: &str| -> Result<Option<f64>, AnthropicError> {
+        match body.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .map(Some)
+                .ok_or_else(|| AnthropicError::invalid(format!("`{name}` must be a number"))),
+        }
+    };
+    let opt_i64 = |name: &str| -> Result<Option<i64>, AnthropicError> {
+        match body.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_i64()
+                .map(Some)
+                .ok_or_else(|| AnthropicError::invalid(format!("`{name}` must be an integer"))),
+        }
+    };
+    let seed = match body.get("seed") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .or_else(|| v.as_i64().map(|i| i as u64))
+                .ok_or_else(|| AnthropicError::invalid("`seed` must be an integer"))?,
+        ),
+    };
+    let req = ChatRequest {
         model: body.get("model").and_then(Value::as_str).map(str::to_owned),
         messages: fold_system(messages),
         tools: (!tools.is_empty()).then_some(tools),
@@ -115,9 +141,15 @@ pub(crate) fn to_chat(body: &Value) -> Result<ChatRequest, AnthropicError> {
         stream: body.get("stream").and_then(Value::as_bool),
         max_tokens: body.get("max_tokens").and_then(Value::as_u64),
         stop: body.get("stop_sequences").cloned(),
+        temperature: opt_f64("temperature")?,
+        top_p: opt_f64("top_p")?,
+        top_k: opt_i64("top_k")?,
+        seed,
         output_floor: Some(OUTPUT_FLOOR),
         ..ChatRequest::default()
-    })
+    };
+    req.check()?;
+    Ok(req)
 }
 
 /// Text of the blocks a model can read; images and documents are named, thinking is dropped.
@@ -507,6 +539,8 @@ mod tests {
         assert_eq!(r.max_new(), Some(32000));
         assert_eq!(r.output_floor, Some(OUTPUT_FLOOR));
         assert_eq!(r.stop_strings(), vec!["END".to_string()]);
+        assert_eq!(r.temperature, Some(0.5));
+        assert_eq!(r.top_k, Some(3));
         assert!(!r.count_only);
         assert!(to_chat(&json!({"messages": []})).is_err());
         assert!(to_chat(&json!({"messages": "no"})).is_err());

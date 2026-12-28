@@ -121,6 +121,7 @@ fn run(e: &mut NativeEngine, prompt: &[i32], max_new: usize) -> GenOutput {
         max_new,
         stop: &[],
         reuse: None,
+        sampling: None,
     };
     generate(e, &req, &mut |_| ControlFlow::Continue(())).expect("generate")
 }
@@ -176,6 +177,7 @@ fn fills_the_context_exactly() {
         max_new: max_new + 1,
         stop: &[],
         reuse: None,
+        sampling: None,
     };
     let err = generate(&mut e, &req, &mut |_| ControlFlow::Continue(()));
     assert_eq!(
@@ -369,6 +371,7 @@ fn req(prompt: &[i32], max_new: usize) -> GenRequest<'_> {
         max_new,
         stop: &[],
         reuse: None,
+        sampling: None,
     }
 }
 
@@ -721,5 +724,97 @@ fn llama_agreement_on_reference_prompts() {
     assert!(
         disagree.is_empty(),
         "llama.cpp and Torsion differ on: {disagree:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+fn sampling_with_drafts_equals_plain_for_a_seed() {
+    use torsion_sys::engine::Sampling;
+    let _gpu = gpu();
+    let tasks = tasks();
+    let task = tasks.iter().find(|t| t.name == "implement").unwrap();
+    let n = 48;
+    let mut e = create();
+
+    let s = Sampling {
+        temperature: 0.9,
+        top_p: 0.9,
+        top_k: 40,
+        seed: 20261227,
+    };
+    // Plain 1-column forward under the seed.
+    e.set_sampling(Some(s)).unwrap();
+    let mut plain = Vec::with_capacity(n);
+    plain.push(e.prefill(&task.prompt, 0, &[], false).unwrap().first);
+    let mut pos = task.prompt.len();
+    while plain.len() < n {
+        let last = *plain.last().unwrap();
+        plain.push(e.forward(&[last], pos).unwrap()[0]);
+        pos += 1;
+    }
+
+    // Speculative generate with MTP/lookup drafts under the same seed must match bit for bit.
+    let spec = generate(
+        &mut e,
+        &GenRequest {
+            prompt: &task.prompt,
+            max_new: n,
+            stop: &[],
+            reuse: None,
+            sampling: Some(s),
+        },
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    assert_eq!(spec.tokens, plain);
+    assert!(spec.stats.drafted > 0);
+    assert_ne!(spec.tokens, task.greedy[..n]);
+
+    // Edge cases: temperature 0, top_p 0, top_k 1 are greedy; huge temp produces valid tokens.
+    for edge in [
+        Sampling {
+            temperature: 0.0,
+            ..s
+        },
+        Sampling { top_p: 0.0, ..s },
+        Sampling { top_k: 1, ..s },
+    ] {
+        let out = generate(
+            &mut e,
+            &GenRequest {
+                prompt: &task.prompt,
+                max_new: 16,
+                stop: &[],
+                reuse: None,
+                sampling: Some(edge),
+            },
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        assert_eq!(out.tokens, task.greedy[..16], "edge={edge:?}");
+    }
+    let huge = generate(
+        &mut e,
+        &GenRequest {
+            prompt: &task.prompt,
+            max_new: 8,
+            stop: &[],
+            reuse: None,
+            sampling: Some(Sampling {
+                temperature: 1e30,
+                top_p: 1.0,
+                top_k: 0,
+                seed: 7,
+            }),
+        },
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    assert_eq!(huge.tokens.len(), 8);
+    assert!(
+        huge.tokens
+            .iter()
+            .all(|&t| t >= 0 && (t as usize) < e.info().vocab)
     );
 }

@@ -274,6 +274,8 @@ struct Q4Engine {
     double file_wait_ms = 0;
     std::vector<uint64_t> layer_hits;
     UseCounts before;
+    bool sampling_on = false;
+    torsion_sampling sampling{};
 };
 
 // Tags of `reads`: the number of an n-gram row, or this bit and the number of the place in the RAM tier that a part of

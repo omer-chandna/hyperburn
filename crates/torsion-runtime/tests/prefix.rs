@@ -47,6 +47,7 @@ fn req(prompt: &[i32], max_new: usize) -> GenRequest<'_> {
         max_new,
         stop: &[],
         reuse: None,
+        sampling: None,
     }
 }
 

@@ -4527,3 +4527,93 @@ fn qwen4exp_logits_match_reference() {
         assert_eq!(got, want, "{} prefill_logits_sha256 mismatch", t.name);
     }
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_sampling_with_drafts_equals_plain_for_a_seed() {
+    use torsion_sys::engine::Sampling;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let prompt = &rf.tasks[0].prompt_tokens[..64];
+    let pl = planned_placement(&desc, 2048, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, 2048, &[], &pl);
+
+    let greedy_first = eng.prefill(prompt, 0, &[], false).unwrap().first;
+    let s = Sampling {
+        temperature: 0.9,
+        top_p: 0.9,
+        top_k: 40,
+        seed: 20261227,
+    };
+
+    // Plain 1-column forward under the seed (20 tokens).
+    const N: usize = 20;
+    eng.set_sampling(Some(s)).unwrap();
+    let mut plain = Vec::with_capacity(N);
+    plain.push(eng.prefill(prompt, 0, &[], false).unwrap().first);
+    let mut pos = prompt.len();
+    while plain.len() < N {
+        let last = *plain.last().unwrap();
+        plain.push(eng.forward(&[last], pos).unwrap()[0]);
+        pos += 1;
+    }
+
+    // Speculative rounds with MTP drafts under the same seed must produce identical tokens.
+    let mut spec = Vec::with_capacity(N);
+    let mut g = eng.prefill(prompt, 0, &[], false).unwrap().first;
+    spec.push(g);
+    let mut total_drafted = 0usize;
+    while spec.len() < N {
+        let rem = N - spec.len();
+        let k_mtp = rem.min(3);
+        let out = eng
+            .round(&RoundIn {
+                g,
+                kind: RoundKind::Mtp,
+                k: 0,
+                k_mtp,
+                lookup: Vec::new(),
+            })
+            .unwrap();
+        total_drafted += out.k;
+        let mut n = 1;
+        while n <= out.k && out.draft[n] == out.target[n - 1] {
+            n += 1;
+        }
+        eng.commit(n).unwrap();
+        let take = n.min(N - spec.len());
+        spec.extend_from_slice(&out.target[..take]);
+        g = out.target[n - 1];
+    }
+    assert_eq!(spec, plain, "speculative sampled tokens must match plain");
+    assert!(total_drafted > 0);
+
+    // Edge cases: temperature 0, top_p 0, top_k 1 match greedy; huge temp produces valid token.
+    for edge in [
+        Sampling {
+            temperature: 0.0,
+            ..s
+        },
+        Sampling { top_p: 0.0, ..s },
+        Sampling { top_k: 1, ..s },
+    ] {
+        eng.set_sampling(Some(edge)).unwrap();
+        assert_eq!(
+            eng.prefill(prompt, 0, &[], false).unwrap().first,
+            greedy_first,
+            "edge={edge:?}"
+        );
+    }
+    eng.set_sampling(Some(Sampling {
+        temperature: 1e30,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 7,
+    }))
+    .unwrap();
+    let huge_tok = eng.prefill(prompt, 0, &[], false).unwrap().first;
+    assert!(huge_tok >= 0 && (huge_tok as usize) < eng.info().vocab);
+    eng.set_sampling(None).unwrap();
+}

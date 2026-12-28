@@ -7,9 +7,10 @@
 //! the model a request names when it first needs it, and drops it after `idle_unload` without
 //! requests. The HTTP side never blocks on the engine.
 //!
-//! Decoding is greedy and speculative; `temperature`, `top_p` and `top_k` are accepted and
-//! ignored (ruling R3). So are `response_format` and a `tool_choice` that forces a call: the model
-//! may answer in plain text. `n` other than 1 and an empty `messages` are 400s.
+//! Decoding is speculative and supports `temperature`, `top_p`, `top_k` and `seed` (falling back
+//! to the GGUF file's `general.sampling.*` defaults, else greedy). `response_format` and a
+//! `tool_choice` that forces a call are accepted and ignored: the model may answer in plain text.
+//! `n` other than 1 and an empty `messages` are 400s.
 //!
 //! # Forwarding to Anthropic and OpenAI / ChatGPT (Codex)
 //!

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use torsion_sys::engine::{
-    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, Snap, Status,
+    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, Sampling, Snap, Status,
     builtin_engines,
 };
 use torsion_sys::{Completion, HostIo, Placement, Request, ShardIo};
@@ -1021,4 +1021,208 @@ fn greedy_toy_reports_no_mtp_and_refuses_rounds_and_snapshots() {
     assert_eq!(e.restore(0).unwrap_err().status, Status::Unsupported);
     assert_eq!(e.commit(1).unwrap_err().status, Status::Unsupported);
     assert_eq!(e.forward(&[1], prompt().len()).unwrap().len(), 1);
+}
+
+fn chi_sq_crit_001(df: usize) -> f64 {
+    const SMALL: [f64; 16] = [
+        0.0, 10.828, 13.816, 16.266, 18.467, 20.515, 22.458, 24.322, 26.124, 27.877, 29.588,
+        31.264, 32.909, 34.528, 36.123, 37.697,
+    ];
+    if df < SMALL.len() {
+        return SMALL[df];
+    }
+    let d = df as f64;
+    let z = 3.0902323;
+    let t = 1.0 - 2.0 / (9.0 * d) + z * (2.0 / (9.0 * d)).sqrt();
+    d * t * t * t
+}
+
+#[test]
+fn toy_sampling_chi_squared_and_edge_cases() {
+    let mut e = toy();
+    let p = prompt();
+    let greedy = e.prefill(&p, 0, &[], true).unwrap();
+    let logits = greedy.logits.unwrap();
+
+    // Edge cases: temperature 0, top_p 0, top_k 1 are all greedy.
+    for s in [
+        Sampling {
+            temperature: 0.0,
+            top_p: 0.9,
+            top_k: 10,
+            seed: 42,
+        },
+        Sampling {
+            temperature: 1.5,
+            top_p: 0.0,
+            top_k: 10,
+            seed: 42,
+        },
+        Sampling {
+            temperature: 1.5,
+            top_p: 0.9,
+            top_k: 1,
+            seed: 42,
+        },
+    ] {
+        e.set_sampling(Some(s)).unwrap();
+        assert_eq!(e.prefill(&p, 0, &[], false).unwrap().first, greedy.first);
+    }
+
+    // Huge temperature produces finite valid token IDs with no NaNs.
+    for t in [1e30f32, f32::MAX, f32::INFINITY] {
+        e.set_sampling(Some(Sampling {
+            temperature: t,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 99,
+        }))
+        .unwrap();
+        let tok = e.prefill(&p, 0, &[], false).unwrap().first;
+        assert!((0..VOCAB).contains(&tok), "temp={t} tok={tok}");
+    }
+
+    // Invalid parameters return Status::Invalid without changing the active setting.
+    let active = Sampling {
+        temperature: 1.2,
+        top_p: 0.9,
+        top_k: 8,
+        seed: 777,
+    };
+    e.set_sampling(Some(active)).unwrap();
+    let active_tok = e.prefill(&p, 0, &[], false).unwrap().first;
+    for bad in [
+        Sampling {
+            temperature: -0.1,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 1,
+        },
+        Sampling {
+            temperature: f32::NAN,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 1,
+        },
+        Sampling {
+            temperature: 1.0,
+            top_p: -0.1,
+            top_k: 0,
+            seed: 1,
+        },
+        Sampling {
+            temperature: 1.0,
+            top_p: 1.1,
+            top_k: 0,
+            seed: 1,
+        },
+        Sampling {
+            temperature: 1.0,
+            top_p: f32::NAN,
+            top_k: 0,
+            seed: 1,
+        },
+        Sampling {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: -1,
+            seed: 1,
+        },
+    ] {
+        assert_eq!(
+            e.set_sampling(Some(bad)).unwrap_err().status,
+            Status::Invalid
+        );
+    }
+    assert_eq!(e.prefill(&p, 0, &[], false).unwrap().first, active_tok);
+
+    // 20,000-draw chi-squared goodness-of-fit for top-k, top-p, and both.
+    const DRAWS: usize = 20_000;
+    let cases = [
+        ("top-k", 0.9f32, 1.0f32, 8i32),
+        ("top-p", 0.9f32, 0.75f32, 0i32),
+        ("top-k + top-p", 1.0f32, 0.80f32, 10i32),
+    ];
+    for (name, temp, top_p, top_k) in cases {
+        let mut order: Vec<usize> = (0..VOCAB as usize).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+        let max_l = logits[order[0]];
+        let mut keep = if top_k > 0 && (top_k as usize) < VOCAB as usize {
+            top_k as usize
+        } else {
+            VOCAB as usize
+        };
+        let mut weights = vec![0.0f64; VOCAB as usize];
+        let mut total = 0.0f64;
+        for &t in &order[..keep] {
+            weights[t] = f64::from((logits[t] - max_l) / temp).exp();
+            total += weights[t];
+        }
+        if top_p < 1.0 {
+            let mut cum = 0.0;
+            let mut m = 0;
+            for (i, &t) in order[..keep].iter().enumerate() {
+                cum += weights[t];
+                m = i + 1;
+                if cum >= f64::from(top_p) * total {
+                    break;
+                }
+            }
+            for &t in &order[m..keep] {
+                weights[t] = 0.0;
+            }
+            keep = m.max(1);
+        }
+        let kept_sum: f64 = order[..keep].iter().map(|&t| weights[t]).sum();
+        let probs: Vec<f64> = weights.iter().map(|&w| w / kept_sum).collect();
+
+        let mut counts = vec![0usize; VOCAB as usize];
+        for draw in 0..DRAWS {
+            e.set_sampling(Some(Sampling {
+                temperature: temp,
+                top_p,
+                top_k,
+                seed: 100_000 + draw as u64,
+            }))
+            .unwrap();
+            let tok = e.prefill(&p, 0, &[], false).unwrap().first;
+            counts[tok as usize] += 1;
+        }
+        let mut chi2 = 0.0;
+        let mut support = 0usize;
+        for t in 0..VOCAB as usize {
+            if probs[t] == 0.0 {
+                assert_eq!(counts[t], 0, "{name}: excluded token {t} was sampled");
+            } else {
+                let exp = probs[t] * DRAWS as f64;
+                let diff = counts[t] as f64 - exp;
+                chi2 += diff * diff / exp;
+                support += 1;
+            }
+        }
+        let crit = chi_sq_crit_001(support.saturating_sub(1).max(1));
+        assert!(
+            chi2 <= crit,
+            "{name}: chi2 {chi2:.2} exceeds p=0.001 critical value {crit:.2} (support {support})"
+        );
+    }
+
+    // Seed invariance: round target columns equal forward columns for the same seed.
+    let s = Sampling {
+        temperature: 1.1,
+        top_p: 0.9,
+        top_k: 12,
+        seed: 20261227,
+    };
+    e.set_sampling(Some(s)).unwrap();
+    let g = e.prefill(&p, 0, &[], false).unwrap().first;
+    let out = e.round(&mtp_round(g, 5)).unwrap();
+    let mut other = toy();
+    other.set_sampling(Some(s)).unwrap();
+    assert_eq!(other.prefill(&p, 0, &[], false).unwrap().first, g);
+    assert_eq!(other.forward(&out.draft, p.len()).unwrap(), out.target);
+
+    // NULL restores greedy.
+    e.set_sampling(None).unwrap();
+    assert_eq!(e.prefill(&p, 0, &[], false).unwrap().first, greedy.first);
 }

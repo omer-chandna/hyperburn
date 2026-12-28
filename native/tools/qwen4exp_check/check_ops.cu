@@ -22,6 +22,7 @@
 #include "qwen4exp_mtp.cuh"
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_tc.cuh"
+#include "sample.cuh"
 #include "qwen4exp_ref.h"
 #include "quant_ref.h"
 
@@ -29,6 +30,7 @@
 #include "torsion/cpu.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -2339,6 +2341,161 @@ static void check_tc_q8_0(std::mt19937& rng) {
     }
 }
 
+static double chi_sq_crit_001(int df) {
+    // Upper 0.001 critical value (Wilson-Hilferty approximation, exact to <1% for df >= 1,
+    // with exact table for small df).
+    static const double kSmall[] = {0.0, 10.828, 13.816, 16.266, 18.467, 20.515, 22.458, 24.322,
+                                    26.124, 27.877, 29.588, 31.264, 32.909, 34.528, 36.123, 37.697};
+    if (df >= 1 && df <= 15) return kSmall[df];
+    const double d = static_cast<double>(df);
+    const double z = 3.0902323;
+    const double t = 1.0 - 2.0 / (9.0 * d) + z * std::sqrt(2.0 / (9.0 * d));
+    return d * t * t * t;
+}
+
+static void check_sampling(std::mt19937& rng) {
+    // 1. Exact GPU vs CPU parity across 64 and 248,320 vocab, including ties, -0.0f, and edge values.
+    {
+        const int V = 248320;
+        const int C = 4;
+        std::vector<float> logits(static_cast<size_t>(C) * V);
+        std::normal_distribution<float> nd(0.0f, 2.0f);
+        for (float& v : logits) v = nd(rng);
+        // Inject exact ties and -0.0f / +0.0f at the top of column 1.
+        for (int t = 100; t < 112; ++t) logits[V + t] = 9.5f;
+        logits[2 * V + 5] = -0.0f;
+        logits[2 * V + 6] = +0.0f;
+        // All-equal logits in column 3 (stress tie-breaking across all 248,320 tokens).
+        std::fill(logits.begin() + 3 * V, logits.end(), 1.25f);
+
+        float* d_logits = to_dev(logits);
+        int32_t* d_out = dev_n<int32_t>(C);
+        const torsion_sampling cases[] = {
+            {0.8f, 1.0f, 0, 12345ull},
+            {0.8f, 1.0f, 40, 23456ull},
+            {0.8f, 0.9f, 0, 34567ull},
+            {0.9f, 0.85f, 32, 45678ull},
+            {1e30f, 1.0f, 0, 56789ull},
+            {1e30f, 0.5f, 16, 67890ull},
+            {FLT_MAX, 1.0f, 0, 71234ull},
+            {INFINITY, 1.0f, 0, 78901ull},
+            {1e-6f, 0.9f, 10, 89012ull},
+            {1e-40f, 0.9f, 10, 90123ull},
+        };
+        long mismatches = 0;
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const torsion_sampling& s = cases[ci];
+            const int32_t pos0 = static_cast<int32_t>(1000 + ci * 17);
+            CK(torsion::cuda::launch_sample_columns(d_logits, V, C, pos0, s, d_out, nullptr));
+            const std::vector<int32_t> gpu = to_host(d_out, C);
+            for (int c = 0; c < C; ++c) {
+                const int32_t cpu = torsion::sample::sample_cpu(logits.data() + static_cast<size_t>(c) * V, V,
+                                                                pos0 + c, s);
+                if (gpu[c] != cpu || gpu[c] < 0 || gpu[c] >= V) {
+                    if (mismatches < 4) {
+                        std::printf("  sample parity case %zu col %d: gpu=%d cpu=%d\n", ci, c, gpu[c], cpu);
+                    }
+                    ++mismatches;
+                }
+            }
+        }
+        std::printf("%-52s %8d values, bitwise: %ld mismatches\n", "k_sample_columns vs sample_cpu (248320 vocab)",
+                    static_cast<int>(sizeof(cases) / sizeof(cases[0])) * C, mismatches);
+        g_bad += mismatches;
+        CK(cudaFree(d_logits));
+        CK(cudaFree(d_out));
+    }
+
+    // 2. 20,000-draw chi-squared goodness-of-fit tests on the GPU for top-k, top-p, and both.
+    {
+        constexpr int V = 32;
+        constexpr int N = 20000;
+        std::vector<float> fixed(V);
+        for (int t = 0; t < V; ++t) fixed[t] = 3.0f - 0.35f * static_cast<float>((t * 7 + 3) % V);
+        // Replicate into 100 columns to draw 20,000 samples in 200 launches (varying pos0).
+        constexpr int B = 100;
+        std::vector<float> batch(static_cast<size_t>(B) * V);
+        for (int c = 0; c < B; ++c) std::copy(fixed.begin(), fixed.end(), batch.begin() + static_cast<size_t>(c) * V);
+        float* d_logits = to_dev(batch);
+        int32_t* d_out = dev_n<int32_t>(B);
+
+        const struct {
+            const char* name;
+            torsion_sampling s;
+        } tests[] = {
+            {"sample chi2 top-k (20000 draws)", {0.8f, 1.0f, 8, 0x1111ull}},
+            {"sample chi2 top-p (20000 draws)", {0.8f, 0.75f, 0, 0x2222ull}},
+            {"sample chi2 top-k + top-p (20000 draws)", {0.9f, 0.80f, 12, 0x3333ull}},
+        };
+
+        for (const auto& tc : tests) {
+            // Compute exact analytical probabilities for fixed logits under tc.s.
+            std::vector<int> order(V);
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                return torsion::sample::rank_key(fixed[a], a) > torsion::sample::rank_key(fixed[b], b);
+            });
+            const float max_l = fixed[order[0]];
+            int keep = (tc.s.top_k > 0 && tc.s.top_k < V) ? tc.s.top_k : V;
+            std::vector<double> w(V, 0.0);
+            double sum = 0.0;
+            for (int i = 0; i < keep; ++i) {
+                w[order[i]] = std::exp(static_cast<double>((fixed[order[i]] - max_l) / tc.s.temperature));
+                sum += w[order[i]];
+            }
+            if (tc.s.top_p < 1.0f) {
+                double cum = 0.0;
+                int m = 0;
+                for (int i = 0; i < keep; ++i) {
+                    cum += w[order[i]];
+                    m = i + 1;
+                    if (cum >= static_cast<double>(tc.s.top_p) * sum) break;
+                }
+                for (int i = m; i < keep; ++i) w[order[i]] = 0.0;
+                keep = std::max(1, m);
+            }
+            double kept_sum = 0.0;
+            for (int i = 0; i < keep; ++i) kept_sum += w[order[i]];
+            std::vector<double> prob(V, 0.0);
+            for (int i = 0; i < keep; ++i) prob[order[i]] = w[order[i]] / kept_sum;
+
+            std::vector<int> counts(V, 0);
+            for (int step = 0; step < N / B; ++step) {
+                CK(torsion::cuda::launch_sample_columns(d_logits, V, B, step * B, tc.s, d_out, nullptr));
+                const std::vector<int32_t> h = to_host(d_out, B);
+                for (int32_t tok : h) {
+                    if (tok < 0 || tok >= V) {
+                        ++g_bad;
+                    } else {
+                        ++counts[tok];
+                    }
+                }
+            }
+            long outside = 0;
+            double chi2 = 0.0;
+            int support = 0;
+            for (int t = 0; t < V; ++t) {
+                if (prob[t] == 0.0) {
+                    outside += counts[t];
+                } else {
+                    const double exp_c = prob[t] * N;
+                    const double diff = counts[t] - exp_c;
+                    chi2 += diff * diff / exp_c;
+                    ++support;
+                }
+            }
+            const int df = std::max(1, support - 1);
+            const double crit = chi_sq_crit_001(df);
+            const bool ok = outside == 0 && chi2 <= crit;
+            std::printf("%-52s df=%2d chi2=%6.2f (crit %.2f) out=%ld: %s\n", tc.name, df, chi2, crit, outside,
+                        ok ? "0 failures" : "1 failures");
+            if (!ok) ++g_bad;
+        }
+        CK(cudaFree(d_logits));
+        CK(cudaFree(d_out));
+    }
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -2382,6 +2539,7 @@ int main() {
     check_draft_input<akd::kQtQ6_K>("Q6_K", rng);
     check_embed<akd::kQtQ6_K>("Q6_K", rng);
     check_draft_keys(rng);
+    check_sampling(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

@@ -188,6 +188,13 @@ impl Engine for Recorder {
     fn profile(&mut self) -> Result<Vec<(f32, i32)>, EngineError> {
         self.e.profile()
     }
+
+    fn set_sampling(
+        &mut self,
+        sampling: Option<torsion_sys::engine::Sampling>,
+    ) -> Result<(), EngineError> {
+        self.e.set_sampling(sampling)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -230,6 +237,7 @@ fn request(prompt: &[i32], max_new: usize) -> GenRequest<'_> {
         max_new,
         stop: &[],
         reuse: None,
+        sampling: None,
     }
 }
 
@@ -434,6 +442,7 @@ fn stops_on_stop_token() {
         max_new: 300,
         stop: &stop,
         reuse: None,
+        sampling: None,
     };
     let out = generate(&mut e, &req, &mut |t| {
         streamed.extend_from_slice(t);
@@ -461,6 +470,7 @@ fn stops_on_stop_token() {
         max_new: 300,
         stop: &stop,
         reuse: None,
+        sampling: None,
     };
     let mut calls = 0;
     let out = generate(&mut e, &req, &mut |_| {
@@ -582,6 +592,7 @@ fn refuses_requests_that_cannot_run() {
                 start,
                 snaps: Vec::new(),
             }),
+            sampling: None,
         };
         let err = generate(&mut e, &req, &mut |_| ControlFlow::Continue(()));
         assert!(
@@ -605,6 +616,7 @@ fn refuses_requests_that_cannot_run() {
             start: 10,
             snaps: Vec::new(),
         }),
+        sampling: None,
     };
     let err = generate(&mut toy(), &req, &mut |_| ControlFlow::Continue(()));
     assert!(
@@ -761,6 +773,7 @@ fn greedy_engine_stops_streams_and_cancels_like_speculation() {
         max_new: 12,
         stop: &stop,
         reuse: None,
+        sampling: None,
     };
     let mut streamed = Vec::new();
     let out = generate(&mut toy_greedy(), &req, &mut |t| {
@@ -832,6 +845,7 @@ fn reuse_restore_equals_fresh() {
             start: 0,
             snaps: vec![Snap { pos: cut, slot: 3 }],
         }),
+        sampling: None,
     };
     let first = run(&mut e, &req);
     assert_eq!(first.tokens, greedy(&p1, 40));
@@ -856,6 +870,7 @@ fn reuse_restore_equals_fresh() {
             start: cut,
             snaps: Vec::new(),
         }),
+        sampling: None,
     };
     let second = run(&mut e, &req);
     assert_eq!(e.calls[0], Call::Restore(3));
@@ -903,4 +918,80 @@ fn greedy_reference_is_one_forward_column_at_a_time() {
         t.push(x);
     }
     assert!(greedy_reference(&mut e, &p, 0).expect("n 0").is_empty());
+}
+
+#[test]
+fn sampling_with_drafts_equals_plain_for_a_seed() {
+    use torsion_runtime::PrefixCache;
+    use torsion_sys::engine::Sampling;
+    let p = with_copy(&noise(97, 30), 60, &[5, 25], 98);
+    let n = 64;
+    let s = Sampling {
+        temperature: 1.1,
+        top_p: 0.9,
+        top_k: 12,
+        seed: 0xdead_beef_cafe_1234,
+    };
+
+    // Plain 1-column forward reference under the same sampling seed.
+    let mut plain = toy();
+    plain.set_sampling(Some(s)).unwrap();
+    let mut want = Vec::with_capacity(n);
+    want.push(plain.prefill(&p, 0, &[], false).unwrap().first);
+    let mut pos = p.len();
+    while want.len() < n {
+        let last = *want.last().unwrap();
+        want.push(plain.forward(&[last], pos).unwrap()[0]);
+        pos += 1;
+    }
+
+    // Speculative generate with MTP + lookup drafts must match token for token.
+    let mut spec = Recorder::new(toy());
+    let req = GenRequest {
+        prompt: &p,
+        max_new: n,
+        stop: &[],
+        reuse: None,
+        sampling: Some(s),
+    };
+    let got = run(&mut spec, &req);
+    assert_eq!(got.tokens, want);
+    assert!(got.stats.drafted > 0, "expected drafts in sampled run");
+
+    // Different seed produces different tokens, and sampling differs from greedy.
+    let greedy_toks = greedy(&p, n);
+    assert_ne!(got.tokens, greedy_toks);
+    let other = run(
+        &mut toy(),
+        &GenRequest {
+            sampling: Some(Sampling {
+                seed: s.seed + 1,
+                ..s
+            }),
+            ..req
+        },
+    );
+    assert_ne!(other.tokens, got.tokens);
+
+    // Invalid sampling through PrefixCache is refused before touching the cache.
+    let mut cache = PrefixCache::new(4);
+    let mut e = toy();
+    cache
+        .generate(&mut e, &request(&p, 8), &[16], &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    let before = cache.slot_lens();
+    let bad = GenRequest {
+        sampling: Some(Sampling {
+            temperature: -1.0,
+            ..s
+        }),
+        ..request(&p, 8)
+    };
+    let err = cache
+        .generate(&mut e, &bad, &[16], &mut |_| ControlFlow::Continue(()))
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Invalid(_)), "{err:?}");
+    assert_eq!(cache.slot_lens(), before);
 }

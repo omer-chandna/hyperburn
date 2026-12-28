@@ -86,6 +86,7 @@ fn req(prompt: &[i32], max_new: usize) -> GenRequest<'_> {
         max_new,
         stop: &[],
         reuse: None,
+        sampling: None,
     }
 }
 
@@ -263,7 +264,7 @@ async fn a_request_after_a_disconnect_equals_a_fresh_one() {
     ));
 
     let ask = |question: &str, max_tokens: u32| {
-        json!({"model": "qwen4", "max_tokens": max_tokens, "messages": [
+        json!({"model": "qwen4", "temperature": 0, "max_tokens": max_tokens, "messages": [
             {"role": "system", "content": "You are a terse assistant for a Rust code base. ".repeat(12)},
             {"role": "user", "content": question}]})
     };

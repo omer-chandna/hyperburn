@@ -7,7 +7,7 @@
 use std::ops::ControlFlow;
 use std::time::Instant;
 
-use torsion_sys::engine::{Engine, RoundKind, RoundOut, Snap, Status};
+use torsion_sys::engine::{Engine, RoundKind, RoundOut, Sampling, Snap, Status};
 
 use crate::RuntimeError;
 use crate::learned::Costs;
@@ -26,7 +26,7 @@ pub struct Reuse {
 }
 
 /// One generation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GenRequest<'a> {
     pub prompt: &'a [i32],
     /// Most tokens to generate (at least 1). The prompt plus `max_new` must fit in the engine's
@@ -36,6 +36,8 @@ pub struct GenRequest<'a> {
     pub stop: &'a [i32],
     /// `None`: a fresh prefill of the whole prompt.
     pub reuse: Option<Reuse>,
+    /// `None`: greedy decoding.
+    pub sampling: Option<Sampling>,
 }
 
 /// Why a generation ended.
@@ -123,6 +125,21 @@ fn check(info: &torsion_sys::engine::ModelInfo, req: &GenRequest) -> Result<(), 
                 "reuse starts at {} without a slot to restore",
                 r.start
             )));
+        }
+    }
+    if let Some(s) = req.sampling {
+        if s.temperature.is_nan() || s.temperature < 0.0 {
+            return Err(RuntimeError::Invalid(
+                "sampling temperature must be >= 0 and not NaN".into(),
+            ));
+        }
+        if s.top_p.is_nan() || !(0.0..=1.0).contains(&s.top_p) {
+            return Err(RuntimeError::Invalid(
+                "sampling top_p must be in [0, 1]".into(),
+            ));
+        }
+        if s.top_k < 0 {
+            return Err(RuntimeError::Invalid("sampling top_k must be >= 0".into()));
         }
     }
     // An engine without an MTP head can do with `forward`.
@@ -227,6 +244,7 @@ fn decode<E: Engine>(
     on_tokens: &mut dyn FnMut(&[i32]) -> ControlFlow<()>,
 ) -> Result<GenOutput, RuntimeError> {
     check(e.info(), req)?;
+    e.set_sampling(req.sampling)?;
     let has_mtp = e.info().has_mtp;
     let max_k = K_MAX_COLS.min(e.info().max_cols).max(1) - 1;
     let (restore, start, snaps) = match &req.reuse {
@@ -368,6 +386,7 @@ pub fn greedy_reference<E: Engine>(
     if n == 0 {
         return Ok(Vec::new());
     }
+    e.set_sampling(None)?;
     let mut out = Vec::with_capacity(n);
     out.push(e.prefill(prompt, 0, &[], false)?.first);
     let mut pos = prompt.len();

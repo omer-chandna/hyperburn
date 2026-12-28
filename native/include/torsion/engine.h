@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define TORSION_ABI_VERSION 4u
+#define TORSION_ABI_VERSION 5u
 
 /* ABI version of the native library; the host refuses to run on a mismatch. */
 uint32_t torsion_abi_version(void);
@@ -51,6 +51,13 @@ typedef struct {
     int32_t vocab, n_layers, d_model, max_seq, has_mtp, max_cols, n_snapshot_slots;
     uint64_t vram_bytes;
 } torsion_model_info;
+
+/* Token sampling settings for set_sampling (temperature == 0, top_p == 0 or top_k == 1 is greedy). */
+typedef struct {
+    float temperature, top_p;
+    int32_t top_k;
+    uint64_t seed;
+} torsion_sampling;
 
 /* Take a snapshot of the sequence prefix [0, pos) into `slot`. */
 typedef struct {
@@ -269,6 +276,11 @@ typedef struct torsion_engine_desc {
      * way, and runs with the old tunables or the new ones. Experts may be missing from its caches:
      * what it computes is right, but slower. It can be used, asked again or destroyed. */
     torsion_status (*set_tunables)(torsion_engine *, const int32_t *tunables);
+    /* Sets how prefill, forward and round choose each output token from a column's logits; NULL
+     * restores greedy decoding (the default after create). temperature == 0, top_p == 0 or
+     * top_k == 1 is greedy. Rejects NaN, negative temperature, top_p outside [0, 1] or negative
+     * top_k with TORSION_ERR_INVALID without changing the active setting. */
+    torsion_status (*set_sampling)(torsion_engine *, const torsion_sampling *);
 } torsion_engine_desc;
 
 /* Engines built into the static library: the CPU toy engine. */

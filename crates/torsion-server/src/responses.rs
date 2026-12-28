@@ -46,7 +46,7 @@ impl IntoResponse for ResponsesError {
 /// Translates an OpenAI Responses API request body into the internal [`ChatRequest`] and whether
 /// the caller requested SSE streaming.
 ///
-/// Unused fields (`reasoning`, `store`, `truncation`, `temperature`, `top_p`, `parallel_tool_calls`,
+/// Unused fields (`reasoning`, `store`, `truncation`, `parallel_tool_calls`,
 /// `metadata`, `prompt_cache_key`, `include`, `service_tier`, ...) are accepted and ignored.
 pub(crate) fn to_chat(body: &[u8], agent: Agent) -> Result<(ChatRequest, bool), ResponsesError> {
     let v: Value = serde_json::from_slice(body)
@@ -120,6 +120,33 @@ pub(crate) fn to_chat(body: &[u8], agent: Agent) -> Result<(ChatRequest, bool), 
     let none = v.get("tool_choice").and_then(Value::as_str) == Some("none");
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
+    let opt_f64 = |name: &'static str| -> Result<Option<f64>, ResponsesError> {
+        match v.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(val) => val.as_f64().map(Some).ok_or_else(|| {
+                ResponsesError::invalid_param(name, format!("`{name}` must be a number"))
+            }),
+        }
+    };
+    let opt_i64 = |name: &'static str| -> Result<Option<i64>, ResponsesError> {
+        match v.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(val) => val.as_i64().map(Some).ok_or_else(|| {
+                ResponsesError::invalid_param(name, format!("`{name}` must be an integer"))
+            }),
+        }
+    };
+    let seed = match v.get("seed") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            val.as_u64()
+                .or_else(|| val.as_i64().map(|i| i as u64))
+                .ok_or_else(|| {
+                    ResponsesError::invalid_param("seed", "`seed` must be an integer")
+                })?,
+        ),
+    };
+
     let req = ChatRequest {
         model: v.get("model").and_then(Value::as_str).map(str::to_owned),
         messages: fold_system(messages),
@@ -127,6 +154,10 @@ pub(crate) fn to_chat(body: &[u8], agent: Agent) -> Result<(ChatRequest, bool), 
         tool_choice: none.then(|| json!("none")),
         stream: Some(stream),
         max_tokens: max_output_tokens,
+        temperature: opt_f64("temperature")?,
+        top_p: opt_f64("top_p")?,
+        top_k: opt_i64("top_k")?,
+        seed,
         output_floor: Some(OUTPUT_FLOOR),
         agent,
         ..ChatRequest::default()
@@ -731,6 +762,8 @@ mod tests {
         assert_eq!(r.model.as_deref(), Some("toy-a"));
         assert_eq!(r.agent, Agent::Codex);
         assert_eq!(r.max_new(), Some(512));
+        assert_eq!(r.temperature, Some(0.2));
+        assert_eq!(r.top_p, Some(0.9));
         assert_eq!(r.output_floor, Some(OUTPUT_FLOOR));
         assert_eq!(
             r.messages,

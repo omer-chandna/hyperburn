@@ -23,6 +23,7 @@ pub use generate::{
 };
 pub use learned::Costs;
 pub use prefix::{CachedGen, PrefixCache, snap_points};
+pub use torsion_sys::engine::Sampling;
 
 /// Why a generation could not run or did not finish.
 #[derive(Debug, Clone, PartialEq)]

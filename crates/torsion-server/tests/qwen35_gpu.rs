@@ -64,7 +64,7 @@ async fn chat_completion_streaming_equals_non_streaming() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router(state)).await });
 
-    let body = json!({"model": "qwen35", "max_tokens": 48,
+    let body = json!({"model": "qwen35", "temperature": 0, "max_tokens": 48,
         "messages": [{"role": "user", "content": "Write a one-line Python function that adds two numbers."}]});
     let (status, whole) = post_json(addr, "/v1/chat/completions", &body).await;
     assert_eq!(status, 200, "{whole}");

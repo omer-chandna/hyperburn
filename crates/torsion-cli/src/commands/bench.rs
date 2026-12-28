@@ -222,6 +222,7 @@ pub fn run(args: Args) -> Result<()> {
             max_new,
             stop: &[],
             reuse: None,
+            sampling: None,
         };
         Ok(generate_with(e, &req, &mut costs, &mut |_| {
             ControlFlow::Continue(())
