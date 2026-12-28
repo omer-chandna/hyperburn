@@ -31,7 +31,7 @@
 
 - **State:** M6 is being built on `feat/m6-speculation-kv-prefill` (no PR yet): design
   `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`, plan `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`.
-  Tasks 1–8, 16, and 17 are done, reviewed and green. Next is **Task 9 (sampling, ABI 5)**, then Tasks 10–15.
+  Tasks 1–9, 16, and 17 are done, reviewed and green. Next is **Task 10 (compressed KV cache)**, then Tasks 11–15.
   Details in Track B, "M6 Detailed Progress".
 - **To resume:** on the author's PC, read `.superpowers/sdd/2026-12-26-m6-speculation-kv-prefill/HANDOFF.md` first (not
   committed, like the ledger `progress.md`, briefs and reports beside it). Without that PC the GPU tests are not
@@ -105,7 +105,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
-| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress: plan Tasks 1–8, 16 and 17 done; 9–15 open | `feat/m6-speculation-kv-prefill` |
+| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress: plan Tasks 1–9, 16 and 17 done; 10–15 open | `feat/m6-speculation-kv-prefill` |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
 ### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine-v2`)
@@ -160,7 +160,8 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | 7 speculative decoding | Done (`qwen4exp_gpu` 60/60, `torsion-server` 3/3, `qwen35` 18/18 + 8/8; 61.8 tok/s think=on / 76.5 tok/s think=off in quiet GPU test; +37.5% median in alternating bench) |
 | 17 tensor cores for the trunk's products | Done (`1868763..10c5c4e`; 6,144-tok prompt `6.83s -> 5.59s` / `-18.1%`, `1,098.5 tok/s`; 1-col pass `-0.2%` p10 / `-0.8%` p50; logit distance `0.3700 <= 0.3886`; `qwen4exp_gpu` 60/60, `torsion-server` 3/3, `check_ops` & `check_draft` Q4_K_M/Q6_K 0 failures; Torsion's 11 pinned hashes regenerated once in `c31930c`) |
 | 8 measure, then tune what is slowest | Done (`docs/perf/2026-12-26-m6.md`; high-res Windows StandIn timer `41.4 -> 56.0 tok/s` Q4_K_M `+35.3%`, `35.0 -> 50.5 tok/s` Q6_K `+44.3%`; wide-pass CPU/copy overlap `150` follow-up `-7.3%` to `487 ms`, `750` `-6.5%`, `6144` warm `-4.8%` to `5.92 s`; `snapshot_slots=4` cost `+0.96%`; `qwen4exp_gpu` 60/60, `torsion-server` 3/3) |
-| 9 sampling, 10–12 compressed and tiered KV cache, 13 speed candidates, 14 release workflow, 15 benchmarks | **Next: Task 9** |
+| 9 sampling (ABI 5) | Done (`torsion_sampling`, `set_sampling`, `native/core/sample_math.h`, `native/cuda/sample.cuh`, `toy`/`qwen35`/`qwen4exp`, `torsion-gguf` `general.sampling.*`, `torsion-server` all 3 APIs; 20,000-draw GPU+CPU chi-squared tests pass; `check_ops` 0 failures; `qwen35_gpu` 18/18 + 9/9 + 1/1; `qwen4exp` sampling/logits/gate/server 3/3) |
+| 10–12 compressed and tiered KV cache, 13 speed candidates, 14 release workflow, 15 benchmarks | **Next: Task 10** |
 
 - **Measured on `UD-Q4_K_M`, `--ctx 32768`:** speculative decoding 61.8 tok/s geomean (thinking on) and 76.5 tok/s (thinking
   off) in the quiet GPU test (plain 43.9 tok/s; goal 75; +37.5% median in alternating bench under desktop bursts; Q6_K +26.8%). A first prompt of 6,144
