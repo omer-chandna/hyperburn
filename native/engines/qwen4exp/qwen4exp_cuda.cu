@@ -1526,6 +1526,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
     at.half = -1;
     at.in_half = 0;
     at.routed_ms = 0;
+    at.deferred.clear();
     if (ex.stall_next + 2 * n_blocks > static_cast<int>(ex.ev_stall.size()) && !ex.stall_pairs.empty()) {
         TRY(ck(cudaEventSynchronize(ex.ev_stall[ex.stall_pairs.back().second])));
         TRY(flush_stall(e));

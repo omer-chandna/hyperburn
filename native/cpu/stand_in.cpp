@@ -10,8 +10,11 @@
 
 #include "cpu/stand_in.h"
 
+#include <algorithm>
 #include <atomic>
+#if !defined(_WIN32)
 #include <condition_variable>
+#endif
 #include <cstdint>
 #include <exception>
 #include <mutex>
@@ -70,7 +73,9 @@ void StandIn::Impl::signal_wake() {
 
 void StandIn::Impl::watch() {
     uint64_t last = 0;
-    const LONGLONG due_100ns = -static_cast<LONGLONG>(patience.count()) * 10000LL;
+    const int64_t ms =
+        std::clamp<int64_t>(patience.count(), 1, static_cast<int64_t>(INFINITE) - 1);
+    const LONGLONG due_100ns = -static_cast<LONGLONG>(ms) * 10000LL;
     HANDLE handles[2] = {wake_ev_, timer_};
     for (;;) {
         if (quit_.load(std::memory_order_seq_cst)) return;
@@ -79,9 +84,13 @@ void StandIn::Impl::watch() {
                 LARGE_INTEGER li;
                 li.QuadPart = due_100ns;
                 SetWaitableTimer(timer_, &li, 0, nullptr, nullptr, FALSE);
-                WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                const DWORD r = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                if (r == WAIT_FAILED) return;
+                if (r != WAIT_OBJECT_0 + 1) continue;
             } else {
-                WaitForSingleObject(wake_ev_, static_cast<DWORD>(patience.count()));
+                const DWORD r = WaitForSingleObject(wake_ev_, static_cast<DWORD>(ms));
+                if (r == WAIT_FAILED) return;
+                if (r != WAIT_TIMEOUT) continue;
             }
         } else {
             asleep_.store(true, std::memory_order_seq_cst);

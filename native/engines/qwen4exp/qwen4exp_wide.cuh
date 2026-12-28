@@ -123,7 +123,6 @@ struct WideLayer {
     int in_half = 0;  // places taken
     double routed_ms = 0;  // when the last router was seen to end, 0 = not known
     std::vector<int> deferred;  // experts chosen for VRAM whose staging/read was not ready in split_missing
-    size_t deferred_at = 0;
 };
 
 struct WidePass {
@@ -411,12 +410,12 @@ ak_status copy_early(Q4Engine& e, WidePass& wp, int seen) {
 // Queues deferred copies whose weights are already in RAM and that will not block on a staging slot.
 ak_status pump_copies(Q4Engine& e, WidePass& wp) {
     WideLayer& at = wp.at;
-    if (at.deferred_at >= at.deferred.size()) return AK_OK;
+    if (at.deferred.empty()) return AK_OK;
     if (e.reads.under_way()) TRY(take_reads(e, 0));
     ExpertManager& ex = e.ex;
     bool copied = false;
-    size_t keep = at.deferred_at;
-    for (size_t i = at.deferred_at; i < at.deferred.size(); ++i) {
+    size_t keep = 0;
+    for (size_t i = 0; i < at.deferred.size(); ++i) {
         const int x = at.deferred[i];
         if (at.at[x] != At::kMissing) continue;
         const size_t key = ExpertManager::key(at.layer, x);
@@ -441,10 +440,10 @@ ak_status pump_copies(Q4Engine& e, WidePass& wp) {
 // Finishes all deferred copies that remain after the CPU has run its batch.
 ak_status finish_deferred_copies(Q4Engine& e, WidePass& wp) {
     WideLayer& at = wp.at;
-    if (at.deferred_at >= at.deferred.size()) return AK_OK;
+    if (at.deferred.empty()) return AK_OK;
     if (e.reads.under_way()) TRY(take_reads(e, 0));
     bool copied = false;
-    for (size_t i = at.deferred_at; i < at.deferred.size(); ++i) {
+    for (size_t i = 0; i < at.deferred.size(); ++i) {
         const int x = at.deferred[i];
         if (at.at[x] != At::kMissing) continue;
         const int sl = next_slot(e, wp, false);
@@ -453,7 +452,6 @@ ak_status finish_deferred_copies(Q4Engine& e, WidePass& wp) {
         copied = true;
     }
     at.deferred.clear();
-    at.deferred_at = 0;
     return copied ? flush(e, e.copy_stream) : AK_OK;
 }
 
@@ -467,13 +465,13 @@ ak_status split_missing(Q4Engine& e, WidePass& wp) {
     WideLayer& at = wp.at;
     ExpertManager& ex = e.ex;
     at.deferred.clear();
-    at.deferred_at = 0;
     TRY(take_reads(e, 0));
     std::vector<Missing> missing = missing_by_use(at, static_cast<int>(wp.blocks.size()));
     const double each = static_cast<double>(layer_expert_bytes(e.m.layers[at.layer])) * w.ms_per_byte;
     // Prefer pinned RAM for the GPU link (no staging memcpy) and ordinary RAM / files for the CPU when use counts
-    // are close.
+    // are close. Already-computed experts (left == 0) always sort to the tail so they never occupy copied/slot counts.
     auto rank_for_gpu = [&](const Missing& m) -> double {
+        if (m.left == 0) return -1e9;
         const size_t key = ExpertManager::key(at.layer, m.x);
         const bool in_ram = ex.ram.find(key) != nullptr;
         const double penalty = !in_ram ? 0.25 : ex.ram.ordinary(key) ? 0.12 : 0.0;
