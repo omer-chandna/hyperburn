@@ -53,10 +53,11 @@ const TRUNK: usize = 40;
 #[cfg(feature = "cuda")]
 const EXPERT_LAYERS: usize = TRUNK + 1;
 
-/// Bytes of a snapshot slot: the state of 30 linear layers, the history of the n-gram convolution, and the residual
-/// that the draft layer goes on from.
+/// Bytes of a snapshot slot: the state of 30 linear layers, the history of the n-gram convolution, the residual
+/// that the draft layer goes on from, and the 3 raw indexer keys of each of the 11 attention layers.
 #[cfg(feature = "cuda")]
-const SLOT_BYTES: u64 = 30 * 4 * (3 * 8192 + 32 * 128 * 128) + 4 * 9 * 8192 + 4 * 8192;
+const SLOT_BYTES: u64 =
+    30 * 4 * (3 * 8192 + 32 * 128 * 128) + 4 * 9 * 8192 + 4 * 8192 + 11 * 3 * 128 * 2;
 #[cfg(feature = "cuda")]
 const _: () = assert!(SLOT_BYTES <= torsion_plan::SNAPSHOT_SLOT_BYTES);
 
@@ -205,12 +206,17 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(feature = "cuda")]
+fn sha_logits(logits: &[f32]) -> String {
+    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    hex(&Sha256::digest(&bytes))
+}
+
+#[cfg(feature = "cuda")]
 fn prefill_sha(e: &mut NativeEngine, ids: &[i32]) -> String {
     let pf = e.prefill(ids, 0, &[], true).expect("prefill");
     let logits = pf.logits.expect("logits");
     assert_eq!(logits.len(), e.info().vocab);
-    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-    hex(&Sha256::digest(&bytes))
+    sha_logits(&logits)
 }
 
 struct RefTask {
@@ -4616,4 +4622,211 @@ fn qwen4exp_sampling_with_drafts_equals_plain_for_a_seed() {
     let huge_tok = eng.prefill(prompt, 0, &[], false).unwrap().first;
     assert!(huge_tok >= 0 && (huge_tok as usize) < eng.info().vocab);
     eng.set_sampling(None).unwrap();
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_kv_modes_are_chunk_round_and_restore_invariant() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let prompt = &rf.tasks[0].prompt_tokens[..64];
+
+    // Engine VRAM (with 0 expert cache) must strictly shrink from fp16 (0) -> kv8 (1) -> k8v4 (2).
+    let files = shard_paths();
+    let mut base = Placement::new(files.clone());
+    base.n_moe_layers = EXPERT_LAYERS;
+    base.n_experts = 256;
+    let vram_of = |mode: i32| {
+        let t = tunables(&desc, &[("kv_mode", mode)]);
+        desc.vram_bytes_with(&files[0], 32768, &t, Some(&base))
+            .expect("vram_bytes")
+    };
+    let (v0, v1, v2) = (vram_of(0), vram_of(1), vram_of(2));
+    println!(
+        "kv_mode VRAM at ctx=32768 (MiB): fp16={} kv8={} k8v4={}",
+        v0 >> 20,
+        v1 >> 20,
+        v2 >> 20
+    );
+    assert!(
+        v0 > v1 && v1 > v2,
+        "expected fp16 ({v0}) > kv8 ({v1}) > k8v4 ({v2})"
+    );
+
+    for (mode, name) in [(0, "fp16"), (1, "kv8"), (2, "k8v4")] {
+        // 1. Chunk independence: pf_cols=8192 vs pf_cols=17 must produce bit-identical logits.
+        let (wide_sha, wide_first, wide_toks) = {
+            let pl = planned_placement(&desc, 2048, &[("kv_mode", mode)], Some(4 << 30));
+            let mut eng = create_with_placement(&desc, 2048, &[("kv_mode", mode)], &pl);
+            let p = eng.prefill(prompt, 0, &[], true).unwrap();
+            let sha = sha_logits(p.logits.as_ref().unwrap());
+            // Plain 1-column forward over 16 tokens.
+            let mut plain = vec![p.first];
+            let mut pos = prompt.len();
+            while plain.len() < 16 {
+                let last = *plain.last().unwrap();
+                plain.push(eng.forward(&[last], pos).unwrap()[0]);
+                pos += 1;
+            }
+            // Changing kv_mode at runtime must be refused as unsupported (create-only).
+            let other = tunables(&desc, &[("kv_mode", (mode + 1) % 3)]);
+            let err = eng
+                .set_tunables(&other)
+                .expect_err("kv_mode must be create-only");
+            assert_eq!(err.status, Status::Unsupported, "kv_mode={name}: {err}");
+
+            // Speculative rounds (MTP) must equal plain decoding token for token.
+            let mut spec = Vec::with_capacity(16);
+            let mut g = eng.prefill(prompt, 0, &[], false).unwrap().first;
+            spec.push(g);
+            while spec.len() < 16 {
+                let rem = 16 - spec.len();
+                let out = eng
+                    .round(&RoundIn {
+                        g,
+                        kind: RoundKind::Mtp,
+                        k: 0,
+                        k_mtp: rem.min(3),
+                        lookup: Vec::new(),
+                    })
+                    .unwrap();
+                let mut n = 1;
+                while n <= out.k && out.draft[n] == out.target[n - 1] {
+                    n += 1;
+                }
+                eng.commit(n).unwrap();
+                let take = n.min(16 - spec.len());
+                spec.extend_from_slice(&out.target[..take]);
+                g = out.target[n - 1];
+            }
+            assert_eq!(spec, plain, "kv_mode={name}: speculative != plain");
+
+            // Restored == fresh bitwise across every snap % 4 offset (17, 18, 19, 20), even after
+            // continuing 40+ tokens past the snapshot (wrapping the 32-entry raw indexer key ring!).
+            let snaps = [
+                Snap { pos: 17, slot: 0 },
+                Snap { pos: 18, slot: 1 },
+                Snap { pos: 19, slot: 2 },
+                Snap { pos: 20, slot: 3 },
+            ];
+            let fresh_p = eng.prefill(prompt, 0, &snaps, true).unwrap();
+            assert_eq!(sha_logits(fresh_p.logits.as_ref().unwrap()), sha);
+            for sn in snaps {
+                eng.restore(sn.slot).unwrap();
+                let restored = eng.prefill(prompt, sn.pos, &[], true).unwrap();
+                assert_eq!(
+                    restored.first, fresh_p.first,
+                    "kv_mode={name} restore pos={}",
+                    sn.pos
+                );
+                assert_eq!(
+                    sha_logits(restored.logits.as_ref().unwrap()),
+                    sha,
+                    "kv_mode={name} restore logits pos={}",
+                    sn.pos
+                );
+            }
+            (sha, p.first, plain)
+        };
+
+        // Chunked prefill (pf_cols = 17) equals wide prefill bitwise.
+        {
+            let pl = planned_placement(
+                &desc,
+                2048,
+                &[("kv_mode", mode), ("pf_cols", 17)],
+                Some(4 << 30),
+            );
+            let mut eng =
+                create_with_placement(&desc, 2048, &[("kv_mode", mode), ("pf_cols", 17)], &pl);
+            let p = eng.prefill(prompt, 0, &[], true).unwrap();
+            assert_eq!(p.first, wide_first, "kv_mode={name}: pf_cols=17 first");
+            assert_eq!(
+                sha_logits(p.logits.as_ref().unwrap()),
+                wide_sha,
+                "kv_mode={name}: pf_cols=17 logits"
+            );
+            let mut plain = vec![p.first];
+            let mut pos = prompt.len();
+            while plain.len() < 16 {
+                let last = *plain.last().unwrap();
+                plain.push(eng.forward(&[last], pos).unwrap()[0]);
+                pos += 1;
+            }
+            assert_eq!(plain, wide_toks, "kv_mode={name}: pf_cols=17 decode");
+        }
+        println!("kv_mode={name} OK (sha={wide_sha})");
+    }
+
+    // 2. Sparse attention (> kSparseFirstRank = 2051): kv8 and k8v4 must be chunk- and round-invariant
+    //    across the dense -> sparse transition.
+    let long_prompt: Vec<i32> = rf.tasks[0]
+        .prompt_tokens
+        .iter()
+        .copied()
+        .cycle()
+        .take(2100)
+        .collect();
+    for (mode, name) in [(1, "kv8"), (2, "k8v4")] {
+        let pl = planned_placement(&desc, 2560, &[("kv_mode", mode)], Some(4 << 30));
+        let mut eng = create_with_placement(&desc, 2560, &[("kv_mode", mode)], &pl);
+        let p = eng.prefill(&long_prompt, 0, &[], true).unwrap();
+        let wide_sha = sha_logits(p.logits.as_ref().unwrap());
+        let mut plain = vec![p.first];
+        let mut pos = long_prompt.len();
+        while plain.len() < 8 {
+            let last = *plain.last().unwrap();
+            plain.push(eng.forward(&[last], pos).unwrap()[0]);
+            pos += 1;
+        }
+        // Speculative MTP rounds past position 2100 must equal plain 1-col decoding token for token.
+        let mut spec = Vec::with_capacity(8);
+        let mut g = eng.prefill(&long_prompt, 0, &[], false).unwrap().first;
+        spec.push(g);
+        while spec.len() < 8 {
+            let rem = 8 - spec.len();
+            let out = eng
+                .round(&RoundIn {
+                    g,
+                    kind: RoundKind::Mtp,
+                    k: 0,
+                    k_mtp: rem.min(3),
+                    lookup: Vec::new(),
+                })
+                .unwrap();
+            let mut n = 1;
+            while n <= out.k && out.draft[n] == out.target[n - 1] {
+                n += 1;
+            }
+            eng.commit(n).unwrap();
+            let take = n.min(8 - spec.len());
+            spec.extend_from_slice(&out.target[..take]);
+            g = out.target[n - 1];
+        }
+        assert_eq!(spec, plain, "kv_mode={name} sparse: speculative != plain");
+        drop(eng);
+
+        // Chunked prefill crossing 2051 (pf_cols = 513) equals wide prefill bitwise.
+        let pl_c = planned_placement(
+            &desc,
+            2560,
+            &[("kv_mode", mode), ("pf_cols", 513)],
+            Some(4 << 30),
+        );
+        let mut eng_c =
+            create_with_placement(&desc, 2560, &[("kv_mode", mode), ("pf_cols", 513)], &pl_c);
+        let pc = eng_c.prefill(&long_prompt, 0, &[], true).unwrap();
+        assert_eq!(
+            pc.first, p.first,
+            "kv_mode={name} sparse: pf_cols=513 first"
+        );
+        assert_eq!(
+            sha_logits(pc.logits.as_ref().unwrap()),
+            wide_sha,
+            "kv_mode={name} sparse: pf_cols=513 logits"
+        );
+        println!("kv_mode={name} sparse (2100 tok) OK (sha={wide_sha})");
+    }
 }

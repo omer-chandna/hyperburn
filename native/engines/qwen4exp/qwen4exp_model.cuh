@@ -3,6 +3,7 @@
 // The GGUF headers of a Qwen4 35B-A3B file and what they say about the model: configuration, where each tensor lies, and
 // the sizes that follow. Part of the translation unit qwen4exp_cuda.cu, like the other headers of this folder.
 
+#include "qwen4exp_kv.cuh"
 #include "qwen4exp_ops.cuh"
 
 #include "error.h"
@@ -262,8 +263,17 @@ struct Layer {
     float* saved = nullptr;  // [kMaxCols][kGdnSaved], what the last pass adds to them (qwen4exp_state.cuh)
     __half* kc = nullptr;
     __half* vc = nullptr;
-    __half* idx_k_raw = nullptr;   // [max_seq][kIdxHd]
+    int8_t* kq = nullptr;          // kv8 / k8v4: [max_seq][kHkv][kHd]
+    __half* ks = nullptr;          // kv8 / k8v4: [max_seq][kHkv]
+    int8_t* vq = nullptr;          // kv8: [max_seq][kHkv][kHd]
+    __half* vs = nullptr;          // kv8: [max_seq][kHkv]
+    uint32_t* vq4 = nullptr;       // k8v4: [max_seq][kHkv][kV4WordsPerHead]
+    __half2* vs4 = nullptr;        // k8v4: [max_seq][kHkv][kV4GroupsPerHead]
+    __half* idx_k_raw = nullptr;   // ring [kIdxRawRing][kIdxHd]
     __half* idx_k_pool = nullptr;  // [max_seq / kIdxPool][kIdxHd]
+
+    KvView kv_view() const { return {kc, vc, kq, ks, vq, vs, vq4, vs4}; }
+    KvMut kv_mut() const { return {kc, vc, kq, ks, vq, vs, vq4, vs4}; }
 };
 
 struct Config {

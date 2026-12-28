@@ -115,7 +115,8 @@ impl ModelLayout {
     /// dimension. Layers `>= block_count - nextn_predict_layers` are the MTP layers; engines load the
     /// first of them, unless the file lacks it. The KV bytes per token are K and V of every layer with
     /// an `attn_k` tensor (`head_count_kv x (key_length + value_length) x 2 B`) plus, for each layer
-    /// with an indexer, its row of `2 x indexer.key_length` halves (facts 4).
+    /// with an indexer, its pooled key cost (`ceil(indexer.key_length x 2 / compress_ratio)` bytes; raw
+    /// indexer keys live in a fixed ring and do not scale with context).
     pub fn from_gguf(model: &GgufModel) -> Result<Option<Self>, PlanError> {
         let arch = model.architecture().unwrap_or("").to_string();
         let key = |s: &str| format!("{arch}.{s}");
@@ -237,7 +238,14 @@ impl ModelLayout {
         if indexer_layers > 0 {
             let len = meta("attention.indexer.key_length")
                 .ok_or_else(|| bad(format!("{arch}.attention.indexer.key_length is missing")))?;
-            kv += indexer_layers * 2 * len * 2;
+            // Raw indexer keys live in a fixed ring (0 B/token); only pooled keys scale with max_seq.
+            let ratio = model
+                .header
+                .get(&key("attention.compress_ratios"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.iter().filter_map(|x| x.as_u64()).find(|&r| r > 0))
+                .unwrap_or(4);
+            kv += indexer_layers * (len * 2).div_ceil(ratio);
         }
         let largest_expert = expert_bytes.iter().max().copied().unwrap_or(0) / n_experts;
         Ok(Some(Self {
@@ -283,6 +291,9 @@ pub struct PlanRequest {
     /// `[n_moe_layers * n_experts]` how often each expert was used, from a tuning run: the most used ones of
     /// each layer start in RAM. `None` = nothing is known, and the first ones do.
     pub expert_uses: Option<Vec<u64>>,
+    /// Override for KV bytes per token when using compressed KV modes (`kv8`, `k8v4`).
+    /// `None` uses `layout.kv_bytes_per_token` (fp16).
+    pub kv_bytes_per_token: Option<u64>,
 }
 
 impl PlanRequest {
@@ -294,6 +305,7 @@ impl PlanRequest {
             vram_reserve: DEFAULT_VRAM_RESERVE,
             snapshot_slots: 0,
             expert_uses: None,
+            kv_bytes_per_token: None,
         }
     }
 }
@@ -371,9 +383,8 @@ impl fmt::Display for Plan {
 ///
 /// `engine_vram` is what the engine needs in VRAM at `req.ctx`, expert cache excluded (the engine's
 /// `vram_bytes` with a zero cache). Its need at a smaller context is derived from it: the only
-/// part that grows with the context is the KV cache, `layout.kv_bytes_per_token` per token. That is
-/// the fp16 size, so under `kv8` the fallback is conservative (it may lower the context more than
-/// needed).
+/// part that grows with the context is the KV cache, `req.kv_bytes_per_token` if set else
+/// `layout.kv_bytes_per_token` (the fp16 size) per token.
 /// VRAM available is the first GPU's free VRAM if known, else its total.
 pub fn plan(
     hw: &HardwareProfile,
@@ -410,8 +421,8 @@ pub fn plan(
         )));
     }
     let min_cache = layout.largest_cached_layer();
-    let engine_at =
-        |ctx: u32| engine_vram.saturating_sub(u64::from(req.ctx - ctx) * layout.kv_bytes_per_token);
+    let kv_per_tok = req.kv_bytes_per_token.unwrap_or(layout.kv_bytes_per_token);
+    let engine_at = |ctx: u32| engine_vram.saturating_sub(u64::from(req.ctx - ctx) * kv_per_tok);
     let needed_at = |ctx: u32| {
         engine_at(ctx)
             .saturating_add(req.vram_reserve)

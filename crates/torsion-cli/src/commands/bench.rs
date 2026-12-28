@@ -175,6 +175,7 @@ pub fn run(args: Args) -> Result<()> {
             ram_budget: args.ram_budget,
             ram_safety: ram_margin(&args.set).unwrap_or(ram_safety),
             expert_uses: set.expert_uses.as_deref(),
+            ..PlaceRequest::default()
         },
     )
     .map_err(|e| anyhow::anyhow!("cannot load `{}`: {e}", spec.name))?;

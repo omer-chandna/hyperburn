@@ -126,16 +126,19 @@ ak_status reset_state(Q4Engine& e) {
 
 // ---- Snapshots
 //
-// A slot holds the states of the linear layers, one after the other, then PLE's history and the draft layer's residual.
-// Behind that is the place for what the attention caches may one day no longer keep, such as the indexer's raw keys of
-// the open block (design 4.7). The planner counts SNAPSHOT_SLOT_BYTES for a slot, 0.9 MiB more than it has now.
+// A slot holds the states of the linear layers, one after the other, then PLE's history, the draft layer's residual,
+// and the up to 3 open-block raw indexer keys of every attention layer (including the draft layer; design 4.7).
+// The planner counts SNAPSHOT_SLOT_BYTES for a slot, ~0.87 MiB more than it has now.
 
 // Snapshots a pass takes: at column `pos` of what it computes, counted from 1 on, into `slot`.
 using Snaps = std::vector<torsion_snap>;
 
 uint64_t slot_floats(const Model& m) {
     const auto linear = std::count_if(m.layers.begin(), m.layers.end(), [](const Layer& L) { return L.linear; });
-    return static_cast<uint64_t>(linear) * kLinearState + kPleHist * kDH + (m.cfg.draft_layer ? kDH : 0);
+    const auto attn = static_cast<uint64_t>(m.layers.size()) - static_cast<uint64_t>(linear);
+    static_assert((kIdxSnapKeys * kIdxHd) % 2 == 0, "open-block raw keys fit a whole number of floats");
+    return static_cast<uint64_t>(linear) * kLinearState + kPleHist * kDH + (m.cfg.draft_layer ? kDH : 0) +
+           attn * (kIdxSnapKeys * kIdxHd / 2);
 }
 
 // Where a slot has the state of a layer, or for n_layers PLE's.
@@ -146,6 +149,15 @@ float* in_slot(const Q4Engine& e, int slot, int layer) {
 }
 
 float* h_in_slot(const Q4Engine& e, int slot) { return in_slot(e, slot, e.m.cfg.n_layers) + kPleHist * kDH; }
+
+// Where a slot keeps up to 3 open-block raw indexer keys (__half[kIdxSnapKeys][kIdxHd]) for attention layer `layer`.
+__half* idx_in_slot(const Q4Engine& e, int slot, int layer) {
+    const auto& layers = e.m.layers;
+    const auto before =
+        std::count_if(layers.begin(), layers.begin() + layer, [](const Layer& L) { return !L.linear; });
+    float* base = h_in_slot(e, slot) + (e.m.cfg.draft_layer ? kDH : 0);
+    return reinterpret_cast<__half*>(base) + static_cast<size_t>(before) * kIdxSnapKeys * kIdxHd;
+}
 
 // Pins as many slots as were asked for and fit beside `margin` bytes of available RAM. available: as in RamLimits.
 void make_slots(Q4Engine& e, int asked, uint64_t margin, uint64_t available) {
@@ -176,18 +188,26 @@ void save_state(const Q4Engine& e, int slot, int layer) {
                sizeof(float) * (ple ? kPleHist * kDH : kLinearState), e.stream);
 }
 
-// Copies the states to a slot, in which nothing may be due.
-ak_status save_states(const Q4Engine& e, int slot) {
+// Copies the states (and the open-block raw indexer keys at abs_pos) to a slot, in which nothing may be due.
+ak_status save_states(const Q4Engine& e, int slot, int abs_pos) {
     for (int l = 0; l < e.m.cfg.n_layers; ++l) {
         if (e.m.layers[l].linear) save_state(e, slot, l);
     }
     save_state(e, slot, e.m.cfg.n_layers);
     if (e.m.cfg.draft_layer) move_words(e.b.mtp_h, h_in_slot(e, slot), sizeof(float) * kDH, e.stream);
+    if ((abs_pos & (kIdxPool - 1)) != 0) {
+        for (int l = 0; l < e.m.expert_layers(); ++l) {
+            if (!e.m.layers[l].linear) {
+                k_idx_save_from_ring<<<1, 256, 0, e.stream>>>(e.m.layers[l].idx_k_raw, idx_in_slot(e, slot, l),
+                                                              abs_pos);
+            }
+        }
+    }
     return ck(cudaGetLastError());
 }
 
-// And back.
-ak_status load_states(const Q4Engine& e, int slot) {
+// And back, restoring open-block raw indexer keys into each attention layer's ring.
+ak_status load_states(const Q4Engine& e, int slot, int abs_pos) {
     const auto load = [&](float* to, const float* from, size_t n) {
         return ck(cudaMemcpyAsync(to, from, n * sizeof(float), cudaMemcpyHostToDevice, e.stream));
     };
@@ -195,7 +215,21 @@ ak_status load_states(const Q4Engine& e, int slot) {
         if (e.m.layers[l].linear) TRY(load(e.m.layers[l].conv_state, in_slot(e, slot, l), kLinearState));
     }
     if (e.m.cfg.draft_layer) TRY(load(e.b.mtp_h, h_in_slot(e, slot), kDH));
-    return load(e.b.ple_conv_state, in_slot(e, slot, e.m.cfg.n_layers), kPleHist * kDH);
+    TRY(load(e.b.ple_conv_state, in_slot(e, slot, e.m.cfg.n_layers), kPleHist * kDH));
+    const int rem = abs_pos & (kIdxPool - 1);
+    if (rem > 0) {
+        const int base = abs_pos - rem;
+        for (int l = 0; l < e.m.expert_layers(); ++l) {
+            if (e.m.layers[l].linear) continue;
+            const __half* src = idx_in_slot(e, slot, l);
+            for (int r = 0; r < rem; ++r) {
+                __half* dst = e.m.layers[l].idx_k_raw + static_cast<size_t>((base + r) & kIdxRawMask) * kIdxHd;
+                TRY(ck(cudaMemcpyAsync(dst, src + static_cast<size_t>(r) * kIdxHd, sizeof(__half) * kIdxHd,
+                                       cudaMemcpyHostToDevice, e.stream)));
+            }
+        }
+    }
+    return AK_OK;
 }
 
 // Launches the kernels of a state for T columns without saving them: launch(c0, n) up to each snapshot, whose copy
@@ -211,13 +245,13 @@ void launch_with_snaps(const Q4Engine& e, int layer, int T, const Snaps& snaps, 
     if (c0 < T) launch(c0, T - c0);
 }
 
-// All T columns that a narrow pass computed belong to the sequence, and it takes these snapshots.
-ak_status accept_with_snaps(Q4Engine& e, int T, const Snaps& snaps) {
+// All T columns that a narrow pass computed at [pos0, pos0 + T) belong to the sequence, and it takes these snapshots.
+ak_status accept_with_snaps(Q4Engine& e, int pos0, int T, const Snaps& snaps) {
     int c0 = 0;
     for (const torsion_snap& s : snaps) {
         accept_columns(e, s.pos - c0);
         TRY(flush_replay(e, c0));
-        TRY(save_states(e, s.slot));
+        TRY(save_states(e, s.slot, pos0 + s.pos));
         c0 = s.pos;
     }
     accept_columns(e, T - c0);

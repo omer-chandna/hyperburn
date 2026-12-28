@@ -18,6 +18,7 @@
 #include "qwen4exp_columns.cuh"
 #include "qwen4exp_fused.cuh"
 #include "qwen4exp_hybrid.cuh"
+#include "qwen4exp_kv.cuh"
 #include "qwen4exp_lookahead.cuh"
 #include "qwen4exp_mtp.cuh"
 #include "qwen4exp_ops.cuh"
@@ -2496,6 +2497,301 @@ static void check_sampling(std::mt19937& rng) {
     }
 }
 
+static void check_kv_modes(std::mt19937& rng) {
+    using namespace q4x;
+    // 1. Round-trip error per format (fp16, kv8, k8v4), k_attn_keys_kv == k_attn_prep_kv, and bit-equality between
+    //    k_attn_kv and k_attn_columns_kv (both dense and sparse).
+    constexpr int T = 40;
+    const float eps = 1e-6f;
+    const float theta_scale = std::pow(1e7f, -2.0f / static_cast<float>(kNRot));
+    const std::vector<float> qg = randn(T * kHq * 2 * kHd, rng);
+    const std::vector<float> kin = randn(T * kHkv * kHd, rng);
+    const std::vector<float> vin = randn(T * kHkv * kHd, rng);
+    const std::vector<float> qw = randn(kHd, rng, 0.3f, 1.0f);
+    const std::vector<float> kw = randn(kHd, rng, 0.3f, 1.0f);
+
+    float *dqg = to_dev(qg), *dkin = to_dev(kin), *dvin = to_dev(vin), *dqw = to_dev(qw), *dkw = to_dev(kw);
+    float *dqf = dev_n<float>(T * kHq * kHd), *dy_fp16 = dev_n<float>(T * kHq * kHd);
+    float *dy_a = dev_n<float>(T * kHq * kHd), *dy_b = dev_n<float>(T * kHq * kHd);
+    __half *dkc = dev_n<__half>(T * kHkv * kHd), *dvc = dev_n<__half>(T * kHkv * kHd);
+    int8_t *dkq = dev_n<int8_t>(T * kHkv * kHd), *dvq = dev_n<int8_t>(T * kHkv * kHd);
+    __half *dks = dev_n<__half>(T * kHkv), *dvs = dev_n<__half>(T * kHkv);
+    uint32_t* dvq4 = dev_n<uint32_t>(T * kHkv * kV4WordsPerHead);
+    __half2* dvs4 = dev_n<__half2>(T * kHkv * kV4GroupsPerHead);
+    // Second set of cache buffers to verify k_attn_keys_kv == k_attn_prep_kv bitwise.
+    __half *dkc2 = dev_n<__half>(T * kHkv * kHd), *dvc2 = dev_n<__half>(T * kHkv * kHd);
+    int8_t *dkq2 = dev_n<int8_t>(T * kHkv * kHd), *dvq2 = dev_n<int8_t>(T * kHkv * kHd);
+    __half *dks2 = dev_n<__half>(T * kHkv), *dvs2 = dev_n<__half>(T * kHkv);
+    uint32_t* dvq4_2 = dev_n<uint32_t>(T * kHkv * kV4WordsPerHead);
+    __half2* dvs4_2 = dev_n<__half2>(T * kHkv * kV4GroupsPerHead);
+
+    // Reference legacy fp16.
+    k_attn_prep<<<dim3((kHq + kHkv + 7) / 8, T), 256>>>(dqg, dkin, dvin, dqw, dkw, dqf, dkc, dvc, 0, eps, theta_scale);
+    k_attn<<<dim3(kHq / kAttnNr, T), 256>>>(dqf, dkc, dvc, dqg, dy_fp16, 0);
+    CK(cudaGetLastError());
+    const std::vector<float> ref = to_host(dy_fp16, T * kHq * kHd);
+
+    auto run_mode = [&](auto mode_tag, const char* name, double max_rmse) {
+        constexpr int M = decltype(mode_tag)::value;
+        KvMut kvm{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+        KvView kvv{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+        KvMut kvm2{dkc2, dvc2, dkq2, dks2, dvq2, dvs2, dvq4_2, dvs4_2};
+        KvView kvv2{dkc2, dvc2, dkq2, dks2, dvq2, dvs2, dvq4_2, dvs4_2};
+        k_attn_prep_kv<M><<<dim3((kHq + kHkv + 7) / 8, T), 256>>>(dqg, dkin, dvin, dqw, dkw, dqf, kvm, 0, eps,
+                                                                  theta_scale);
+        k_attn_keys_kv<M><<<T, kHkv * 32>>>(dkin, dvin, dkw, kvm2, 0, eps, theta_scale);
+        k_attn_kv<M><<<dim3(kHq / kAttnNr, T), 256>>>(dqf, kvv, dqg, dy_a, 0);
+        k_attn_columns_kv<false, M><<<dim3(kHkv, T), 256>>>(dqf, kvv, dqg, nullptr, dy_b, 0);
+        CK(cudaGetLastError());
+        const std::vector<float> ya = to_host(dy_a, T * kHq * kHd);
+        const std::vector<float> yb = to_host(dy_b, T * kHq * kHd);
+        expect_bits(std::string("kv ") + name + " k_attn == k_attn_columns", ya.data(), yb.data(), ya.size());
+        k_attn_kv<M><<<dim3(kHq / kAttnNr, T), 256>>>(dqf, kvv2, dqg, dy_b, 0);
+        CK(cudaGetLastError());
+        const std::vector<float> yk = to_host(dy_b, T * kHq * kHd);
+        expect_bits(std::string("kv ") + name + " k_attn_keys == k_attn_prep", yk.data(), ya.data(), ya.size());
+        if constexpr (M == kKvFp16) {
+            expect_bits("kv fp16 == legacy k_attn", ya.data(), ref.data(), ya.size());
+        } else {
+            double se = 0.0, sref = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = static_cast<double>(ya[i]) - static_cast<double>(ref[i]);
+                se += d * d;
+                sref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+            }
+            const double rel_rmse = std::sqrt(se / std::max(sref, 1e-12));
+            const bool ok = rel_rmse <= max_rmse;
+            std::printf("%-52s rel RMSE %.4f (tol %.3f): %s\n", (std::string("kv ") + name + " round-trip").c_str(),
+                        rel_rmse, max_rmse, ok ? "0 failures" : "1 failures");
+            if (!ok) ++g_bad;
+        }
+    };
+    run_mode(std::integral_constant<int, kKvFp16>{}, "fp16", 0.0);
+    run_mode(std::integral_constant<int, kKv8>{}, "kv8", 0.015);
+    run_mode(std::integral_constant<int, kKvK8V4>{}, "k8v4", 0.10);
+
+    // 1b. Sparse attention (k_attn_columns_kv<true, M> == compacted k_attn_kv<M>) for all 3 modes across all mod-4 tails.
+    {
+        constexpr int kSpPos = 2051, kSpT = 4, kSpN = kSpPos + kSpT;
+        constexpr int kCompN = kIdxTopK + kIdxPool;
+        Pool sp;
+        const float* sqg = sp.to(randn(static_cast<size_t>(kSpT) * kHq * 2 * kHd, rng));
+        const float* sq = sp.to(randn(static_cast<size_t>(kSpT) * kHq * kHd, rng));
+        const float* sk = sp.to(randn(static_cast<size_t>(kSpN) * kHkv * kHd, rng));
+        const float* sv = sp.to(randn(static_cast<size_t>(kSpN) * kHkv * kHd, rng));
+        const float* skw = sp.to(kw);
+        std::vector<int> sel(static_cast<size_t>(kSpT) * kIdxTopBlocks);
+        for (int c = 0; c < kSpT; ++c) {
+            std::vector<int> all((kSpPos + c + 1) / kIdxPool);
+            for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int>(i);
+            std::shuffle(all.begin(), all.end(), rng);
+            std::sort(all.begin(), all.begin() + kIdxTopBlocks);
+            std::copy(all.begin(), all.begin() + kIdxTopBlocks, sel.begin() + static_cast<size_t>(c) * kIdxTopBlocks);
+        }
+        const int* dsel = sp.to(sel);
+        __half *skc = sp.n<__half>(kSpN * kHkv * kHd), *svc = sp.n<__half>(kSpN * kHkv * kHd);
+        int8_t *skq = sp.n<int8_t>(kSpN * kHkv * kHd), *svq = sp.n<int8_t>(kSpN * kHkv * kHd);
+        __half *sks = sp.n<__half>(kSpN * kHkv), *svs = sp.n<__half>(kSpN * kHkv);
+        uint32_t* svq4 = sp.n<uint32_t>(kSpN * kHkv * kV4WordsPerHead);
+        __half2* svs4 = sp.n<__half2>(kSpN * kHkv * kV4GroupsPerHead);
+        __half *ckc = sp.n<__half>(kCompN * kHkv * kHd), *cvc = sp.n<__half>(kCompN * kHkv * kHd);
+        int8_t *ckq = sp.n<int8_t>(kCompN * kHkv * kHd), *cvq = sp.n<int8_t>(kCompN * kHkv * kHd);
+        __half *cks = sp.n<__half>(kCompN * kHkv), *cvs = sp.n<__half>(kCompN * kHkv);
+        uint32_t* cvq4 = sp.n<uint32_t>(kCompN * kHkv * kV4WordsPerHead);
+        __half2* cvs4 = sp.n<__half2>(kCompN * kHkv * kV4GroupsPerHead);
+        float *sy_got = sp.n<float>(kSpT * kHq * kHd), *sy_want = sp.n<float>(kSpT * kHq * kHd);
+
+        auto compact_copy = [&](const auto& src, auto* dst, size_t per_tok, int c) {
+            using Elem = typename std::decay_t<decltype(src)>::value_type;
+            const int seen = kSpPos + c + 1, tail = seen % kIdxPool;
+            std::vector<Elem> out(static_cast<size_t>(kIdxTopK + tail) * per_tok);
+            for (int i = 0; i < kIdxTopBlocks; ++i) {
+                const size_t b = sel[static_cast<size_t>(c) * kIdxTopBlocks + i];
+                std::copy_n(src.begin() + b * kIdxPool * per_tok, kIdxPool * per_tok,
+                            out.begin() + static_cast<size_t>(i) * kIdxPool * per_tok);
+            }
+            std::copy_n(src.begin() + static_cast<size_t>(seen - tail) * per_tok, static_cast<size_t>(tail) * per_tok,
+                        out.begin() + static_cast<size_t>(kIdxTopK) * per_tok);
+            CK(cudaMemcpy(dst, out.data(), out.size() * sizeof(Elem), cudaMemcpyHostToDevice));
+        };
+
+        auto run_sparse = [&](auto mode_tag, const char* name) {
+            constexpr int M = decltype(mode_tag)::value;
+            KvMut skvm{skc, svc, skq, sks, svq, svs, svq4, svs4};
+            KvView skvv{skc, svc, skq, sks, svq, svs, svq4, svs4};
+            KvView ckvv{ckc, cvc, ckq, cks, cvq, cvs, cvq4, cvs4};
+            k_attn_keys_kv<M><<<kSpN, kHkv * 32>>>(sk, sv, skw, skvm, 0, eps, theta_scale);
+            k_attn_columns_kv<true, M><<<dim3(kHkv, kSpT), 256>>>(sq, skvv, sqg, dsel, sy_got, kSpPos);
+            CK(cudaGetLastError());
+            const auto hkc = to_host(skc, kSpN * kHkv * kHd);
+            const auto hvc = to_host(svc, kSpN * kHkv * kHd);
+            const auto hkq = to_host(skq, kSpN * kHkv * kHd);
+            const auto hks = to_host(sks, kSpN * kHkv);
+            const auto hvq = to_host(svq, kSpN * kHkv * kHd);
+            const auto hvs = to_host(svs, kSpN * kHkv);
+            const auto hvq4 = to_host(svq4, kSpN * kHkv * kV4WordsPerHead);
+            const auto hvs4 = to_host(svs4, kSpN * kHkv * kV4GroupsPerHead);
+            for (int c = 0; c < kSpT; ++c) {
+                const int tail = (kSpPos + c + 1) % kIdxPool;
+                if constexpr (M == kKvFp16) {
+                    compact_copy(hkc, ckc, kHkv * kHd, c);
+                    compact_copy(hvc, cvc, kHkv * kHd, c);
+                } else {
+                    compact_copy(hkq, ckq, kHkv * kHd, c);
+                    compact_copy(hks, cks, kHkv, c);
+                    if constexpr (M == kKv8) {
+                        compact_copy(hvq, cvq, kHkv * kHd, c);
+                        compact_copy(hvs, cvs, kHkv, c);
+                    } else {
+                        compact_copy(hvq4, cvq4, kHkv * kV4WordsPerHead, c);
+                        compact_copy(hvs4, cvs4, kHkv * kV4GroupsPerHead, c);
+                    }
+                }
+                const size_t at = static_cast<size_t>(c) * kHq * kHd;
+                k_attn_kv<M><<<dim3(kHq / kAttnNr, 1), 256>>>(sq + at, ckvv, sqg + 2 * at, sy_want + at,
+                                                              kIdxTopK + tail - 1);
+                CK(cudaDeviceSynchronize());
+            }
+            const auto got = to_host(sy_got, kSpT * kHq * kHd);
+            const auto want = to_host(sy_want, kSpT * kHq * kHd);
+            expect_bits(std::string("kv ") + name + " sparse k_attn_columns == k_attn", got.data(), want.data(),
+                        got.size());
+        };
+        run_sparse(std::integral_constant<int, kKvFp16>{}, "fp16");
+        run_sparse(std::integral_constant<int, kKv8>{}, "kv8");
+        run_sparse(std::integral_constant<int, kKvK8V4>{}, "k8v4");
+    }
+
+    // 1c. Quantization edge cases (zeros, constant non-zero V, subnormal-scale tiny values, large finite V=1e7f).
+    {
+        constexpr int kET = 8;
+        std::vector<float> eqg = randn(kET * kHq * 2 * kHd, rng);
+        std::vector<float> ekin = randn(kET * kHkv * kHd, rng);
+        std::vector<float> evin = randn(kET * kHkv * kHd, rng);
+        const size_t step = kHkv * kHd;
+        std::fill_n(ekin.begin() + 0 * step, step, 0.0f);
+        std::fill_n(evin.begin() + 0 * step, step, 0.0f);
+        std::fill_n(evin.begin() + 1 * step, step, 3.75f);
+        for (size_t i = 0; i < step; ++i) {
+            ekin[2 * step + i] *= 1e-9f;
+            evin[2 * step + i] *= 1e-9f;
+            evin[3 * step + i] = (i % 2 == 0) ? 1.0e7f : -1.0e7f;
+        }
+        Pool ep;
+        float *deqg = ep.to(eqg), *dekin = ep.to(ekin), *devin = ep.to(evin);
+        float *deqf = ep.n<float>(kET * kHq * kHd), *deya = ep.n<float>(kET * kHq * kHd),
+              *deyb = ep.n<float>(kET * kHq * kHd);
+        KvMut ekvm{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+        KvView ekvv{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+        auto run_edge = [&](auto mode_tag, const char* name) {
+            constexpr int M = decltype(mode_tag)::value;
+            k_attn_prep_kv<M><<<dim3((kHq + kHkv + 7) / 8, kET), 256>>>(deqg, dekin, devin, dqw, dkw, deqf, ekvm, 0,
+                                                                        eps, theta_scale);
+            k_attn_kv<M><<<dim3(kHq / kAttnNr, kET), 256>>>(deqf, ekvv, deqg, deya, 0);
+            k_attn_columns_kv<false, M><<<dim3(kHkv, kET), 256>>>(deqf, ekvv, deqg, nullptr, deyb, 0);
+            CK(cudaGetLastError());
+            const auto ya = to_host(deya, kET * kHq * kHd);
+            const auto yb = to_host(deyb, kET * kHq * kHd);
+            long nonfinite = 0;
+            for (float v : ya) {
+                if (!std::isfinite(v)) ++nonfinite;
+            }
+            std::printf("%-52s %8zu values, non-finite: %ld\n", (std::string("kv ") + name + " edge finite").c_str(),
+                        ya.size(), nonfinite);
+            g_bad += nonfinite;
+            expect_bits(std::string("kv ") + name + " edge k_attn == k_attn_columns", ya.data(), yb.data(), ya.size());
+        };
+        run_edge(std::integral_constant<int, kKv8>{}, "kv8");
+        run_edge(std::integral_constant<int, kKvK8V4>{}, "k8v4");
+    }
+
+    // 2. Raw indexer key ring + snapshot save/restore == legacy full raw buffer bitwise across chunks, wraparound,
+    //    both k_idx_save_from_pass (with base < p0 and base >= p0) and k_idx_save_from_ring across rem = 1, 2, 3.
+    {
+        constexpr int N = 100;
+        const std::vector<float> kraw = randn(N * kIdxHd, rng);
+        const std::vector<float> knorm = randn(kIdxHd, rng, 0.3f, 1.0f);
+        float *dkraw = to_dev(kraw), *dknorm = to_dev(knorm);
+        __half *draw_full = dev_n<__half>(N * kIdxHd), *dpool_ref = dev_n<__half>((N / kIdxPool) * kIdxHd);
+        __half *dring = dev_n<__half>(kIdxRawRing * kIdxHd), *dpool_got = dev_n<__half>((N / kIdxPool) * kIdxHd);
+        __half* dsnap = dev_n<__half>(kIdxSnapKeys * kIdxHd);
+
+        k_idx_store_raw<<<(N * kIdxHd + 255) / 256, 256>>>(dkraw, draw_full, 0, N);
+        k_idx_pool<<<(N / kIdxPool + 3) / 4, 128>>>(draw_full, dknorm, dpool_ref, 0, N / kIdxPool, eps, theta_scale);
+        CK(cudaGetLastError());
+
+        // Cuts hit rem = 1 (5, 37), rem = 2 (18: p0=17 -> base=16 < p0!), rem = 3 (19: p0=18 -> base=16 < p0,
+        // 55: ring save), and wrap the 32-entry ring. After each snapshot, clobber the ring and restore from dsnap.
+        const int cuts[] = {0, 5, 17, 18, 19, 37, 55, 73, N};
+        constexpr int n_cuts = static_cast<int>(sizeof(cuts) / sizeof(cuts[0])) - 1;
+        for (int ci = 0; ci < n_cuts; ++ci) {
+            const int p0 = cuts[ci], len = cuts[ci + 1] - cuts[ci], end = p0 + len;
+            const int bs = p0 / kIdxPool, be = end / kIdxPool;
+            if (be > bs) {
+                k_idx_pool_ring<<<(be - bs + 3) / 4, 128>>>(dkraw + static_cast<size_t>(p0) * kIdxHd, dring, dknorm,
+                                                            dpool_got, p0, bs, be - bs, eps, theta_scale);
+            }
+            const bool snap_pass = (end == 18 || end == 19 || end == 37);
+            const bool snap_ring = (end == 5 || end == 55 || end == 73);
+            if (snap_pass) {
+                k_idx_save_from_pass<<<1, 256>>>(dkraw + static_cast<size_t>(p0) * kIdxHd, dring, dsnap, p0, end);
+            }
+            const int keep = std::min(len, kIdxRawRing);
+            k_idx_store_ring<<<(keep * kIdxHd + 255) / 256, 256>>>(dkraw + static_cast<size_t>(p0) * kIdxHd, dring, p0,
+                                                                   len);
+            if (snap_ring) {
+                k_idx_save_from_ring<<<1, 256>>>(dring, dsnap, end);
+            }
+            if (snap_pass || snap_ring) {
+                const int rem = end & (kIdxPool - 1), base = end - rem;
+                CK(cudaMemset(dring, 0x3c, kIdxRawRing * kIdxHd * sizeof(__half)));
+                for (int r = 0; r < rem; ++r) {
+                    CK(cudaMemcpy(dring + static_cast<size_t>((base + r) & kIdxRawMask) * kIdxHd,
+                                  dsnap + static_cast<size_t>(r) * kIdxHd, kIdxHd * sizeof(__half),
+                                  cudaMemcpyDeviceToDevice));
+                }
+            }
+        }
+        CK(cudaGetLastError());
+        const std::vector<uint16_t> pref = to_host(reinterpret_cast<const uint16_t*>(dpool_ref), (N / kIdxPool) * kIdxHd);
+        const std::vector<uint16_t> pgot = to_host(reinterpret_cast<const uint16_t*>(dpool_got), (N / kIdxPool) * kIdxHd);
+        expect_bits("idx raw ring + snap restore == full raw", pgot.data(), pref.data(), pref.size());
+        CK(cudaFree(dkraw));
+        CK(cudaFree(dknorm));
+        CK(cudaFree(draw_full));
+        CK(cudaFree(dpool_ref));
+        CK(cudaFree(dring));
+        CK(cudaFree(dpool_got));
+        CK(cudaFree(dsnap));
+    }
+
+    CK(cudaFree(dqg));
+    CK(cudaFree(dkin));
+    CK(cudaFree(dvin));
+    CK(cudaFree(dqw));
+    CK(cudaFree(dkw));
+    CK(cudaFree(dqf));
+    CK(cudaFree(dy_fp16));
+    CK(cudaFree(dy_a));
+    CK(cudaFree(dy_b));
+    CK(cudaFree(dkc));
+    CK(cudaFree(dvc));
+    CK(cudaFree(dkq));
+    CK(cudaFree(dvq));
+    CK(cudaFree(dks));
+    CK(cudaFree(dvs));
+    CK(cudaFree(dvq4));
+    CK(cudaFree(dvs4));
+    CK(cudaFree(dkc2));
+    CK(cudaFree(dvc2));
+    CK(cudaFree(dkq2));
+    CK(cudaFree(dvq2));
+    CK(cudaFree(dks2));
+    CK(cudaFree(dvs2));
+    CK(cudaFree(dvq4_2));
+    CK(cudaFree(dvs4_2));
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -2540,6 +2836,7 @@ int main() {
     check_embed<akd::kQtQ6_K>("Q6_K", rng);
     check_draft_keys(rng);
     check_sampling(rng);
+    check_kv_modes(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

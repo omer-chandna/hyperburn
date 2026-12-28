@@ -84,6 +84,7 @@ fn req(ctx: u32) -> PlanRequest {
         vram_reserve: 256 * MIB,
         snapshot_slots: 0,
         expert_uses: None,
+        kv_bytes_per_token: None,
     }
 }
 
@@ -519,10 +520,10 @@ fn layout_from_gguf_counts_the_draft_layer() {
         let dense =
             10 * 34 + u64::from(layers) * (8 * 32 * 4) + attention + extra * (attention + input);
         assert_eq!(l.dense_vram_bytes, dense);
-        // An attention layer: K and V of 2 heads x 32 x 2 B each, plus the indexer's 2 x 32 halves of 2 B.
+        // An attention layer: K and V of 2 heads x 32 x 2 B each, plus the indexer's pooled 32 halves / 4.
         assert_eq!(
             l.kv_bytes_per_token,
-            (1 + extra) * (2 * (32 + 32) * 2 + 2 * 32 * 2)
+            (1 + extra) * (2 * (32 + 32) * 2 + (32 * 2) / 4)
         );
         // Pinned besides the RAM tier: token_embd, 16 staging slots of one expert, the host buffers.
         assert_eq!(

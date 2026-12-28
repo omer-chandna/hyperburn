@@ -230,6 +230,7 @@ struct Q4Engine {
     int pf_cols = 0;
     int pf_split = 0;
     int gemv_nc = 0;
+    int kv_mode = kKvFp16;
     int lfu_age = kLfuAgeDefault;
     std::vector<int32_t> tunables;       // as set last
     uint64_t vram = 0;

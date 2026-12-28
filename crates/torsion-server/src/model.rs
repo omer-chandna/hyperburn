@@ -70,8 +70,10 @@ pub enum Route {
 pub enum KvMode {
     #[default]
     Fp16,
-    /// 8-bit KV cache (the engine's `kv8` tunable).
+    /// 8-bit KV cache (`kv8` or `kv_mode = 1`).
     Kv8,
+    /// 8-bit keys, 4-bit values (`kv_mode = 2`).
+    K8v4,
 }
 
 impl FromStr for KvMode {
@@ -80,7 +82,8 @@ impl FromStr for KvMode {
         match s {
             "fp16" => Ok(Self::Fp16),
             "kv8" => Ok(Self::Kv8),
-            other => Err(format!("unknown KV mode `{other}` (fp16 or kv8)")),
+            "k8v4" => Ok(Self::K8v4),
+            other => Err(format!("unknown KV mode `{other}` (fp16, kv8 or k8v4)")),
         }
     }
 }
@@ -638,13 +641,27 @@ impl Worker {
 
 // --------------------------------------------------------------------------------- loading
 
-/// What `kv` sets on an engine. `Fp16` needs nothing on one that has no `kv8` knob; `Kv8` on one is an error.
+/// What `kv` sets on an engine. `Fp16` needs nothing on one without KV tunables; asking for a
+/// mode the engine does not support is an error.
 fn kv_setting(desc: &EngineDesc, kv: KvMode) -> Result<Vec<(String, i32)>, String> {
-    let known = desc.tunables().iter().any(|t| t.name == "kv8");
+    let tunables = desc.tunables();
+    if tunables.iter().any(|t| t.name == "kv_mode") {
+        let v = match kv {
+            KvMode::Fp16 => 0,
+            KvMode::Kv8 => 1,
+            KvMode::K8v4 => 2,
+        };
+        return Ok(vec![("kv_mode".into(), v)]);
+    }
+    let has_kv8 = tunables.iter().any(|t| t.name == "kv8");
     match kv {
-        KvMode::Fp16 if !known => Ok(Vec::new()),
-        KvMode::Kv8 if !known => Err(format!(
+        KvMode::Fp16 if !has_kv8 => Ok(Vec::new()),
+        KvMode::Kv8 if !has_kv8 => Err(format!(
             "engine `{}` has no 8-bit KV cache (kv8)",
+            desc.name()
+        )),
+        KvMode::K8v4 => Err(format!(
+            "engine `{}` has no 8/4-bit KV cache (k8v4)",
             desc.name()
         )),
         _ => Ok(vec![("kv8".into(), i32::from(kv == KvMode::Kv8))]),
@@ -778,6 +795,7 @@ fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<
             ram_budget: cfg.ram_budget,
             ram_safety: cfg.ram_safety,
             expert_uses: set.expert_uses.as_deref(),
+            ..PlaceRequest::default()
         },
     )
     .map_err(|e| match e {
@@ -859,6 +877,16 @@ mod tests {
         let e = load(&spec, (spec.gguf.clone(), "m".into()), &cfg);
         let e = e.err().expect("the toy engine has no kv8");
         assert_eq!(e.message, "engine `toy` has no 8-bit KV cache (kv8)");
+
+        assert_eq!("k8v4".parse::<KvMode>().unwrap(), KvMode::K8v4);
+        let cfg4 = ServerConfig {
+            kv: KvMode::K8v4,
+            ..ServerConfig::default()
+        };
+        let e4 = load(&spec, (spec.gguf.clone(), "m".into()), &cfg4)
+            .err()
+            .expect("the toy engine has no k8v4");
+        assert_eq!(e4.message, "engine `toy` has no 8/4-bit KV cache (k8v4)");
     }
 
     fn info(has_mtp: bool) -> ModelInfo {

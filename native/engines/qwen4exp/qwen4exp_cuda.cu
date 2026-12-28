@@ -26,9 +26,10 @@
 //
 // Memory: dense trunk weights in VRAM (one allocation), expert VRAM slot cache (LFU with aging, or full preload),
 // chunked RAM expert tier (pinned memory, then ordinary memory), token_embd (Q5_K, 1408 B per row) in pinned host
-// memory with one row copied per token, an fp16 KV cache and fp16 raw + pooled QSA indexer caches for the ten attention
-// layers and the draft layer, f32 GDN states, a 9-token PLE conv history, and the residual that the draft layer goes on
-// from. Snapshots of the last three are in pinned memory (qwen4exp_state.cuh). Everything is read through
+// memory with one row copied per token, a KV cache (`fp16`, `kv8`, or `k8v4` via `kv_mode`), fp16 pooled QSA indexer
+// keys and a 32-entry raw indexer key ring for the ten attention layers and the draft layer, f32 GDN states, a 9-token
+// PLE conv history, and the residual that the draft layer goes on from. Snapshots of the recurrent states plus the 0..3
+// open-block raw indexer keys are in pinned memory (qwen4exp_state.cuh). Everything is read through
 // torsion_host_io from the shards placement->files names, a pass's n-gram rows through its queue and the rest with
 // read_at; the model is never mapped.
 //
@@ -113,7 +114,9 @@ constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dens
 
 enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTRamMargin,
        kTRamAvailable, kTRefuseVram, kTLookahead, kTLookaheadExtra, kTPfBlock, kTPfSplit, kTSnapshotSlots,
-       kTDraftVocab, kTCount };
+       kTDraftVocab, kTKvMode, kTCount };
+
+const char* const kKvModeNames[] = {"fp16", "kv8", "k8v4"};
 
 // pf_cols 1 runs a prefill one column per pass, as token-by-token forward does (tests compare the two bitwise).
 // pf_block: the most columns that a pass of more than kMaxCols computes at a time (qwen4exp_wide.cuh). Larger blocks
@@ -140,6 +143,8 @@ enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads
 // 3.5 % of the reading speed. With too little RAM there are fewer.
 // draft_vocab: drafts are chosen among this many tokens from the start of the vocabulary, the common ones. The draft
 // layer never guesses one beyond; the trunk decides among all of them as ever.
+// kv_mode (create-only enum): KV cache format (0 = fp16, 1 = kv8 symmetric int8 K/V, 2 = k8v4 int8 K + asymmetric
+// uint4 V per 32-dim group). Changing it via set_tunables returns TORSION_ERR_UNSUPPORTED.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a drive too slow for that a prefill from position 0 runs again as with
@@ -161,6 +166,7 @@ const torsion_tunable kTunables[kTCount] = {
     {"pf_split", 0, 0, 2, kPfSplitDefault, nullptr},
     {"snapshot_slots", 0, 0, 16, kSnapshotSlotsDefault, nullptr},
     {"draft_vocab", 0, 1024, 1 << 20, kDraftVocabDefault, nullptr},
+    {"kv_mode", 2, 0, 2, kKvFp16, kKvModeNames},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -200,7 +206,7 @@ uint64_t ybuf_bytes(const Model& m, int bc) {
 }
 
 // tc columns of a pass, bc of a block.
-void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, Bufs* b, std::vector<Layer>* layers) {
+void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, Bufs* b, std::vector<Layer>* layers) {
     // What AtColumn moves: kept for all columns of a pass.
     const uint64_t P = tc;
     b->R = a.take<float>(P * kDH);
@@ -274,19 +280,40 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, Bufs* b, std::
             L.gdn_state = L.conv_state ? L.conv_state + 3 * kConvC : nullptr;
             L.saved = a.take<float>(static_cast<uint64_t>(kMaxCols) * kGdnSaved);
         } else {
-            L.kc = a.take<__half>(static_cast<uint64_t>(max_seq) * kHkv * kHd);
-            L.vc = a.take<__half>(static_cast<uint64_t>(max_seq) * kHkv * kHd);
-            L.idx_k_raw = a.take<__half>(static_cast<uint64_t>(max_seq) * kIdxHd);
+            const uint64_t kv_heads = static_cast<uint64_t>(max_seq) * kHkv;
+            L.kc = nullptr;
+            L.vc = nullptr;
+            L.kq = nullptr;
+            L.ks = nullptr;
+            L.vq = nullptr;
+            L.vs = nullptr;
+            L.vq4 = nullptr;
+            L.vs4 = nullptr;
+            if (kv_mode == kKvFp16) {
+                L.kc = a.take<__half>(kv_heads * kHd);
+                L.vc = a.take<__half>(kv_heads * kHd);
+            } else if (kv_mode == kKv8) {
+                L.kq = a.take<int8_t>(kv_heads * kHd);
+                L.ks = a.take<__half>(kv_heads);
+                L.vq = a.take<int8_t>(kv_heads * kHd);
+                L.vs = a.take<__half>(kv_heads);
+            } else {
+                L.kq = a.take<int8_t>(kv_heads * kHd);
+                L.ks = a.take<__half>(kv_heads);
+                L.vq4 = a.take<uint32_t>(kv_heads * kV4WordsPerHead);
+                L.vs4 = a.take<__half2>(kv_heads * kV4GroupsPerHead);
+            }
+            L.idx_k_raw = a.take<__half>(static_cast<uint64_t>(kIdxRawRing) * kIdxHd);
             L.idx_k_pool = a.take<__half>(static_cast<uint64_t>(max_seq / kIdxPool) * kIdxHd);
         }
     }
 }
 
-uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq) {
+uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq, int kv_mode) {
     Arena a;
     Bufs b{};
     std::vector<Layer> layers = m.layers;
-    carve(a, m, tc, bc, max_seq, &b, &layers);
+    carve(a, m, tc, bc, max_seq, kv_mode, &b, &layers);
     return align256(a.off);
 }
 
@@ -742,23 +769,61 @@ ak_status gdn_block(Q4Engine& e, int layer, int T, bool save, const Snaps& snaps
 }
 
 // §3.8: the QSA indexer's keys of T columns, whose mixed input is in b.cur: always computed and cached from token 0 on.
-// The blocks of 4 tokens that they complete are pooled. raw: scratch [T][kIdxHd].
-ak_status indexer_keys(const Q4Engine& e, const Layer& L, int T, int pos0, float* raw) {
+// The blocks of 4 tokens that they complete are pooled from `raw` and the ring, any interior snapshots save their 0..3
+// open-block raw keys, and the tail is stored into the 32-entry ring. raw: scratch [T][kIdxHd].
+ak_status indexer_keys(const Q4Engine& e, const Layer& L, int layer, int T, int pos0, float* raw,
+                       const Snaps& snaps = {}) {
     cudaStream_t s = e.stream;
     TRY(fgemv(e, L.idx_k_proj, e.b.cur, raw, kIdxHd, T));
-    const size_t n = static_cast<size_t>(T) * kIdxHd;
-    k_idx_store_raw<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(raw, L.idx_k_raw, pos0, T);
     const int b_start = pos0 / kIdxPool;
     const int b_end = (pos0 + T) / kIdxPool;
     if (b_end > b_start) {
         const int nb = b_end - b_start;
-        k_idx_pool<<<(nb + 3) / 4, 128, 0, s>>>(L.idx_k_raw, fp(L.idx_k_norm), L.idx_k_pool, b_start, nb,
-                                                e.m.cfg.eps, e.m.cfg.theta_scale);
+        k_idx_pool_ring<<<(nb + 3) / 4, 128, 0, s>>>(raw, L.idx_k_raw, fp(L.idx_k_norm), L.idx_k_pool, pos0, b_start,
+                                                     nb, e.m.cfg.eps, e.m.cfg.theta_scale);
     }
+    for (const torsion_snap& sn : snaps) {
+        const int abs_pos = pos0 + sn.pos;
+        if ((abs_pos & (kIdxPool - 1)) != 0) {
+            k_idx_save_from_pass<<<1, 256, 0, s>>>(raw, L.idx_k_raw, idx_in_slot(e, sn.slot, layer), pos0, abs_pos);
+        }
+    }
+    const int keep = std::min(T, kIdxRawRing);
+    const size_t n = static_cast<size_t>(keep) * kIdxHd;
+    k_idx_store_ring<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(raw, L.idx_k_raw, pos0, T);
     return AK_OK;
 }
 
-ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
+template <int MODE>
+void launch_attn_prep_mode(const float* qg, const float* kin, const float* vin, const float* qw, const float* kw,
+                           float* qf, KvMut kv, int T, int pos0, float eps, float theta_scale, cudaStream_t s) {
+    k_attn_prep_kv<MODE><<<dim3((kHq + kHkv + 7) / 8, T), 256, 0, s>>>(qg, kin, vin, qw, kw, qf, kv, pos0, eps,
+                                                                        theta_scale);
+}
+
+template <int MODE>
+void launch_attn_keys_mode(const float* kin, const float* vin, const float* kw, KvMut kv, int T, int pos0, float eps,
+                           float theta_scale, cudaStream_t s) {
+    k_attn_keys_kv<MODE><<<T, 32 * kHkv, 0, s>>>(kin, vin, kw, kv, pos0, eps, theta_scale);
+}
+
+template <int MODE>
+void launch_attn_dense_mode(const float* qf, KvView kv, const float* qg, float* ya, int c_dense, int pos0, bool wide,
+                            cudaStream_t s) {
+    if (wide) {
+        k_attn_columns_kv<false, MODE><<<dim3(kHkv, c_dense), 256, 0, s>>>(qf, kv, qg, nullptr, ya, pos0);
+    } else {
+        k_attn_kv<MODE><<<dim3(kHq / kAttnNr, c_dense), 256, 0, s>>>(qf, kv, qg, ya, pos0);
+    }
+}
+
+template <int MODE>
+void launch_attn_sparse_mode(const float* qf, KvView kv, const float* qg, const int* sel, float* ya, int bn, int bp,
+                             cudaStream_t s) {
+    k_attn_columns_kv<true, MODE><<<dim3(kHkv, bn), 256, 0, s>>>(qf, kv, qg, sel, ya, bp);
+}
+
+ak_status attn_block(const Q4Engine& e, const Layer& L, int layer, int T, int pos0, const Snaps& snaps = {}) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     float* qg = b.g;  // free once the mix is done
@@ -770,21 +835,34 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
     float* qf = b.o;
     float* ya = b.conv;
 
-    TRY(indexer_keys(e, L, T, pos0, idx_kraw));
+    TRY(indexer_keys(e, L, layer, T, pos0, idx_kraw, snaps));
     TRY(gemv(e, L.q, b.cq, b.cd, qg, kHq * 2 * kHd, T));
     TRY(gemv(e, L.k, b.cq, b.cd, kin, kHkv * kHd, T));
     TRY(gemv(e, L.v, b.cq, b.cd, vin, kHkv * kHd, T));
-    k_attn_prep<<<dim3((kHq + kHkv + 7) / 8, T), 256, 0, s>>>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, L.kc, L.vc,
-                                                              pos0, e.m.cfg.eps, e.m.cfg.theta_scale);
+    const KvMut kvm = L.kv_mut();
+    const KvView kvv = L.kv_view();
+    if (e.kv_mode == kKvFp16) {
+        launch_attn_prep_mode<kKvFp16>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, kvm, T, pos0, e.m.cfg.eps,
+                                       e.m.cfg.theta_scale, s);
+    } else if (e.kv_mode == kKv8) {
+        launch_attn_prep_mode<kKv8>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, kvm, T, pos0, e.m.cfg.eps,
+                                    e.m.cfg.theta_scale, s);
+    } else {
+        launch_attn_prep_mode<kKvK8V4>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, kvm, T, pos0, e.m.cfg.eps,
+                                       e.m.cfg.theta_scale, s);
+    }
 
     // Ranks <= 2050 see <= 512 completed blocks (mathematically dense); ranks >= 2051 attend sparsely.
     constexpr int kSparseFirstRank = kIdxTopBlocks * kIdxPool + (kIdxPool - 1);  // 2051
     const int c_dense = std::min(T, std::max(0, kSparseFirstRank - pos0));
     if (c_dense > 0) {
-        if (T > kMaxCols) {
-            k_attn_columns<false><<<dim3(kHkv, c_dense), 256, 0, s>>>(qf, L.kc, L.vc, qg, nullptr, ya, pos0);
+        const bool wide = T > kMaxCols;
+        if (e.kv_mode == kKvFp16) {
+            launch_attn_dense_mode<kKvFp16>(qf, kvv, qg, ya, c_dense, pos0, wide, s);
+        } else if (e.kv_mode == kKv8) {
+            launch_attn_dense_mode<kKv8>(qf, kvv, qg, ya, c_dense, pos0, wide, s);
         } else {
-            k_attn<<<dim3(kHq / kAttnNr, c_dense), 256, 0, s>>>(qf, L.kc, L.vc, qg, ya, pos0);
+            launch_attn_dense_mode<kKvK8V4>(qf, kvv, qg, ya, c_dense, pos0, wide, s);
         }
     }
     const int n_sparse = T - c_dense;
@@ -803,10 +881,16 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int T, int pos0) {
                 idx_q + static_cast<size_t>(c0) * kIdxHq * kIdxHd, L.idx_k_pool, b.idx_scores, score_stride, bp,
                 inv_sqrt_hd);
             k_idx_topk<<<bn, kIdxTopBlocks, 0, s>>>(b.idx_scores, score_stride, b.idx_sel, bp);
-            k_attn_columns<true><<<dim3(kHkv, bn), 256, 0, s>>>(
-                qf + static_cast<size_t>(c_dense + c0) * kHq * kHd, L.kc, L.vc,
-                qg + static_cast<size_t>(c_dense + c0) * kHq * 2 * kHd, b.idx_sel,
-                ya + static_cast<size_t>(c_dense + c0) * kHq * kHd, bp);
+            const float* qfc = qf + static_cast<size_t>(c_dense + c0) * kHq * kHd;
+            const float* qgc = qg + static_cast<size_t>(c_dense + c0) * kHq * 2 * kHd;
+            float* yac = ya + static_cast<size_t>(c_dense + c0) * kHq * kHd;
+            if (e.kv_mode == kKvFp16) {
+                launch_attn_sparse_mode<kKvFp16>(qfc, kvv, qgc, b.idx_sel, yac, bn, bp, s);
+            } else if (e.kv_mode == kKv8) {
+                launch_attn_sparse_mode<kKv8>(qfc, kvv, qgc, b.idx_sel, yac, bn, bp, s);
+            } else {
+                launch_attn_sparse_mode<kKvK8V4>(qfc, kvv, qgc, b.idx_sel, yac, bn, bp, s);
+            }
         }
     }
 
@@ -1330,7 +1414,7 @@ ak_status layer_trunk(Q4Engine& e, int layer, int T, int pos, bool save, bool co
     if (L.linear) {
         TRY(gdn_block(e, layer, T, save, snaps));
     } else {
-        TRY(attn_block(e, L, T, pos));
+        TRY(attn_block(e, L, layer, T, pos, snaps));
     }
     if (many) return hc_mix_many(e, b.R, true, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, T);
     k_hc_post<<<dim3(kDH / 256, T), 256, 0, e.stream>>>(b.R, b.blk, b.inj);
@@ -1386,11 +1470,13 @@ ak_status draft_input(const Q4Engine& e, const float* h0, const float* h, int n,
 
 // Fills the layer's caches for the T columns from position pos0 on that the trunk has just computed: their residuals
 // are in b.R, their token_embd rows in h_rows and, of a narrow pass, in b.rows. b.mtp_h is that of position pos0 - 1.
-ak_status mtp_fill(const Q4Engine& e, int T, int pos0) {
+ak_status mtp_fill(const Q4Engine& e, int T, int pos0, const Snaps& snaps = {}) {
     if (!e.m.cfg.draft_layer) return AK_OK;
+    const int layer = e.m.cfg.n_layers;
     const Layer& L = *e.m.draft_layer();
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
+    Snaps chunk_snaps;
     for (int c0 = 0; c0 < T; c0 += e.bc) {
         const int n = std::min(e.bc, T - c0);
         const float* h = b.R + static_cast<size_t>(c0) * kDH;
@@ -1402,13 +1488,25 @@ ak_status mtp_fill(const Q4Engine& e, int T, int pos0) {
         } else {
             TRY(hc_mix(e, R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, true, nullptr, n));
         }
+        chunk_snaps.clear();
+        for (const torsion_snap& sn : snaps) {
+            if (sn.pos > c0 && sn.pos <= c0 + n) chunk_snaps.push_back({sn.pos - c0, sn.slot});
+        }
         float* kin = b.qkvz;
         float* vin = kin + static_cast<size_t>(n) * kHkv * kHd;
-        TRY(indexer_keys(e, L, n, pos0 + c0, vin + static_cast<size_t>(n) * kHkv * kHd));
+        TRY(indexer_keys(e, L, layer, n, pos0 + c0, vin + static_cast<size_t>(n) * kHkv * kHd, chunk_snaps));
         TRY(gemv(e, L.k, b.cq, b.cd, kin, kHkv * kHd, n));
         TRY(gemv(e, L.v, b.cq, b.cd, vin, kHkv * kHd, n));
-        k_attn_keys<<<n, 32 * kHkv, 0, s>>>(kin, vin, fp(L.k_norm), L.kc, L.vc, pos0 + c0, e.m.cfg.eps,
-                                            e.m.cfg.theta_scale);
+        const KvMut kvm = L.kv_mut();
+        if (e.kv_mode == kKvFp16) {
+            launch_attn_keys_mode<kKvFp16>(kin, vin, fp(L.k_norm), kvm, n, pos0 + c0, e.m.cfg.eps, e.m.cfg.theta_scale,
+                                           s);
+        } else if (e.kv_mode == kKv8) {
+            launch_attn_keys_mode<kKv8>(kin, vin, fp(L.k_norm), kvm, n, pos0 + c0, e.m.cfg.eps, e.m.cfg.theta_scale, s);
+        } else {
+            launch_attn_keys_mode<kKvK8V4>(kin, vin, fp(L.k_norm), kvm, n, pos0 + c0, e.m.cfg.eps, e.m.cfg.theta_scale,
+                                           s);
+        }
     }
     return ck(cudaGetLastError());
 }
@@ -1680,7 +1778,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
     TRY(ck(cudaGetLastError()));
     if (n_out > 0) TRY(output_head(e, T, pos0, n_out));
     if (e.m.cfg.draft_layer) {
-        TRY(mtp_fill(e, T, pos0));
+        TRY(mtp_fill(e, T, pos0, snaps));
         const auto keep = [&](int pos, float* to) {
             move_words(e.b.R + static_cast<size_t>(pos - 1) * kDH, to, sizeof(float) * kDH, e.stream);
         };
@@ -1812,15 +1910,23 @@ ak_status load_kernels(const Model& m, const std::set<std::pair<int, int>>& shap
         kernel_of(k_ple_gate_norm), kernel_of(k_ple_conv_add),
         // The draft layer's own
         m.embd_code == akd::kQtQ5_K ? kernel_of(k_mtp_in<akd::kQtQ5_K>) : kernel_of(k_mtp_in<akd::kQtQ6_K>),
-        kernel_of(k_attn_keys), kernel_of(k_move_words),
+        kernel_of(k_attn_keys_kv<kKvFp16>), kernel_of(k_attn_keys_kv<kKv8>), kernel_of(k_attn_keys_kv<kKvK8V4>),
+        kernel_of(k_move_words),
         // Hyper-connections
         kernel_of(k_hc_norm), kernel_of(k_hc_lo), kernel_of(k_hc_pre<false>), kernel_of(k_hc_pre<true>),
         kernel_of(k_hc_post), kernel_of(k_hc_up_pre<false>), kernel_of(k_hc_up_pre<true>),
         // GDN
         kernel_of(k_gdn_conv), kernel_of(k_gdn), kernel_of(k_gdn_gated_norm),
-        // Attention, dense and sparse
-        kernel_of(k_idx_store_raw), kernel_of(k_idx_pool), kernel_of(k_attn_prep), kernel_of(k_attn),
-        kernel_of(k_idx_q_prep), kernel_of(k_idx_score), kernel_of(k_idx_topk), kernel_of(k_attn_columns<true>),
+        // Attention, dense and sparse (fp16, kv8, k8v4) and raw indexer ring
+        kernel_of(k_idx_pool_ring), kernel_of(k_idx_store_ring), kernel_of(k_idx_save_from_ring),
+        kernel_of(k_idx_save_from_pass),
+        kernel_of(k_attn_prep_kv<kKvFp16>), kernel_of(k_attn_prep_kv<kKv8>), kernel_of(k_attn_prep_kv<kKvK8V4>),
+        kernel_of(k_attn_kv<kKvFp16>), kernel_of(k_attn_kv<kKv8>), kernel_of(k_attn_kv<kKvK8V4>),
+        kernel_of(k_idx_q_prep), kernel_of(k_idx_score), kernel_of(k_idx_topk),
+        kernel_of(k_attn_columns_kv<false, kKvFp16>), kernel_of(k_attn_columns_kv<false, kKv8>),
+        kernel_of(k_attn_columns_kv<false, kKvK8V4>),
+        kernel_of(k_attn_columns_kv<true, kKvFp16>), kernel_of(k_attn_columns_kv<true, kKv8>),
+        kernel_of(k_attn_columns_kv<true, kKvK8V4>),
         kernel_of(k_quant),
         // MoE and handoff
         kernel_of(k_router), kernel_of(k_swiglu), kernel_of(k_swiglu_expert_group), kernel_of(k_moe_reduce),
@@ -2014,7 +2120,7 @@ torsion_status plan(const char* gguf, int32_t max_seq, const std::array<int32_t,
     if (max_seq < kMaxCols) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: max_seq %d is below %d", max_seq, kMaxCols);
     TRY(parse_all(gguf, placement, &pl->h));
     TRY(describe(pl->h, &pl->m, &pl->wp));
-    pl->buffers = buffer_bytes(pl->m, pass_cols(t), block_cols(t), max_seq);
+    pl->buffers = buffer_bytes(pl->m, pass_cols(t), block_cols(t), max_seq, t[kTKvMode]);
     pl->total = pl->wp.bytes + pl->buffers + kReserve;
     return TORSION_OK;
 }
@@ -2152,6 +2258,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->max_seq = max_seq;
     e->pf_cols = t[kTPfCols];
     e->gemv_nc = t[kTGemvCols];
+    e->kv_mode = t[kTKvMode];
     e->tc = pass_cols(t);
     e->bc = block_cols(t);
     e->vram = pl->total;
@@ -2186,10 +2293,10 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         for (Mat* mm : {&d.enorm, &d.hnorm, &d.eh_proj, &d.head_norm, &d.head_down, &d.head_up}) bind(*mm);
     }
     // Buffers, caches, states.
-    const uint64_t bb = buffer_bytes(e->m, e->tc, e->bc, max_seq);
+    const uint64_t bb = buffer_bytes(e->m, e->tc, e->bc, max_seq, e->kv_mode);
     TRY(alloc_vram(bb, &e->arena, t[kTRefuseVram] == 2));
     Arena a{e->arena, 0};
-    carve(a, e->m, e->tc, e->bc, max_seq, &e->b, &e->m.layers);
+    carve(a, e->m, e->tc, e->bc, max_seq, e->kv_mode, &e->b, &e->m.layers);
     TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
     // Pinned host memory + expert tiers.
     TRY(load_embd(e.get()));
@@ -2370,7 +2477,7 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
                 if (last) TRY(fetch(e, 1, &f0, last_logits, e.m.cfg.vocab));
             } else {
                 TRY(narrow_pass(e, call, tokens + c0, T, c0, last ? 1 : 0, &f0, last_logits));
-                TRY(accept_with_snaps(e, T, here));
+                TRY(accept_with_snaps(e, c0, T, here));
             }
             e.seq_tokens.insert(e.seq_tokens.end(), tokens + c0, tokens + c0 + T);
         }
@@ -2576,7 +2683,7 @@ torsion_status q_snapshot(torsion_engine* eng, int32_t slot) {
         e.ready = false;
         Call call(e);
         TRY(flush_replay(e));
-        TRY(save_states(e, slot));
+        TRY(save_states(e, slot, e.p));
         TRY(ck(cudaStreamSynchronize(e.stream)));
         call.ok = true;
         e.slots.prefix[slot].assign(e.seq_tokens.begin(), e.seq_tokens.begin() + e.p);
@@ -2599,7 +2706,7 @@ torsion_status q_restore(torsion_engine* eng, int32_t slot) {
         TRY(use_device(e));
         e.ready = false;
         Call call(e);
-        TRY(load_states(e, slot));
+        TRY(load_states(e, slot, static_cast<int>(prefix.size())));
         TRY(ck(cudaStreamSynchronize(e.stream)));
         call.ok = true;
         accept_columns(e, 0);

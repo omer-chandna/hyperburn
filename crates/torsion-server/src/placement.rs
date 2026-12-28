@@ -32,6 +32,9 @@ pub struct PlaceRequest<'a> {
     pub ram_budget: Option<u64>,
     pub ram_safety: u64,
     pub expert_uses: Option<&'a [u64]>,
+    /// Override for KV bytes per token (see [`PlanRequest::kv_bytes_per_token`]).
+    /// When `None`, [`place`] probes it from the engine if a compressed KV tunable is active.
+    pub kv_bytes_per_token: Option<u64>,
 }
 
 /// Why no placement could be made.
@@ -78,6 +81,7 @@ pub fn plan_placement(
     req.ram_safety = want.ram_safety;
     req.snapshot_slots = snapshot_slots;
     req.expert_uses = want.expert_uses.map(<[u64]>::to_vec);
+    req.kv_bytes_per_token = want.kv_bytes_per_token;
     let plan = torsion_plan::plan(&hw(), &layout, need, &req).map_err(|e| match e {
         PlanError::BadLayout(_) | PlanError::BadRequest(_) => PlaceError::Failed(e.to_string()),
         e => PlaceError::DoesNotFit(e.to_string()),
@@ -111,14 +115,37 @@ pub fn place(
         }
         Err(_) => return Ok(None),
     };
+    let tunables = engine.tunables();
+    let slots = snapshot_slots(&tunables, want.tunables);
+    let mut want = *want;
+    let mut cached_v0: Option<u64> = None;
+    if want.kv_bytes_per_token.is_none()
+        && compressed_kv_active(&tunables, want.tunables)
+        && want.ctx > 0
+        && want.ctx <= (i32::MAX as usize) - 4096
+    {
+        let mut probe = Placement::new(model.shards.clone());
+        if let Ok(Some(layout)) = ModelLayout::from_gguf(&model) {
+            probe.n_moe_layers = layout.n_moe_layers as usize;
+            probe.n_experts = layout.n_experts as usize;
+            if let (Ok(v0), Ok(v1)) = (
+                engine.vram_bytes_with(gguf, want.ctx, want.tunables, Some(&probe)),
+                engine.vram_bytes_with(gguf, want.ctx + 4096, want.tunables, Some(&probe)),
+            ) {
+                cached_v0 = Some(v0);
+                want.kv_bytes_per_token = Some(v1.saturating_sub(v0) / 4096);
+            }
+        }
+    }
     let mut need = |p: &Placement| {
+        if let Some(v0) = cached_v0.take() {
+            return Ok(v0);
+        }
         engine
             .vram_bytes_with(gguf, want.ctx, want.tunables, Some(p))
             .map_err(|e| format!("cannot size the engine for `{}`: {e}", gguf.display()))
     };
-    let tunables = engine.tunables();
-    let slots = snapshot_slots(&tunables, want.tunables);
-    let Some((placement, plan)) = plan_placement(&model, hw, want, slots, &mut need)? else {
+    let Some((placement, plan)) = plan_placement(&model, hw, &want, slots, &mut need)? else {
         return Ok(None);
     };
     let io = ShardIo::open(&placement.files)
@@ -129,6 +156,14 @@ pub fn place(
         io: Arc::new(io),
         plan,
     }))
+}
+
+/// Whether the effective engine tunables select a compressed KV cache (`kv_mode != 0` or `kv8 != 0`).
+fn compressed_kv_active(tunables: &[Tunable], values: &[i32]) -> bool {
+    tunables.iter().enumerate().any(|(i, t)| {
+        matches!(t.name.as_str(), "kv_mode" | "kv8")
+            && values.get(i).copied().unwrap_or(t.default) != 0
+    })
 }
 
 /// The snapshot slots an engine with these tunables makes room for (`values` empty = the defaults), 0 if it has no
@@ -394,6 +429,35 @@ mod tests {
             .filter(|i| p.expert_tier[*i] == torsion_plan::TIER_RAM)
             .collect();
         assert_eq!(ram, [5, 8 + 7, 16 + 2]);
+    }
+
+    #[test]
+    fn kv_bytes_per_token_override_reaches_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = moe(dir.path());
+        let layer = 8 * 3 * 544u64;
+        // Request 65536 with engine_vram = 200_000_000 and kv = 1000 B/tok.
+        // At 65536 it does not fit, at 32768 it saves 32768 * 1000 B and fits.
+        let need_at_32k = 200_000_000 - 32768 * 1000;
+        let vram = need_at_32k + torsion_plan::DEFAULT_VRAM_RESERVE + layer;
+        let mut w = PlaceRequest {
+            ctx: 65536,
+            ram_safety: 0,
+            kv_bytes_per_token: Some(1000),
+            ..PlaceRequest::default()
+        };
+        let (_, plan) = plan_placement(&m, &|| hw(vram, 1 << 30), &w, 0, &mut |_| Ok(200_000_000))
+            .unwrap()
+            .expect("fits at 32768 with 1000 B/tok");
+        assert_eq!(plan.ctx, 32768);
+        assert_eq!(plan.vram_expert_bytes, layer);
+
+        // With 500 B/tok (smaller reduction per token), 32768 only frees half as much, so it does not fit.
+        w.kv_bytes_per_token = Some(500);
+        assert!(matches!(
+            plan_placement(&m, &|| hw(vram, 1 << 30), &w, 0, &mut |_| Ok(200_000_000)),
+            Err(PlaceError::DoesNotFit(_))
+        ));
     }
 
     fn toy() -> EngineDesc {

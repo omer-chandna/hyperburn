@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "qgemm_ll.cuh"
+#include "qwen4exp_kv.cuh"
 #include "qwen4exp_ops.cuh"
 
 namespace q4x {
@@ -116,9 +117,9 @@ __device__ __forceinline__ void half8(const uint4& raw, float* f) {
 
 // SPARSE: the keys are the cells of the column's kIdxTopBlocks blocks in sel, then those after the last whole block;
 // otherwise sel is not read. grid (Hkv, T), 256 threads.
-template <bool SPARSE>
-__global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __half* kc, const __half* vc,
-                                                      const float* qg, const int* sel, float* y, int pos0) {
+template <bool SPARSE, int MODE>
+__device__ __forceinline__ void attn_columns_impl(const float* q, KvView kv, const float* qg, const int* sel, float* y,
+                                                  int pos0) {
     constexpr int H = kAttnHeads, K = kAttnKeys;
     constexpr int kMerged = 4;  // heads whose warps' sums are merged at a time: shared memory has no room for all
     __shared__ float sm_m[8][H];
@@ -133,10 +134,8 @@ __global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __ha
     const int tail = seen & (kIdxPool - 1);  // cells after the last pooled block
     const int n_cells = SPARSE ? kIdxTopK + tail : seen;
     const int* sel_c = sel + static_cast<size_t>(c) * kIdxTopBlocks;
-    const auto cell = [&](int u) {  // where the u-th key and value lie
-        int t = u;
-        if (SPARSE) t = u < kIdxTopK ? sel_c[u >> 2] * kIdxPool + (u & 3) : seen - tail + (u - kIdxTopK);
-        return (static_cast<size_t>(t) * kHkv + g) * kHd + lane * 8;
+    const auto tok_at = [&](int u) {
+        return SPARSE ? (u < kIdxTopK ? sel_c[u >> 2] * kIdxPool + (u & 3) : seen - tail + (u - kIdxTopK)) : u;
     };
     float qr[H][8], acc[H][8], l[H], dots[H * K];
 #pragma unroll
@@ -166,13 +165,13 @@ __global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __ha
     int u = warp;
 #pragma unroll 1
     for (; u + 8 * (K - 1) < n_cells; u += 8 * K) {
-        uint4 vraw[K];
+        KvValPrefetch<MODE> vraw[K];
 #pragma unroll
         for (int i = 0; i < K; ++i) {
-            const size_t at = cell(u + 8 * i);
-            vraw[i] = *reinterpret_cast<const uint4*>(vc + at);
+            const int t = tok_at(u + 8 * i);
+            vraw[i].load(kv, t, g, lane);
             float kf[8];
-            half8(*reinterpret_cast<const uint4*>(kc + at), kf);
+            kv_load_k8<MODE>(kv, t, g, lane, kf);
 #pragma unroll
             for (int r = 0; r < H; ++r) dots[r * K + i] = dot(kf, r);
         }
@@ -193,7 +192,7 @@ __global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __ha
 #pragma unroll
         for (int i = 0; i < K; ++i) {
             float vf[8];
-            half8(vraw[i], vf);
+            vraw[i].decode(vf);
 #pragma unroll
             for (int r = 0; r < H; ++r) {
                 const float2 s = step[warp][r * K + i];
@@ -207,10 +206,10 @@ __global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __ha
     for (int r = 0; r < H; ++r) m[r] = __shfl_sync(0xffffffff, head_max, r * K);
 #pragma unroll 1
     for (; u < n_cells; u += 8) {  // the last keys, one by one
-        const size_t at = cell(u);
+        const int t = tok_at(u);
         float kf[8], vf[8];
-        half8(*reinterpret_cast<const uint4*>(kc + at), kf);
-        half8(*reinterpret_cast<const uint4*>(vc + at), vf);
+        kv_load_k8<MODE>(kv, t, g, lane, kf);
+        kv_load_v8<MODE>(kv, t, g, lane, vf);
 #pragma unroll
         for (int r = 0; r < H; ++r) {
             const float d = akd::qg_warp_sum(dot(kf, r));
@@ -254,6 +253,22 @@ __global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __ha
             y[static_cast<size_t>(c) * kHq * kHd + h * kHd + d] = __fmul_rn(g_sigmoid(gate), val);
         }
     }
+}
+
+template <bool SPARSE, int MODE = kKvFp16>
+__global__ void __launch_bounds__(256) k_attn_columns_kv(const float* q, KvView kv, const float* qg, const int* sel,
+                                                         float* y, int pos0) {
+    attn_columns_impl<SPARSE, MODE>(q, kv, qg, sel, y, pos0);
+}
+
+// Legacy fp16 entry point kept for check_ops.cu backward compatibility.
+template <bool SPARSE>
+__global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __half* kc, const __half* vc,
+                                                      const float* qg, const int* sel, float* y, int pos0) {
+    KvView kv{};
+    kv.kc = kc;
+    kv.vc = vc;
+    attn_columns_impl<SPARSE, kKvFp16>(q, kv, qg, sel, y, pos0);
 }
 
 }  // namespace
