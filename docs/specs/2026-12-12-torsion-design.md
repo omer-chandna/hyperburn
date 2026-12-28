@@ -48,9 +48,9 @@ Measured on the author's machine (RTX 4060 8 GB — running at PCIe 3.0 x4 on th
   aggregate qwen-coder-kernel's draft-policy work used), per-prompt numbers reported, at `--ctx 32768` with the fp16
   KV cache, using the chat template's default mode (thinking on or off as the template defaults; if the template
   has a toggle, both are reported and the default-mode number is the gate). Model file: Unsloth `UD-Q4_K_M` (6.11).
-  *Measured (2026-12-28, `docs/perf/2026-12-26-m6.md` §6–§7):* **64.2 tok/s** default thinking-on (`65.4 tok/s`
-  quiet GPU test; **82.3 tok/s** with `enable_thinking: false` in quiet test; up from M6 `57.4 tok/s`) — still below
-  the `75 tok/s` default-mode target on DDR5-4800 + PCIe 3.0 x4.
+  *Measured (2026-12-28, `docs/perf/2026-12-26-m6.md` §6–§7):* **64.2 tok/s** in default `kv8` thinking-on
+  (`65.4 tok/s` quiet GPU test; **82.3 tok/s** with `enable_thinking: false` in quiet test; up from M6 `fp16`
+  `57.4 tok/s`) — still below the `75 tok/s` default-mode target on DDR5-4800 + PCIe 3.0 x4.
 - **Faster than everything else on the same machine and model file** (author's goal: "blow everything else out of
   the water"): decode tok/s on the coding benchmark and agent-turn latency both beat llama.cpp's best configuration
   (sweeps of `--n-cpu-moe N` / `-ot` expert offload, with its own MTP / speculative decoding enabled where

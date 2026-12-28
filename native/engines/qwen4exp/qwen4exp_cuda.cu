@@ -1444,7 +1444,10 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         return AK_OK;
     }
 
-    const size_t wave_cap = static_cast<size_t>(ex.n_slots);
+    const size_t wave_cap = static_cast<size_t>(ex.class_slots(eb));
+    if (wave_cap == 0) {
+        return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no VRAM expert slots for size class");
+    }
     std::vector<int> wave_slot;
     std::vector<uint8_t> wave_copied;
     wave_slot.reserve(wave_cap);
@@ -2084,7 +2087,10 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
             }
         }
     } guard{e};
-    if (wp.cpu) (e.hy.wide_pool ? e.hy.wide_pool : e.hy.pool)->begin();
+    if (wp.cpu) {
+        if (e.hy.wide_pool && e.hy.pool) e.hy.pool->end();
+        (e.hy.wide_pool ? e.hy.wide_pool : e.hy.pool)->begin();
+    }
     if (!ex.full_preload) {
         // The counts are whole numbers: among equals, what was known before decides.
         for (size_t k = 0; k < w.worth.size(); ++k) {
@@ -2147,6 +2153,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
                const Snaps& snaps = {}) {
     const bool hybrid = may_wait && e.hy.on && T <= kMaxCols;
     if (hybrid) {
+        if (e.hy.wide_pool) e.hy.wide_pool->end();
         e.hy.pool->begin();
     } else {
         // Passes that copy order their copies after earlier reads of a slot by events hybrid passes do not record. They

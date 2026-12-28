@@ -487,7 +487,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
             if (!ptr) continue;
             int found = -1;
             for (int u = 0; u < n_uniq; ++u) {
-                if (h.uniq[u].ptr == ptr && h.uniq[u].n < kGroupMaxCols) {
+                if (h.uniq[u].ptr == ptr && h.uniq[u].n < hp.T) {
                     found = u;
                     break;
                 }

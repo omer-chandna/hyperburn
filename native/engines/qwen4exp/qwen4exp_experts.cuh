@@ -150,6 +150,16 @@ struct ExpertManager {
         }
         return 0;
     }
+    // Number of VRAM slots in the size class that fits `bytes`.
+    int class_slots(uint64_t bytes) const {
+        const uint64_t want = slot_class(bytes);
+        if (want == 0) return 0;
+        int n = 0;
+        for (const uint64_t cap : slot_cap) {
+            if (cap == want) ++n;
+        }
+        return n;
+    }
     // Whether experts of that many bytes can be in VRAM.
     bool cacheable(uint64_t bytes) const { return full_preload || bytes <= slot_stride; }
     uint8_t* slot_mut(int sl) const { return vram_blob + slot_off[sl]; }
@@ -541,10 +551,22 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
             use_classes = min_bytes <= budget;
         }
         if (use_classes) {
+            size_t draft_class = classes.size();
+            if (m.cfg.draft_layer) {
+                const uint64_t draft_eb = layer_expert_bytes(m.layers[m.cfg.n_layers]);
+                if (draft_eb <= slot) {
+                    for (size_t i = 0; i < classes.size(); ++i) {
+                        if (classes[i].first >= draft_eb) {
+                            draft_class = i;
+                            break;
+                        }
+                    }
+                }
+            }
             std::vector<uint64_t> counts(classes.size(), 0);
             uint64_t used_b = 0;
             for (size_t i = 0; i < classes.size(); ++i) {
-                const uint64_t max_c = classes[i].second * kNExp + (i + 1 == classes.size() && m.cfg.draft_layer ? kNExp : 0);
+                const uint64_t max_c = classes[i].second * kNExp + (i == draft_class ? kNExp : 0);
                 counts[i] = std::min(max_c, std::max<uint64_t>(kNUsed, per_layer * classes[i].second));
                 used_b += counts[i] * classes[i].first;
             }
@@ -553,8 +575,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
             while (added) {
                 added = false;
                 for (size_t i = classes.size(); i-- > 0;) {
-                    const uint64_t max_c =
-                        classes[i].second * kNExp + (i + 1 == classes.size() && m.cfg.draft_layer ? kNExp : 0);
+                    const uint64_t max_c = classes[i].second * kNExp + (i == draft_class ? kNExp : 0);
                     if (counts[i] < max_c && used_b + classes[i].first <= budget) {
                         ++counts[i];
                         used_b += classes[i].first;
