@@ -1560,6 +1560,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
         int gap = -1;
         if (waits) TRY(stall_mark(e, &gap));
         if (wp.cpu) TRY(cpu_experts(e, wp, b));
+        if (!ex.full_preload) TRY(finish_deferred_copies(e, wp));
         while (waits) {
             waits = false;
             experts.clear();
@@ -1568,7 +1569,8 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
                 for (int x = 0; x < kNExp; ++x) {
                     if (at.at[x] != where || launched[x] || !uses_expert(at, b, x)) continue;
                     if (copy) {
-                        const int sl = next_slot(e, wp, true);
+                        int sl = next_slot(e, wp, false);
+                        if (sl < 0) sl = next_slot(e, wp, true);
                         if (sl < 0) {
                             waits = true;  // until this wave has let go of some
                             continue;

@@ -122,6 +122,8 @@ struct WideLayer {
     int half = -1;    // -1: none taken yet
     int in_half = 0;  // places taken
     double routed_ms = 0;  // when the last router was seen to end, 0 = not known
+    std::vector<int> deferred;  // experts chosen for VRAM whose staging/read was not ready in split_missing
+    size_t deferred_at = 0;
 };
 
 struct WidePass {
@@ -406,21 +408,88 @@ ak_status copy_early(Q4Engine& e, WidePass& wp, int seen) {
     return copied ? flush(e, e.copy_stream) : AK_OK;  // or the driver may keep them until the host waits for something
 }
 
+// Queues deferred copies whose weights are already in RAM and that will not block on a staging slot.
+ak_status pump_copies(Q4Engine& e, WidePass& wp) {
+    WideLayer& at = wp.at;
+    if (at.deferred_at >= at.deferred.size()) return AK_OK;
+    if (e.reads.under_way()) TRY(take_reads(e, 0));
+    ExpertManager& ex = e.ex;
+    bool copied = false;
+    size_t keep = at.deferred_at;
+    for (size_t i = at.deferred_at; i < at.deferred.size(); ++i) {
+        const int x = at.deferred[i];
+        if (at.at[x] != At::kMissing) continue;
+        const size_t key = ExpertManager::key(at.layer, x);
+        const uint8_t* ram = ex.ram.find(key);
+        const bool need_stage = !ram || ex.ram.ordinary(key);
+        if (!ram || (need_stage && !stage_free(ex))) {
+            at.deferred[keep++] = x;
+            continue;
+        }
+        const int sl = next_slot(e, wp, false);
+        if (sl < 0) {
+            at.deferred[keep++] = x;
+            continue;
+        }
+        TRY(copy_expert(e, wp, x, sl));
+        copied = true;
+    }
+    at.deferred.resize(keep);
+    return copied ? flush(e, e.copy_stream) : AK_OK;
+}
+
+// Finishes all deferred copies that remain after the CPU has run its batch.
+ak_status finish_deferred_copies(Q4Engine& e, WidePass& wp) {
+    WideLayer& at = wp.at;
+    if (at.deferred_at >= at.deferred.size()) return AK_OK;
+    if (e.reads.under_way()) TRY(take_reads(e, 0));
+    bool copied = false;
+    for (size_t i = at.deferred_at; i < at.deferred.size(); ++i) {
+        const int x = at.deferred[i];
+        if (at.at[x] != At::kMissing) continue;
+        const int sl = next_slot(e, wp, false);
+        if (sl < 0) break;
+        TRY(copy_expert(e, wp, x, sl));
+        copied = true;
+    }
+    at.deferred.clear();
+    at.deferred_at = 0;
+    return copied ? flush(e, e.copy_stream) : AK_OK;
+}
+
 // After the last router: copies as many of the missing experts, the most used first, as make the link and the CPU,
-// which gets the rest, finish together. Without the CPU, those that find no slot now stay missing until a wave lets go
-// of some.
+// which gets the rest, finish together. Ordinary-RAM and file experts need staging or disk reads to copy to VRAM,
+// while the CPU computes from ordinary RAM at full speed; so when splitting, pinned-RAM experts are preferred for the
+// link, and copies that would block on a staging slot or disk read are deferred so the CPU starts immediately in
+// parallel with the link.
 ak_status split_missing(Q4Engine& e, WidePass& wp) {
     Wide& w = e.wide;
     WideLayer& at = wp.at;
+    ExpertManager& ex = e.ex;
+    at.deferred.clear();
+    at.deferred_at = 0;
+    TRY(take_reads(e, 0));
     std::vector<Missing> missing = missing_by_use(at, static_cast<int>(wp.blocks.size()));
+    const double each = static_cast<double>(layer_expert_bytes(e.m.layers[at.layer])) * w.ms_per_byte;
+    // Prefer pinned RAM for the GPU link (no staging memcpy) and ordinary RAM / files for the CPU when use counts
+    // are close.
+    auto rank_for_gpu = [&](const Missing& m) -> double {
+        const size_t key = ExpertManager::key(at.layer, m.x);
+        const bool in_ram = ex.ram.find(key) != nullptr;
+        const double penalty = !in_ram ? 0.25 : ex.ram.ordinary(key) ? 0.12 : 0.0;
+        return cpu_ms_for(w, m.left) - penalty * each;
+    };
+    if (wp.cpu) {
+        std::stable_sort(missing.begin(), missing.end(),
+                         [&](const Missing& a, const Missing& b) { return rank_for_gpu(a) > rank_for_gpu(b); });
+    }
     size_t copied = missing.size();
     if (wp.cpu) {
-        const double each = static_cast<double>(layer_expert_bytes(e.m.layers[at.layer])) * w.ms_per_byte;
         const double behind = std::max(0.0, w.link_free - now_ms());
         double cpu = 0.0;
         int places = at.in_half;
         size_t slots = 0;
-        for (int sl = 0; sl < e.ex.n_slots; ++sl) slots += can_take(e, wp, sl, false);
+        for (int sl = 0; sl < ex.n_slots; ++sl) slots += can_take(e, wp, sl, false);
         // Give the CPU the least used ones for as long as that ends the layer sooner, and those that would find no
         // slot: else each block would have to copy them again.
         for (; copied > 0; --copied) {
@@ -439,15 +508,30 @@ ak_status split_missing(Q4Engine& e, WidePass& wp) {
             std::fill(at.place.begin(), at.place.end(), -1);
         }
     }
-    // Those still being read last: the link has work until they are there.
-    TRY(take_reads(e, 0));
-    auto in_ram = [&](const Missing& m) { return e.ex.ram.find(ExpertManager::key(at.layer, m.x)) != nullptr; };
-    std::stable_partition(missing.begin(), missing.begin() + static_cast<std::ptrdiff_t>(copied), in_ram);
+    // Pinned RAM copies first (never block on staging or disk), then ordinary RAM while a staging slot is free, and
+    // defer any remaining staged/file copies until CPU work is running so the host does not stall the CPU on
+    // ev_fstage_done.
+    auto pinned_ram = [&](const Missing& m) {
+        const size_t key = ExpertManager::key(at.layer, m.x);
+        return ex.ram.find(key) != nullptr && !ex.ram.ordinary(key);
+    };
+    auto in_ram = [&](const Missing& m) { return ex.ram.find(ExpertManager::key(at.layer, m.x)) != nullptr; };
+    const auto end_copy = missing.begin() + static_cast<std::ptrdiff_t>(copied);
+    const auto mid_pin = std::stable_partition(missing.begin(), end_copy, pinned_ram);
+    std::stable_partition(mid_pin, end_copy, in_ram);
     for (size_t k = 0; k < copied; ++k) {
         if (missing[k].left == 0) continue;  // no wave would wait for the copy
+        const int x = missing[k].x;
+        const size_t key = ExpertManager::key(at.layer, x);
+        const uint8_t* ram = ex.ram.find(key);
+        const bool need_stage = !ram || ex.ram.ordinary(key);
+        if (wp.cpu && (!ram || (need_stage && !stage_free(ex)))) {
+            at.deferred.push_back(x);
+            continue;
+        }
         const int sl = next_slot(e, wp, false);
         if (sl < 0) break;
-        TRY(copy_expert(e, wp, missing[k].x, sl));
+        TRY(copy_expert(e, wp, x, sl));
     }
     return flush(e, e.copy_stream);
 }
@@ -599,7 +683,10 @@ ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, const Ful
     }
     at.computed[x] = blocks;
     w.cpu_guess += cpu_ms_for(w, n);
-    if (stage >= 0 || e.hy.jobs.size() >= kCpuJobs) run_cpu_jobs(e);
+    if (stage >= 0 || e.hy.jobs.size() >= kCpuJobs) {
+        run_cpu_jobs(e);
+        TRY(pump_copies(e, wp));
+    }
     return AK_OK;
 }
 
@@ -648,7 +735,7 @@ ak_status cpu_experts(Q4Engine& e, WidePass& wp, int b) {
     for (int x = 0; x < kNExp; ++x) {
         mine[x] = (at.at[x] == At::kCpu || b < at.computed[x]) && uses_expert(at, b, x);
         any |= mine[x];
-        left |= at.at[x] == At::kCpu && uses_left(at, x, blocks) > 0;
+        left |= at.at[x] == At::kCpu && uses_expert(at, b, x) && uses_left(at, x, blocks) > 0;
     }
 
     std::vector<int2> fetch;
@@ -684,7 +771,7 @@ ak_status cpu_experts(Q4Engine& e, WidePass& wp, int b) {
         if (at.half < 0 || at.rounds) TRY(next_half(e, at));
         std::vector<int> todo;
         for (int x = 0; x < kNExp; ++x) {
-            if (at.at[x] == At::kCpu && uses_left(at, x, blocks) > 0) todo.push_back(x);
+            if (at.at[x] == At::kCpu && uses_expert(at, b, x) && uses_left(at, x, blocks) > 0) todo.push_back(x);
         }
         // Those still being read last: the CPU has work until they are there.
         TRY(take_reads(e, 0));
