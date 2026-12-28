@@ -36,7 +36,7 @@ pub const KEYS: &[&str] = &[
 /// `torsion serve`'s port, context and KV mode when neither a flag nor the config sets them.
 pub const DEFAULT_SERVE_PORT: u16 = 8090;
 pub const DEFAULT_SERVE_CTX: u64 = 32768;
-pub const DEFAULT_SERVE_KV: &str = "fp16";
+pub const DEFAULT_SERVE_KV: &str = "auto";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -519,7 +519,7 @@ mod tests {
         let mut c = Config::default();
         assert_eq!(
             (c.serve_port(), c.serve_ctx(), c.serve_kv()),
-            (8090, 32768, "fp16")
+            (8090, 32768, "auto")
         );
         c.set("serve.port", "8123").unwrap();
         c.set("serve.ctx", "80K").unwrap();
@@ -534,7 +534,7 @@ mod tests {
         assert!(c.set("serve.port", "0").is_err());
         assert!(c.set("serve.ctx", "0").is_err());
         c.set("serve.kv", "none").unwrap();
-        assert_eq!(c.serve_kv(), "fp16");
+        assert_eq!(c.serve_kv(), "auto");
     }
 
     #[test]

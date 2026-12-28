@@ -523,12 +523,12 @@ fn qwen4exp_ram_tiered_kv_raises_usable_context_to_256k() {
     );
     m.engine = "qwen4exp".into();
     m.kv_bytes_per_token_fp16 = 23_232;
-    m.max_context = 262_144;
-    // Author's 8 GB VRAM / 20 GB free RAM: 256K fits via RAM-tiered KV.
+    m.max_context = 524_288;
+    // Author's 8 GB VRAM / 20 GB free RAM: 256K fits in VRAM in default kv8, and 512K fits via RAM-tiered KV.
     let (fit, _, ctx) = plan_preview(&m, &m.quants[0], &budget(7.4, 20));
     assert_eq!(fit, FitClass::GpuRam);
-    assert_eq!(ctx, 262_144);
-    // With only 4 GB free RAM, 256K KV (~5.7 GiB) does not fit in RAM, so ctx falls back.
+    assert_eq!(ctx, 524_288);
+    // With only 4 GB free RAM, 512K kv8 (~5.9 GiB) cannot tier to RAM, so ctx stays at 256K (in VRAM).
     let (_, _, ctx_low_ram) = plan_preview(&m, &m.quants[0], &budget(7.4, 4));
-    assert!(ctx_low_ram < 262_144, "got {ctx_low_ram}");
+    assert_eq!(ctx_low_ram, 262_144, "got {ctx_low_ram}");
 }

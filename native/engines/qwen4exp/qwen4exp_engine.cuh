@@ -333,7 +333,7 @@ struct Q4Engine {
     int pf_cols = 0;
     int pf_split = 0;
     int gemv_nc = 0;
-    int kv_mode = kKvFp16;
+    int kv_mode = kKv8;
     int kv_vram_mib = 0;
     bool kv_tiered = false;
     int kv_n_slots = 0;

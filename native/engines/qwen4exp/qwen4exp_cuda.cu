@@ -169,7 +169,7 @@ const torsion_tunable kTunables[kTCount] = {
     {"pf_split", 0, 0, 2, kPfSplitDefault, nullptr},
     {"snapshot_slots", 0, 0, 16, kSnapshotSlotsDefault, nullptr},
     {"draft_vocab", 0, 1024, 1 << 20, kDraftVocabDefault, nullptr},
-    {"kv_mode", 2, 0, 2, kKvFp16, kKvModeNames},
+    {"kv_mode", 2, 0, 2, kKv8, kKvModeNames},
     {"kv_vram_mib", 0, 0, 1 << 20, 0, nullptr},
 };
 

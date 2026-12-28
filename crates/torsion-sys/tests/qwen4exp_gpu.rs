@@ -4019,7 +4019,7 @@ fn qwen4exp_prompt_passes_do_not_depend_on_their_shape() {
     let desc = qwen4exp();
     let tokens = all_prompts();
     for (pf_cols, pf_block) in [(64, 64), (1024, 64), (1024, 1024), (4096, 64), (4096, 1024)] {
-        let shape = [("pf_cols", pf_cols), ("pf_block", pf_block)];
+        let shape = [("kv_mode", 0), ("pf_cols", pf_cols), ("pf_block", pf_block)];
         let pl = planned_placement(&desc, 8192, &shape, None);
         let mut eng = create_with_placement(&desc, 8192, &shape, &pl);
         for pf_split in [1, 0, 2] {
@@ -4058,11 +4058,11 @@ fn qwen4exp_prompt_passes_make_do_with_few_slots() {
     let _g = gpu();
     let desc = qwen4exp();
     let tokens = all_prompts();
-    let mut pl = planned_placement(&desc, 8192, &[], None);
+    let mut pl = planned_placement(&desc, 8192, &[("kv_mode", 0)], None);
     pl.vram_expert_bytes = 48 * LARGEST_EXPERT;
-    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    let mut eng = create_with_placement(&desc, 8192, &[("kv_mode", 0)], &pl);
     for pf_split in [1, 0] {
-        eng.set_tunables(&tunables(&desc, &[("pf_split", pf_split)]))
+        eng.set_tunables(&tunables(&desc, &[("kv_mode", 0), ("pf_split", pf_split)]))
             .expect("pf_split");
         for (n, want) in PROMPT_SHAS {
             assert_eq!(
@@ -4512,8 +4512,8 @@ fn qwen4exp_logits_match_reference() {
     let _g = gpu();
     let desc = qwen4exp();
     let rf = load_reference_file();
-    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
-    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], &pl);
 
     let refactor = rf.tasks.iter().find(|t| t.name == "refactor").unwrap();
     let got300 = prefill_sha(&mut eng, &refactor.prompt_tokens[..300]);

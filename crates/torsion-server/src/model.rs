@@ -68,7 +68,10 @@ pub enum Route {
 /// KV cache precision (`--kv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KvMode {
+    /// Engine default (`kv8` on `qwen4exp`, `fp16` on `qwen35`).
     #[default]
+    Auto,
+    /// 16-bit floating-point KV cache (`kv_mode = 0`).
     Fp16,
     /// 8-bit KV cache (`kv8` or `kv_mode = 1`).
     Kv8,
@@ -80,10 +83,13 @@ impl FromStr for KvMode {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
         match s {
+            "auto" => Ok(Self::Auto),
             "fp16" => Ok(Self::Fp16),
             "kv8" => Ok(Self::Kv8),
             "k8v4" => Ok(Self::K8v4),
-            other => Err(format!("unknown KV mode `{other}` (fp16, kv8 or k8v4)")),
+            other => Err(format!(
+                "unknown KV mode `{other}` (auto, fp16, kv8 or k8v4)"
+            )),
         }
     }
 }
@@ -130,7 +136,7 @@ impl Default for ServerConfig {
             host: "127.0.0.1".into(),
             port: 8090,
             ctx: 32768,
-            kv: KvMode::Fp16,
+            kv: KvMode::Auto,
             ram_budget: None,
             ram_safety: torsion_plan::RAM_SAFETY_BYTES,
             tune_dir: None,
@@ -641,12 +647,16 @@ impl Worker {
 
 // --------------------------------------------------------------------------------- loading
 
-/// What `kv` sets on an engine. `Fp16` needs nothing on one without KV tunables; asking for a
-/// mode the engine does not support is an error.
+/// What `kv` sets on an engine. `Auto` leaves the engine's own default; `Fp16` needs nothing on
+/// one without KV tunables; asking for a mode the engine does not support is an error.
 fn kv_setting(desc: &EngineDesc, kv: KvMode) -> Result<Vec<(String, i32)>, String> {
+    if kv == KvMode::Auto {
+        return Ok(Vec::new());
+    }
     let tunables = desc.tunables();
     if tunables.iter().any(|t| t.name == "kv_mode") {
         let v = match kv {
+            KvMode::Auto => unreachable!(),
             KvMode::Fp16 => 0,
             KvMode::Kv8 => 1,
             KvMode::K8v4 => 2,
@@ -655,6 +665,7 @@ fn kv_setting(desc: &EngineDesc, kv: KvMode) -> Result<Vec<(String, i32)>, Strin
     }
     let has_kv8 = tunables.iter().any(|t| t.name == "kv8");
     match kv {
+        KvMode::Auto => Ok(Vec::new()),
         KvMode::Fp16 if !has_kv8 => Ok(Vec::new()),
         KvMode::Kv8 if !has_kv8 => Err(format!(
             "engine `{}` has no 8-bit KV cache (kv8)",
