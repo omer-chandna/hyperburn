@@ -213,6 +213,26 @@ void dequant_row(int code, const uint8_t* row, float* out, int K) {
                 }
             }
             break;
+        case kQtQ6_K:
+            for (int b = 0; b < K / 256; ++b) {
+                const uint8_t* blk = row + b * 210;
+                const float d = h2f(blk + 208);
+                for (int half = 0; half < 2; ++half) {
+                    const uint8_t* ql = blk + 64 * half;
+                    const uint8_t* qh = blk + 128 + 32 * half;
+                    float* y = out + b * 256 + 128 * half;
+                    for (int j = 0; j < 4; ++j) {  // 32 values each: the low nibbles of 64 bytes, then the high ones
+                        for (int l = 0; l < 32; ++l) {
+                            const int lo = (ql[l + 32 * (j % 2)] >> (j < 2 ? 0 : 4)) & 0xF;
+                            const int q = (lo | (((qh[l] >> (2 * j)) & 3) << 4)) - 32;
+                            const float s = d * static_cast<float>(static_cast<int8_t>(
+                                blk[192 + 8 * half + 2 * j + l / 16]));
+                            y[32 * j + l] = s * static_cast<float>(q);
+                        }
+                    }
+                }
+            }
+            break;
         case kQtIQ4_XS:
             for (int b = 0; b < K / 256; ++b) {
                 const uint8_t* blk = row + b * 136;
@@ -321,6 +341,19 @@ float qgemv_ll_dot(int code, const uint8_t* row, const int8_t* xq, const float* 
         }
     }
     return xor_reduce(p, 16);
+}
+
+float qgemv_q8_0_s32_dot(const uint8_t* row, const int8_t* xq, const float* xd, int K) {
+    float acc = 0.0f;
+    for (int b = 0; b < K / 32; ++b) {
+        const uint8_t* blk = row + static_cast<size_t>(b) * 34;
+        const int8_t* q8 = xq + static_cast<size_t>(b) * 32;
+        int sumi = 0;
+        for (int i = 0; i < 8; ++i) sumi = dp4a(ld32(blk + 2 + 4 * i), ld32(q8 + 4 * i), sumi);
+        const float d = h2f(blk) * xd[b];
+        acc = std::fma(d, static_cast<float>(sumi), acc);
+    }
+    return acc;
 }
 
 float fgemv_dot(int code, const uint8_t* row, const float* x, int K) {

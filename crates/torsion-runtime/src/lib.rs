@@ -13,12 +13,17 @@ use std::fmt;
 use torsion_sys::engine::EngineError;
 
 pub mod generate;
+pub mod learned;
 pub mod lookup;
 pub mod policy;
 pub mod prefix;
 
-pub use generate::{Finish, GenOutput, GenRequest, Reuse, SpecStats, generate, greedy_reference};
+pub use generate::{
+    Finish, GenOutput, GenRequest, Reuse, SpecStats, generate, generate_with, greedy_reference,
+};
+pub use learned::Costs;
 pub use prefix::{CachedGen, PrefixCache, snap_points};
+pub use torsion_sys::engine::Sampling;
 
 /// Why a generation could not run or did not finish.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,7 +36,7 @@ pub enum RuntimeError {
         max_new: usize,
         max_seq: usize,
     },
-    /// The model has no MTP head. [`generate`] no longer returns this (it decodes greedily instead);
+    /// The model has no MTP head. [`generate`] no longer returns this (it drafts from the text alone);
     /// hosts that require speculative decoding use it to refuse such a model.
     NoMtpHead,
     /// An engine call failed.

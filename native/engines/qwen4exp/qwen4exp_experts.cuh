@@ -95,7 +95,7 @@ struct ExpertManager {
     uint8_t* vram_blob = nullptr;
     uint64_t vram_bytes = 0;
     bool full_preload = false;
-    uint64_t slot_stride = 0;  // eset in dynamic mode
+    uint64_t slot_stride = 0;  // slot_bytes in dynamic mode
     int n_slots = 0;
     std::vector<const uint8_t*> preload_ptr;  // [n_layers * kNExp] when full_preload
     std::vector<int> slot_of;                 // [n_layers * kNExp]: current slot index or -1
@@ -130,15 +130,17 @@ struct ExpertManager {
     bool stage_busy[kFileStage] = {};  // a promotion copies from it
 
     // Compute-stream stall timing where the experts are copied: a pool of timing events recorded on the compute
-    // stream, read in pairs (start, end) once the stream has passed them (after the next ev_ids sync, or at the end of
-    // a pass); then the pool is reused. A wide pass records one pair per wave around the gap while the host schedules
-    // the wave's misses, and one around each cudaStreamWaitEvent(ev_slot_ready). A narrow pass records one pair per
-    // wave with misses: from the launch of the hits, over the scheduling, to the end of the wait for all copies.
+    // stream, read in pairs (start, end) once the stream has passed them (after the next ev_ids sync, when the pool is
+    // used up, or at the end of a pass); then the pool is reused. A pair spans the time from the launch of the experts
+    // at hand, over the host's work on the others, to the end of the wait for their copies: one for each block of a
+    // wide pass that has others, and one for each wave with misses of a narrow pass.
     std::vector<cudaEvent_t> ev_stall;
     std::vector<std::pair<int, int>> stall_pairs;  // recorded, not yet read
     int stall_next = 0;
 
     static size_t key(int layer, int x) { return static_cast<size_t>(layer) * kNExp + x; }
+    // Whether experts of that many bytes can be in VRAM.
+    bool cacheable(uint64_t bytes) const { return full_preload || bytes <= slot_stride; }
     const uint8_t* slot_ptr(int sl) const { return vram_blob + static_cast<uint64_t>(sl) * slot_stride; }
 
     // Counts one lookup of an expert, one for each pass that uses it; every `age` lookups all counts are halved (0 = never).
@@ -267,7 +269,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
     std::vector<Item> items;
     uint64_t needed = 0;
     for (int x = 0; x < kNExp; ++x) {
-        for (int l = 0; l < m.cfg.n_layers; ++l) {
+        for (int l = 0; l < m.expert_layers(); ++l) {
             if (ex.home_tier[ExpertManager::key(l, x)] != TORSION_TIER_RAM) continue;
             items.push_back({l, x, layer_expert_bytes(m.layers[l])});
             needed += items.back().bytes;
@@ -355,9 +357,10 @@ void stage_ram(ExpertManager& ex, size_t key, uint64_t bytes, int fi) {
 ak_status preload_slots(ExpertManager& ex, const Model& m, const torsion_host_io& io, cudaStream_t copy_stream) {
     int next_slot = 0;
     auto fill = [&]() -> ak_status {
-        for (int l = 0; l < m.cfg.n_layers && next_slot < ex.n_slots; ++l) {
+        for (int l = 0; l < m.expert_layers() && next_slot < ex.n_slots; ++l) {
             const Layer& L = m.layers[l];
             const uint64_t eb = layer_expert_bytes(L);
+            if (!ex.cacheable(eb)) continue;
             for (int x = 0; x < kNExp && next_slot < ex.n_slots; ++x) {
                 if (ex.home_tier[ExpertManager::key(l, x)] != TORSION_TIER_VRAM) continue;
                 const int fi = ex.fstage_next;
@@ -385,8 +388,8 @@ ak_status preload_slots(ExpertManager& ex, const Model& m, const torsion_host_io
 // Initializes the VRAM slot cache (or full VRAM preload) and the staging ring. The RAM tier is left to load_ram_tier:
 // until then its experts read as misses of the file tier.
 ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io& io, const torsion_placement* pl,
-                       uint64_t eset, cudaStream_t copy_stream, size_t free_b, size_t total_b, bool refuse_vram) {
-    const int NL = m.cfg.n_layers;
+                       cudaStream_t copy_stream, size_t free_b, size_t total_b, bool refuse_vram) {
+    const int NL = m.expert_layers();
     const size_t total_ex = static_cast<size_t>(NL) * kNExp;
     ex.home_tier.assign(total_ex, TORSION_TIER_FILE);
     ex.ram.place_of.assign(total_ex, -1);
@@ -395,6 +398,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
     ex.uses.assign(total_ex, 0);
 
     const uint64_t ram_budget = pl->ram_expert_bytes + pl->ram_pageable_bytes;
+    const uint64_t slot = slot_bytes(m);
 
     // 1. Validate / build starting tiers (exclusive: VRAM, RAM, or FILE).
     if (pl->expert_tier) {
@@ -460,26 +464,26 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
         }
         ex.vram_bytes = all_bytes;
     } else if (pl->vram_expert_bytes > 0) {
-        if (pl->vram_expert_bytes / eset < kNUsed) {
+        if (pl->vram_expert_bytes / slot < kNUsed) {
             return torsion_fail(TORSION_ERR_OOM,
                                 "qwen4exp: placement.vram_expert_bytes (%.1f MiB) cannot hold %d experts (need at least "
                                 "%.1f MiB)",
-                                pl->vram_expert_bytes / kMiB, kNUsed, (kNUsed * eset) / kMiB);
+                                pl->vram_expert_bytes / kMiB, kNUsed, (kNUsed * slot) / kMiB);
         }
         const uint64_t budget = std::min<uint64_t>(pl->vram_expert_bytes, usable_vram);
-        const uint64_t slots = budget / eset;
+        const uint64_t slots = budget / slot;
         if (slots < kNUsed) {
             return torsion_fail(TORSION_ERR_OOM,
                                 "qwen4exp: expert cache needs at least %.1f MiB (%d experts), only %.1f MiB of %.0f MiB "
                                 "VRAM remain after dense weights and caches",
-                                (kNUsed * eset) / kMiB, kNUsed, usable_vram / kMiB, total_b / kMiB);
+                                (kNUsed * slot) / kMiB, kNUsed, usable_vram / kMiB, total_b / kMiB);
         }
         ex.n_slots = static_cast<int>(std::min<uint64_t>(slots, total_ex));
-        ex.slot_stride = eset;
+        ex.slot_stride = slot;
         ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * ex.slot_stride;
     } else {
         ex.n_slots = kExpGroup;
-        ex.slot_stride = eset;
+        ex.slot_stride = slot;
         ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * ex.slot_stride;
         if (ex.vram_bytes > usable_vram) {
             return torsion_fail(TORSION_ERR_OOM,
@@ -492,12 +496,12 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
     // 3. Allocate the pinned staging ring + timing events.
     void* q = nullptr;
     for (int i = 0; i < kFileStage; ++i) {
-        TRY(pin(eset, "expert staging", &q));
+        TRY(pin(expert_set_bytes(m), "expert staging", &q));
         ex.h_fstage[i] = static_cast<uint8_t*>(q);
         TRY(ck(cudaEventCreateWithFlags(&ex.ev_fstage_done[i], cudaEventDisableTiming)));
     }
-    // One layer's worth of stall pairs: a wait per missed expert plus the scheduling gap of each wave (at most
-    // kNExp waves of one expert each).
+    // Enough for a layer: a pair for each wave of a narrow pass (at most kNExp of one expert each), or for each block of
+    // a wide one (at most 128).
     ex.ev_stall.resize(4 * kNExp, nullptr);
     for (cudaEvent_t& ev : ex.ev_stall) TRY(ck(cudaEventCreate(&ev)));
 
@@ -540,7 +544,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
                          n_vram_pre, ex.n_slots, n_vram_pre - static_cast<size_t>(ex.n_slots));
         }
         TRY(preload_slots(ex, m, io, copy_stream));
-        for (size_t i = 0; i < total_ex; ++i) {  // the VRAM-tier experts that found no slot
+        for (size_t i = 0; i < total_ex; ++i) {  // the VRAM-tier experts that found no slot, or are too large for one
             if (ex.home_tier[i] == TORSION_TIER_VRAM && ex.slot_of[i] < 0) ex.home_tier[i] = TORSION_TIER_FILE;
         }
     }

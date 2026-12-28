@@ -2,8 +2,8 @@ use torsion_gguf::testutil::GgufBuilder;
 use torsion_gguf::{GgmlType, GgufModel, Value};
 use torsion_hw::{CpuInfo, GpuBackend, GpuInfo, HardwareProfile, RamInfo};
 use torsion_plan::{
-    HOST_RUNTIME_BYTES, ModelLayout, Plan, PlanError, PlanRequest, TIER_FILE, TIER_RAM, TIER_VRAM,
-    pinned_ram_cap, plan,
+    HOST_RUNTIME_BYTES, ModelLayout, Plan, PlanError, PlanRequest, SNAPSHOT_SLOT_BYTES, TIER_FILE,
+    TIER_RAM, TIER_VRAM, pinned_ram_cap, plan,
 };
 
 const GB: u64 = 1_000_000_000;
@@ -55,10 +55,12 @@ fn q4_layout() -> ModelLayout {
     ModelLayout {
         dense_vram_bytes: 2_560_365_056,
         n_moe_layers: 40,
+        n_draft_layers: 0,
         n_experts: 256,
         expert_bytes,
         table_bytes: 11_869_892_608,
         kv_bytes_per_token: 25_600,
+        kv_indexer_bytes_per_token: 0,
         // token_embd (Q5_K, 248,320 x 1,408 B) + 16 x 2,301,952 B of staging + 64 MiB.
         host_pinned_bytes: 349_634_560 + 16 * 2_301_952 + 64 * MIB,
     }
@@ -81,7 +83,10 @@ fn req(ctx: u32) -> PlanRequest {
         ram_budget: None,
         ram_safety: 2 * GB,
         vram_reserve: 256 * MIB,
+        snapshot_slots: 0,
         expert_uses: None,
+        kv_bytes_per_token: None,
+        kv_vram_mib: None,
     }
 }
 
@@ -145,6 +150,28 @@ fn ordinary_memory_takes_what_may_not_be_pinned() {
     let p = plan(&hw, &l, 4 * GB, &r).unwrap();
     assert_split(&p, &l, pin_cap, 6 * GB);
     assert_eq!(p.ram_pageable_bytes, 0);
+}
+
+/// Snapshot slots are pinned: they come out of the RAM tier, and out of its pinned part first.
+#[test]
+fn snapshot_slots_are_counted() {
+    let l = q4_layout();
+    let hw = author_hw(20 * GB);
+    let mut r = req(32768);
+    r.snapshot_slots = 8;
+    let slots = 8 * SNAPSHOT_SLOT_BYTES;
+    let own = l.host_pinned_bytes + HOST_RUNTIME_BYTES + slots;
+    let pin_cap = 33_412_775_936 * 45 / 100 - l.host_pinned_bytes - slots;
+    let p = plan(&hw, &l, 4 * GB, &r).unwrap();
+    assert_split(&p, &l, pin_cap, 18 * GB - own);
+    // An explicit budget is the experts' alone, but less of it can be pinned.
+    r.ram_budget = Some(17 * GB);
+    let p = plan(&hw, &l, 4 * GB, &r).unwrap();
+    assert_split(&p, &l, pin_cap, 17 * GB);
+    // No RAM for all of them: no tier, and no wrap-around.
+    r.ram_budget = None;
+    let p = plan(&author_hw(3 * GB), &l, 4 * GB, &r).unwrap();
+    assert_eq!(p.ram_bytes(), 0);
 }
 
 /// With little free RAM the whole tier stays within it, less the margin, and can all be pinned.
@@ -321,6 +348,28 @@ fn too_small_vram_does_not_fit() {
     ));
 }
 
+/// The engine keeps draft experts that are larger than any of the trunk's out of the VRAM cache (Q6_K has such), so
+/// they ask for no room there.
+#[test]
+fn large_draft_experts_need_no_room_in_the_cache() {
+    let trunk = q4_layout();
+    let engine = 4 * GB + 65_536 * trunk.kv_bytes_per_token;
+    let with_draft_layer = |bytes: u64| {
+        let mut l = q4_layout();
+        l.n_moe_layers += 1;
+        l.n_draft_layers = 1;
+        l.expert_bytes.push(bytes);
+        l
+    };
+    let largest = trunk.expert_bytes[39];
+    // Just enough for the trunk's largest layer at the context asked for.
+    let gpu = hw(engine + 256 * MIB + largest, None, 20 * GB);
+    for bytes in [largest / 2, largest, 2 * largest] {
+        let p = plan(&gpu, &with_draft_layer(bytes), engine, &req(65_536)).unwrap();
+        assert_eq!((p.ctx, p.vram_expert_bytes), (65_536, largest), "{bytes}");
+    }
+}
+
 #[test]
 fn context_falls_back_to_power_of_two() {
     let l = q4_layout();
@@ -397,8 +446,9 @@ fn free_vram_is_used_when_known() {
     assert_eq!(p.vram_expert_bytes, 7 * GB - 4 * GB - 256 * MIB);
 }
 
-fn synthetic_gguf(dir: &std::path::Path) -> GgufModel {
-    // 3 trunk layers + 1 MTP layer; 8 experts. Layer 1 is the full-attention one.
+/// 3 trunk layers of 8 experts, of which layer 1 is the attention layer, and `extra` layers behind them. The metadata
+/// says that one is, whether or not the file has it.
+fn synthetic_gguf(dir: &std::path::Path, extra: u32) -> GgufModel {
     let mut b = GgufBuilder::new()
         .kv("general.architecture", Value::String("qwen4exp".into()))
         .kv("qwen4exp.block_count", Value::U32(4))
@@ -411,7 +461,7 @@ fn synthetic_gguf(dir: &std::path::Path) -> GgufModel {
         .tensor("token_embd.weight", &[32, 10], GgmlType::Q8_0)
         .tensor("per_layer_token_embd.weight", &[32, 100], GgmlType::Q8_0)
         .tensor("output.weight", &[32, 10], GgmlType::Q8_0);
-    for l in 0..4u32 {
+    for l in 0..3 + extra {
         b = b
             .tensor(
                 &format!("blk.{l}.ffn_gate_inp.weight"),
@@ -436,38 +486,63 @@ fn synthetic_gguf(dir: &std::path::Path) -> GgufModel {
     }
     b = b
         .tensor("blk.1.attn_k.weight", &[32, 64], GgmlType::Q8_0)
-        .tensor("blk.1.indexer.k_proj.weight", &[32, 32], GgmlType::F16)
-        .tensor("blk.3.attn_k.weight", &[32, 64], GgmlType::Q8_0);
+        .tensor("blk.1.indexer.k_proj.weight", &[32, 32], GgmlType::F16);
+    if extra > 0 {
+        b = b
+            .tensor("blk.3.attn_k.weight", &[32, 64], GgmlType::Q8_0)
+            .tensor("blk.3.indexer.k_proj.weight", &[32, 32], GgmlType::F16)
+            .tensor("blk.3.nextn.eh_proj.weight", &[64, 32], GgmlType::Q8_0);
+    }
     let p = dir.join("m.gguf");
     std::fs::write(&p, b.build()).unwrap();
     GgufModel::open(&p).unwrap()
 }
 
+/// The draft layer counts like one of the trunk, whose experts share the caches with its own.
 #[test]
-fn layout_from_gguf_skips_the_mtp_layer() {
+fn layout_from_gguf_counts_the_draft_layer() {
     let dir = tempfile::tempdir().unwrap();
-    let m = synthetic_gguf(dir.path());
-    let l = ModelLayout::from_gguf(&m)
-        .unwrap()
-        .expect("a model with experts");
-    assert_eq!(l.n_moe_layers, 3);
-    assert_eq!(l.n_experts, 8);
-    // Q8_0: 34 B per 32 values; gate 32*16*8 = 16 blocks... = 512*8/32 blocks.
+    // Q8_0: 34 B per 32 values; 8 experts of three matrices of 32 x 16.
     let one = 3 * (32 * 16 * 8 / 32) * 34;
-    assert_eq!(l.expert_bytes, vec![one; 3]);
-    // Tables: token_embd (10 rows) + the n-gram table (100 rows) of one block each.
-    assert_eq!(l.table_bytes, (10 + 100) * 34);
-    // Dense = output + routers of the trunk + layer 1's attention + indexer; no MTP tensors.
-    let dense = 10 * 34 + 3 * (8 * 32 * 4) + (64 * 32 / 32) * 34 + 32 * 32 * 2;
-    assert_eq!(l.dense_vram_bytes, dense as u64);
-    // One full-attention trunk layer: K and V of 2 heads x 32 x 2 B each, plus the indexer's
-    // 2 x 32 halves of 2 B.
-    assert_eq!(l.kv_bytes_per_token, 2 * (32 + 32) * 2 + 2 * 32 * 2);
-    // Pinned besides the RAM tier: token_embd, 16 staging slots of one expert, the host buffers.
-    assert_eq!(
-        l.host_pinned_bytes,
-        10 * 34 + 16 * (one / 8) + torsion_plan::HOST_BUFFER_BYTES
-    );
+    for extra in [0, 1] {
+        let m = synthetic_gguf(dir.path(), extra);
+        let l = ModelLayout::from_gguf(&m)
+            .unwrap()
+            .expect("a model with experts");
+        let (layers, extra) = (3 + extra, u64::from(extra));
+        assert_eq!(l.n_moe_layers, layers);
+        assert_eq!(u64::from(l.n_draft_layers), extra);
+        assert_eq!(l.n_experts, 8);
+        assert_eq!(l.expert_bytes, vec![one; layers as usize]);
+        // Tables: token_embd (10 rows) + the n-gram table (100 rows) of one block each.
+        assert_eq!(l.table_bytes, (10 + 100) * 34);
+        // Dense: output, the routers, an attention layer's keys and indexer, the draft layer's input.
+        let attention = (64 * 32 / 32) * 34 + 32 * 32 * 2;
+        let input = (64 * 32 / 32) * 34;
+        let dense =
+            10 * 34 + u64::from(layers) * (8 * 32 * 4) + attention + extra * (attention + input);
+        assert_eq!(l.dense_vram_bytes, dense);
+        // An attention layer: K and V of 2 heads x 32 x 2 B each, plus the indexer's pooled 32 halves / 4.
+        assert_eq!(
+            l.kv_bytes_per_token,
+            (1 + extra) * (2 * (32 + 32) * 2 + (32 * 2) / 4)
+        );
+        assert_eq!(l.kv_indexer_bytes_per_token, (1 + extra) * (32 * 2) / 4);
+        // Pinned besides the RAM tier: token_embd, 16 staging slots of one expert, the host buffers.
+        assert_eq!(
+            l.host_pinned_bytes,
+            10 * 34 + 16 * (one / 8) + torsion_plan::HOST_BUFFER_BYTES
+        );
+    }
+}
+
+/// The engine has one draft layer. What a file holds behind it is not loaded.
+#[test]
+fn layout_from_gguf_skips_layers_behind_the_draft_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = ModelLayout::from_gguf(&synthetic_gguf(dir.path(), 1)).unwrap();
+    let two = ModelLayout::from_gguf(&synthetic_gguf(dir.path(), 2)).unwrap();
+    assert_eq!(one, two);
 }
 
 #[test]
@@ -574,4 +649,75 @@ fn does_not_fit_reports_the_smallest_context_tried() {
     assert_eq!(ctx, 32768);
     assert_eq!(engine_vram, 4 * GB + 32_768 * kv);
     assert_eq!(needed_vram, engine_vram + 256 * MIB + l.expert_bytes[39]);
+}
+
+/// On the author's 8 GB VRAM / 32 GB RAM machine, 256K fp16 does not fit in VRAM alone, so the
+/// planner tiers the KV cache to pinned RAM, takes its bytes off the experts' RAM tier, and keeps
+/// the full 256K context.
+#[test]
+fn author_machine_plans_256k_with_kv_in_ram() {
+    let mut l = q4_layout();
+    l.kv_bytes_per_token = 23_232;
+    l.kv_indexer_bytes_per_token = 704;
+    let fixed_vram = 3_370 * MIB;
+    let engine_at_256k = fixed_vram + 262_144 * l.kv_bytes_per_token;
+    let h = author_hw(20_300_000_000);
+    let p = plan(&h, &l, engine_at_256k, &req(262_144)).expect("256K fits with RAM-tiered KV");
+    assert_eq!(p.ctx, 262_144);
+    assert!(p.kv_vram_mib > 0, "expected kv_vram_mib > 0: {p:?}");
+    let expected_kv_ram = (262_144 - torsion_plan::KV_TIER_DENSE_TOKENS) * (23_232 - 704);
+    assert_eq!(p.kv_ram_bytes, expected_kv_ram);
+    assert_eq!(
+        p.kv_vram_bytes,
+        (u64::from(p.kv_vram_mib) << 20) + 262_144 * 704
+    );
+    assert!(p.vram_expert_bytes >= l.expert_bytes[39]);
+    // KV RAM came out of both the pinned cap and the experts' RAM tier.
+    let pin_cap = pinned_ram_cap(&h) - l.host_pinned_bytes - p.kv_ram_bytes;
+    let expert_budget =
+        20_300_000_000 - 2 * GB - l.host_pinned_bytes - p.kv_ram_bytes - HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, pin_cap, expert_budget);
+    assert!(
+        p.notes.iter().any(|n| n.contains("KV cache tiered to RAM")),
+        "{:?}",
+        p.notes
+    );
+
+    // With only 6 GB free RAM, 256K KV (~5.46 GiB) + margin + engine does not fit, so ctx drops.
+    let low_ram = author_hw(6 * GB);
+    let p_low = plan(&low_ram, &l, engine_at_256k, &req(262_144)).expect("falls back");
+    assert!(
+        p_low.ctx < 262_144,
+        "expected fallback ctx < 256K: {p_low:?}"
+    );
+}
+
+#[test]
+fn explicit_kv_vram_mib_forces_tiering_and_deducts_ram() {
+    let mut l = q4_layout();
+    l.kv_bytes_per_token = 23_232;
+    l.kv_indexer_bytes_per_token = 704;
+    let fixed_vram = 3_370 * MIB;
+    let engine_at_32k = fixed_vram + 32_768 * l.kv_bytes_per_token;
+    let h = author_hw(20_300_000_000);
+
+    // Without explicit kv_vram_mib, 32K fits untiered in VRAM.
+    let untiered = plan(&h, &l, engine_at_32k, &req(32_768)).expect("32K untiered");
+    assert_eq!(untiered.kv_vram_mib, 0);
+    assert_eq!(untiered.kv_ram_bytes, 0);
+
+    // With explicit kv_vram_mib = 256 (< full ~704 MiB), planner budgets 256 MiB in VRAM,
+    // frees ~443 MiB for the expert VRAM cache, and deducts kv_ram_bytes from RAM and pin_cap.
+    let mut r = req(32_768);
+    r.kv_vram_mib = Some(256);
+    let tiered = plan(&h, &l, engine_at_32k, &r).expect("32K explicit tiered");
+    assert_eq!(tiered.ctx, 32_768);
+    assert_eq!(tiered.kv_vram_mib, 256);
+    let expected_kv_ram = (32_768 - torsion_plan::KV_TIER_DENSE_TOKENS) * (23_232 - 704);
+    assert_eq!(tiered.kv_ram_bytes, expected_kv_ram);
+    assert!(tiered.vram_expert_bytes > untiered.vram_expert_bytes);
+    let pin_cap = pinned_ram_cap(&h) - l.host_pinned_bytes - tiered.kv_ram_bytes;
+    let expert_budget =
+        20_300_000_000 - 2 * GB - l.host_pinned_bytes - tiered.kv_ram_bytes - HOST_RUNTIME_BYTES;
+    assert_split(&tiered, &l, pin_cap, expert_budget);
 }

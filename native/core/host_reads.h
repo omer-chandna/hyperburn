@@ -28,6 +28,7 @@ public:
     }
 
     bool under_way() const { return under_way_ > 0; }
+    uint64_t count() const { return under_way_; }
 
     torsion_status submit(int32_t file, uint64_t offset, uint64_t len, void *dst, uint64_t tag) {
         if (broken_) return torsion_fail(TORSION_ERR_IO, "the host's read queue has failed");

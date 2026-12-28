@@ -43,6 +43,18 @@ unsafe extern "C" {
         row1: i32,
         k: i32,
     ) -> i32;
+    fn torsion_cpu_gemv_cols(
+        isa: i32,
+        code: i32,
+        w: *const u8,
+        xq: *const *const i8,
+        xd: *const *const f32,
+        y: *const *mut f32,
+        nc: i32,
+        row0: i32,
+        row1: i32,
+        k: i32,
+    ) -> i32;
     fn torsion_cpu_expert_silu(x: f32) -> f32;
     fn torsion_cpu_expert_swiglu_quant(
         isa: i32,
@@ -123,6 +135,9 @@ pub fn best_isa() -> Isa {
     }
 }
 
+/// Most columns [`gemv_cols`] takes at once.
+pub const MAX_GEMV_COLS: usize = 16;
+
 /// `rows` rows of `k` weights times the activations `xq` (in `[-127, 127]`, one scale in `xd` per
 /// 32). `k` must be a positive multiple of 256 (else [`Status::Invalid`]); a version this CPU lacks
 /// gives [`Status::Unsupported`].
@@ -181,6 +196,58 @@ pub fn gemv_rows(
             xq.as_ptr(),
             xd.as_ptr(),
             y.as_mut_ptr(),
+            row0,
+            row1,
+            c_k,
+        )
+    })
+}
+
+/// [`gemv_rows`] for up to [`MAX_GEMV_COLS`] columns `(xq, xd)` at once, each with its own `y`. No
+/// columns or more of them than that, and [`Isa::Reference`], give [`Status::Invalid`].
+///
+/// # Panics
+/// If `y` has not one entry per column, or a slice is shorter than `rows.end` and `k` ask for.
+pub fn gemv_cols(
+    isa: Isa,
+    format: Format,
+    w: &[u8],
+    columns: &[(&[i8], &[f32])],
+    y: &mut [Vec<f32>],
+    rows: Range<usize>,
+    k: usize,
+) -> Result<(), Status> {
+    let need = format.row_bytes(k).checked_mul(rows.end);
+    assert!(need.is_some_and(|n| w.len() >= n), "w is too short");
+    assert!(
+        columns
+            .iter()
+            .all(|(xq, xd)| xq.len() >= k && xd.len() >= k / 32),
+        "xq or xd is too short"
+    );
+    assert_eq!(y.len(), columns.len(), "one y per column");
+    assert!(y.iter().all(|y| y.len() >= rows.end), "y is too short");
+    let (Ok(nc), Ok(row0), Ok(row1), Ok(c_k)) = (
+        i32::try_from(columns.len()),
+        i32::try_from(rows.start),
+        i32::try_from(rows.end),
+        i32::try_from(k),
+    ) else {
+        return Err(Status::Invalid);
+    };
+    let xq: Vec<*const i8> = columns.iter().map(|c| c.0.as_ptr()).collect();
+    let xd: Vec<*const f32> = columns.iter().map(|c| c.1.as_ptr()).collect();
+    let y: Vec<*mut f32> = y.iter_mut().map(|y| y.as_mut_ptr()).collect();
+    // SAFETY: as in `gemv_rows`, for each of the `nc` columns; the outputs are separate vectors.
+    check(unsafe {
+        torsion_cpu_gemv_cols(
+            isa as i32,
+            format as i32,
+            w.as_ptr(),
+            xq.as_ptr(),
+            xd.as_ptr(),
+            y.as_ptr(),
+            nc,
             row0,
             row1,
             c_k,

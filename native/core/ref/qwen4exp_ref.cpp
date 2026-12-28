@@ -446,4 +446,103 @@ void attn_sparse(const float* q, const float* kc, const float* vc, const float* 
     }
 }
 
+void mtp_in(const float* emb, const float* h, const float* enorm, const float* hnorm, float* x, float eps) {
+    const float inv_e = rms_inv(emb, kD, eps), inv_h = rms_inv(h, kDH, eps);
+    for (int s = 0; s < kHc; ++s) {
+        float* xs = x + s * 2 * kD;
+        for (int i = 0; i < kD; ++i) {
+            xs[i] = (inv_e * emb[i]) * enorm[i];
+            xs[kD + i] = (inv_h * h[s * kD + i]) * hnorm[s * kD + i];
+        }
+    }
+}
+
+namespace {
+
+// x rounded to fp16, ties to even.
+float as_f16(float x) {
+    if (x == 0.f) return x;
+    int e;
+    std::frexp(x, &e);
+    const int ulp = std::max(e - 11, -24);
+    return static_cast<float>(std::ldexp(std::nearbyint(std::ldexp(static_cast<double>(x), -ulp)), ulp));
+}
+
+// §3.2 of the fused kind. inj: null for the output head's.
+void hc_mix(const DraftWeights& w, const float* R, const char* norm, const char* down, const char* up, float* cur,
+            float* inj, float eps, const Math& m) {
+    std::vector<float> xn(kDH), g(kDH);
+    float y[kLow + kHc], lo[kLow];
+    hc_norm(R, w.vec(norm), xn.data(), eps);
+    w.mul(down, xn.data(), y);
+    hc_lo(y, lo, inj, m);
+    w.mul(up, lo, g.data());
+    hc_pre(xn.data(), g.data(), cur, true, m);
+}
+
+// §3.9
+void moe(const DraftWeights& w, const float* cur, float* out, const Math& m) {
+    std::vector<float> gate(kFf), up(kFf), y(kFf), ybuf(kNUsed * kD), sh(kD);
+    float logits[kNExp], weight[kNUsed], sg;
+    int ids[kNUsed];
+    w.mul("ffn_gate_inp", cur, logits);
+    router(logits, ids, weight, m);
+    for (int k = 0; k < kNUsed; ++k) {
+        w.mul("ffn_gate_exps", cur, gate.data(), ids[k]);
+        w.mul("ffn_up_exps", cur, up.data(), ids[k]);
+        swiglu(gate.data(), up.data(), y.data(), kFf, m);
+        w.mul("ffn_down_exps", y.data(), &ybuf[k * kD], ids[k]);
+    }
+    w.mul("ffn_gate_shexp", cur, gate.data());
+    w.mul("ffn_up_shexp", cur, up.data());
+    swiglu(gate.data(), up.data(), y.data(), kFf, m);
+    w.mul("ffn_down_shexp", y.data(), sh.data());
+    w.mul("ffn_gate_inp_shexp", cur, &sg);
+    moe_reduce(ybuf.data(), weight, sh.data(), sg, out, m);
+}
+
+}  // namespace
+
+void draft_layer(const DraftWeights& w, DraftCache& cache, const float* emb, const float* h, float eps,
+                 float theta_scale, float* h_next, float* logits, const Math& m) {
+    const int pos = cache.positions();
+    constexpr int kKv = kHkv * kHd;
+    std::vector<float> x(kHc * 2 * kD), R(kDH), cur(kD), o(kD);
+    mtp_in(emb, h, w.vec("nextn.enorm"), w.vec("nextn.hnorm"), x.data(), eps);
+    for (int s = 0; s < kHc; ++s) w.mul("nextn.eh_proj", &x[s * 2 * kD], &R[s * kD]);
+
+    float inj[kHc];
+    hc_mix(w, R.data(), "hc_attn_norm", "hc_attn_down_inject", "hc_attn_up", cur.data(), inj, eps, m);
+    std::vector<float> qg(kHq * 2 * kHd), q(kHq * kHd), y(kHq * kHd);
+    float k[kKv], kn[kKv], v[kKv];
+    w.mul("attn_q", cur.data(), qg.data());
+    w.mul("attn_k", cur.data(), k);
+    w.mul("attn_v", cur.data(), v);
+    attn_prep(qg.data(), k, w.vec("attn_q_norm"), w.vec("attn_k_norm"), pos, eps, theta_scale, q.data(), kn, m);
+    for (int i = 0; i < kKv; ++i) {
+        cache.k.push_back(as_f16(kn[i]));
+        cache.v.push_back(as_f16(v[i]));
+    }
+    float raw[kIdxHd], pooled[kIdxHd];
+    w.mul("indexer.k_proj", cur.data(), raw);
+    for (const float x : raw) cache.idx_raw.push_back(as_f16(x));
+    if ((pos + 1) % kIdxPool == 0) {
+        const float* block = &cache.idx_raw[static_cast<size_t>(pos + 1 - kIdxPool) * kIdxHd];
+        idx_pool(block, w.vec("indexer.k_norm"), pos / kIdxPool, eps, theta_scale, pooled, m);
+        for (const float x : pooled) cache.idx_pooled.push_back(as_f16(x));
+    }
+    if (!h_next && !logits) return;
+    attn(q.data(), cache.k.data(), cache.v.data(), qg.data(), pos + 1, y.data(), m);
+    w.mul("attn_output", y.data(), o.data());
+    hc_post(R.data(), o.data(), inj, m);
+
+    hc_mix(w, R.data(), "hc_ffn_norm", "hc_ffn_down_inject", "hc_ffn_up", cur.data(), inj, eps, m);
+    moe(w, cur.data(), o.data(), m);
+    hc_post(R.data(), o.data(), inj, m);
+    if (h_next) std::copy(R.begin(), R.end(), h_next);
+    if (!logits) return;
+    hc_mix(w, R.data(), "nextn.hc_head_norm", "nextn.hc_head_down", "nextn.hc_head_up", cur.data(), nullptr, eps, m);
+    w.mul("output", cur.data(), logits);
+}
+
 }  // namespace akd::ref::q4x

@@ -5,7 +5,9 @@ use clap::Parser;
 use std::time::Duration;
 use torsion_server::placement::{PlaceRequest, place};
 use torsion_tune::cache::{self, Key, ModelId, Tuned};
-use torsion_tune::sweep::{Clock, LiveRig, Sweep, WallClock, candidates, has_settings};
+use torsion_tune::sweep::{
+    Clock, LiveRig, Sweep, Verdict, WallClock, candidates_for, has_settings, is_prompt_setting,
+};
 
 /// Find the fastest settings for a model on this machine.
 ///
@@ -113,10 +115,17 @@ pub fn run(args: Args) -> Result<()> {
     }
     let say = |line: &str| eprintln!("[{:3.0} s] {line}", clock.now().as_secs_f64());
     let all_in_vram = placed.plan.all_in_vram();
-    if all_in_vram {
-        say(
-            "every expert fits in VRAM, where no setting makes a difference: measuring the defaults only",
-        );
+    let cands = candidates_for(
+        &tunables,
+        hw.cpu.physical_cores,
+        hw.cpu.logical_cores,
+        all_in_vram,
+    );
+    let no_candidates = cands.is_empty();
+    if no_candidates {
+        say("every expert fits in VRAM and no prompt setting applies: measuring the defaults only");
+    } else if all_in_vram {
+        say("every expert fits in VRAM: measuring decode defaults and prompt settings only");
     }
     let create = |values: &[i32]| {
         spec.engine.create_with(
@@ -127,12 +136,26 @@ pub fn run(args: Args) -> Result<()> {
             Some(placed.io.clone()),
         )
     };
+    // Build a ~1536-token probe from the calibration prompts so wide-pass prompt settings
+    // (`pf_block` 256/512/1024/2048, `pf_split`) exercise distinct multi-block schedules.
+    let prompt_probe = if !prompts.is_empty() && placed.plan.ctx >= 1024 {
+        let target = 1536usize.min((placed.plan.ctx as usize) / 4);
+        let base: Vec<i32> = prompts.iter().flatten().copied().collect();
+        if base.is_empty() {
+            None
+        } else {
+            Some(base.into_iter().cycle().take(target).collect())
+        }
+    } else {
+        None
+    };
     let mut rig = LiveRig::new(create, say);
     let sweep = Sweep {
-        candidates: candidates(&tunables, hw.cpu.physical_cores, all_in_vram),
+        candidates: cands,
         defaults: placed.tunables.clone(),
         tunables,
         prompts,
+        prompt_probe,
         n_gen: effort.n_gen,
         confirm_rounds: effort.confirm_rounds,
         until: effort.until,
@@ -152,23 +175,67 @@ pub fn run(args: Args) -> Result<()> {
     let path = cache::save(&dir, &tuned)
         .with_context(|| format!("cannot store the result in {}", dir.display()))?;
 
+    let is_prompt_row = |setting: &str| {
+        setting
+            .split_whitespace()
+            .next()
+            .is_some_and(is_prompt_setting)
+    };
     println!("{:<22} {:>8}", "SETTING", "DECODE");
     println!(
         "{:<22} {:>8}  {:.1} tok/s",
         "the defaults", "-", found.default_tok_s
     );
-    for row in &found.rows {
+    for row in found.rows.iter().filter(|r| !is_prompt_row(&r.setting)) {
         println!("{row}");
     }
     if let Some(row) = &found.confirmation {
         println!("confirmed: {row}");
     }
+    let prompt_rows: Vec<_> = found
+        .rows
+        .iter()
+        .filter(|r| is_prompt_row(&r.setting))
+        .collect();
+    if !prompt_rows.is_empty() {
+        println!("{:<22} {:>8}", "SETTING", "PROMPT");
+        for row in prompt_rows {
+            println!("{row}");
+        }
+        if let Some(row) = &found.prompt_confirmation {
+            println!("confirmed: {row}");
+        }
+    }
     let noise = found.noise * 100.0;
-    if all_in_vram {
+    let decode_won = found
+        .confirmation
+        .as_ref()
+        .is_some_and(|r| r.verdict == Verdict::Faster);
+    let prompt_gain = found
+        .prompt_confirmation
+        .as_ref()
+        .filter(|r| r.verdict == Verdict::Faster)
+        .and_then(|r| r.gain);
+    if no_candidates {
         println!("Stored the defaults: with every expert in VRAM there is nothing to try.");
     } else if found.tunables.is_empty() {
         println!(
             "Nothing was reliably faster than the defaults (by 1 % and more than the noise, {noise:.1} %): they stay."
+        );
+    } else if decode_won && let Some(pg) = prompt_gain {
+        println!(
+            "Fastest: {}, decode {:.1} tok/s against {:.1} (noise {noise:.1} %), prompt {:+.1} %.",
+            tuned.settings(),
+            found.decode_tok_s,
+            found.default_tok_s,
+            pg * 100.0
+        );
+    } else if let Some(pg) = prompt_gain {
+        println!(
+            "Fastest: {}, prompt {:+.1} % (decode unchanged at {:.1} tok/s).",
+            tuned.settings(),
+            pg * 100.0,
+            found.default_tok_s
         );
     } else {
         println!(

@@ -41,6 +41,7 @@
 
 #include "dequant.cuh"
 #include "qgemm.cuh"
+#include "sample.cuh"
 #include "error.h"
 #include "launch.h"
 #include "ops.cuh"
@@ -3105,6 +3106,8 @@ struct torsion_engine {
     cudaEvent_t ev[4] = {};
     std::array<float, 3> prof_ms{};  // first, chain, verify
     std::array<int32_t, 3> prof_n{};
+    bool sampling_on = false;
+    torsion_sampling sampling{};
 };
 
 namespace {
@@ -3358,6 +3361,11 @@ torsion_status q_prefill(torsion_engine* e, const int32_t* tokens, int32_t n, in
         e->kv.resize(start);
         int lc = 0;
         if (st == AK_OK) st = prefill(m, tokens, n, 1, m->mtp.present, &lc, start, n, &sv);
+        if (st == AK_OK && e->sampling_on) {
+            st = ck(torsion::cuda::launch_sample_columns(m->logits + static_cast<size_t>(lc) * m->vocab, m->vocab, 1,
+                                                         n - 1, e->sampling, m->d_arg + lc, m->stream));
+            if (st == AK_OK) st = ck(cudaStreamSynchronize(m->stream));
+        }
         int32_t f0 = 0;
         if (st == AK_OK) st = ck(cudaMemcpy(&f0, m->d_arg + lc, sizeof(int32_t), cudaMemcpyDeviceToHost));
         if (st == AK_OK && last_logits) {
@@ -3410,6 +3418,9 @@ torsion_status q_forward(torsion_engine* e, const int32_t* tokens, int32_t n, in
         ak_status st = ck(cudaMemcpyAsync(m->dec.tok, pin_tok(m), sizeof(int32_t) * n, cudaMemcpyHostToDevice, s));
         if (st == AK_OK) st = set_ctl(m, e->p, e->commit, e->par, e->p);
         if (st == AK_OK) st = target(m, n, 1, 1);
+        if (st == AK_OK && e->sampling_on) {
+            st = ck(torsion::cuda::launch_sample_columns(m->logits, m->vocab, n, pos, e->sampling, m->d_arg, s));
+        }
         int* res = pin_res(m);
         if (st == AK_OK) st = ck(cudaMemcpyAsync(res, m->d_arg, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, s));
         if (st == AK_OK) st = ck(cudaStreamSynchronize(s));
@@ -3517,6 +3528,9 @@ torsion_status q_round(torsion_engine* e, const torsion_round_in* in, torsion_ro
         cudaEventRecord(e->ev[2], s);
         // Verify [g, d1..dk] at positions p .. p + k.
         if (st == AK_OK) st = target(m, k + 1, 1, 1);
+        if (st == AK_OK && e->sampling_on) {
+            st = ck(torsion::cuda::launch_sample_columns(m->logits, m->vocab, k + 1, e->p, e->sampling, m->d_arg, s));
+        }
         cudaEventRecord(e->ev[3], s);
         int* res = pin_res(m);
         if (st == AK_OK) st = ck(cudaMemcpyAsync(res, m->d_arg, sizeof(int) * (k + 1), cudaMemcpyDeviceToHost, s));
@@ -3638,6 +3652,20 @@ torsion_status q_expert_stats(torsion_engine*, torsion_expert_stats*) {
     return torsion_fail(TORSION_ERR_UNSUPPORTED, "expert_stats: qwen35 has no experts");
 }
 
+torsion_status q_set_sampling(torsion_engine* e, const torsion_sampling* s) {
+    if (!e) return torsion_fail(TORSION_ERR_INVALID, "set_sampling: NULL engine");
+    const char* msg = nullptr;
+    if (!torsion::sample::validate(s, &msg)) return torsion_fail(TORSION_ERR_INVALID, "%s", msg);
+    if (torsion::sample::is_greedy(s)) {
+        e->sampling_on = false;
+        e->sampling = {};
+    } else {
+        e->sampling_on = true;
+        e->sampling = *s;
+    }
+    return TORSION_OK;
+}
+
 const char* const kArchitectures[] = {"qwen35"};
 
 }  // namespace
@@ -3646,7 +3674,7 @@ const torsion_engine_desc& torsion_qwen35_cuda_desc() {
     static const torsion_engine_desc desc = {
         "qwen35",     "cuda",    kArchitectures, 1,         80,        kTunables, kTCount,
         q_vram_bytes, q_create,  q_destroy,      q_prefill, q_forward, q_round,   q_commit,
-        q_snapshot,   q_restore, q_drop_slot,    q_profile, q_expert_stats,
+        q_snapshot,   q_restore, q_drop_slot,    q_profile, q_expert_stats, nullptr, q_set_sampling,
     };
     return desc;
 }

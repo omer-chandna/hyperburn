@@ -97,6 +97,11 @@ if(TORSION_CUDA)
     CUDA_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     CUDA_SEPARABLE_COMPILATION OFF)
+  if(UNIX AND NOT APPLE)
+    set_target_properties(torsion_cuda PROPERTIES
+      BUILD_RPATH "$ORIGIN"
+      INSTALL_RPATH "$ORIGIN")
+  endif()
 
   install(TARGETS torsion_cuda RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
 endif()

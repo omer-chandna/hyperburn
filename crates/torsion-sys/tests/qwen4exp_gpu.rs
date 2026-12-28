@@ -31,7 +31,9 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "cuda")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "cuda")]
-use torsion_sys::engine::{Engine, EngineDesc, EngineError, NativeEngine, Status};
+use torsion_sys::engine::{
+    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, RoundOut, Snap, Status,
+};
 #[cfg(feature = "cuda")]
 use torsion_sys::io::{
     Completion, HostIo, Placement, Request, ShardIo, TIER_FILE, TIER_RAM, TIER_VRAM,
@@ -42,6 +44,22 @@ use torsion_sys::plugin::CudaPlugin;
 /// Bytes of the model's largest expert.
 #[cfg(feature = "cuda")]
 const LARGEST_EXPERT: u64 = 2_301_952;
+
+/// Layers of the trunk, which every pass goes through.
+#[cfg(feature = "cuda")]
+const TRUNK: usize = 40;
+
+/// Layers with experts: the trunk's and, behind them, the draft layer.
+#[cfg(feature = "cuda")]
+const EXPERT_LAYERS: usize = TRUNK + 1;
+
+/// Bytes of a snapshot slot: the state of 30 linear layers, the history of the n-gram convolution, the residual
+/// that the draft layer goes on from, and the 3 raw indexer keys of each of the 11 attention layers.
+#[cfg(feature = "cuda")]
+const SLOT_BYTES: u64 =
+    30 * 4 * (3 * 8192 + 32 * 128 * 128) + 4 * 9 * 8192 + 4 * 8192 + 11 * 3 * 128 * 2;
+#[cfg(feature = "cuda")]
+const _: () = assert!(SLOT_BYTES <= torsion_plan::SNAPSHOT_SLOT_BYTES);
 
 /// Context for unit tests that do not test 32K placement.
 #[cfg(feature = "cuda")]
@@ -138,6 +156,14 @@ fn create(desc: &EngineDesc, max_seq: usize, overrides: &[(&str, i32)]) -> Nativ
     create_with_placement(desc, max_seq, overrides, &placement)
 }
 
+/// The snapshot slots an engine with these settings makes if there is RAM for them.
+#[cfg(feature = "cuda")]
+fn snapshot_slots(desc: &EngineDesc, overrides: &[(&str, i32)]) -> usize {
+    let all = desc.tunables();
+    let i = all.iter().position(|t| t.name == "snapshot_slots");
+    tunables(desc, overrides)[i.expect("the tunable snapshot_slots")] as usize
+}
+
 /// Builds a planner placement for Qwen4 35B-A3B on this machine, with optional RAM-budget override.
 #[cfg(feature = "cuda")]
 fn planned_placement(
@@ -165,6 +191,7 @@ fn planned_placement(
     let hw = torsion_hw::detect();
     let mut req = torsion_plan::PlanRequest::new(max_seq as u32);
     req.ram_budget = ram_budget;
+    req.snapshot_slots = snapshot_slots(desc, overrides) as u32;
     let plan = torsion_plan::plan(&hw, &layout, engine_vram, &req).expect("plan");
     base.vram_expert_bytes = plan.vram_expert_bytes;
     base.ram_expert_bytes = plan.ram_expert_bytes;
@@ -179,12 +206,17 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(feature = "cuda")]
+fn sha_logits(logits: &[f32]) -> String {
+    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    hex(&Sha256::digest(&bytes))
+}
+
+#[cfg(feature = "cuda")]
 fn prefill_sha(e: &mut NativeEngine, ids: &[i32]) -> String {
     let pf = e.prefill(ids, 0, &[], true).expect("prefill");
     let logits = pf.logits.expect("logits");
     assert_eq!(logits.len(), e.info().vocab);
-    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-    hex(&Sha256::digest(&bytes))
+    sha_logits(&logits)
 }
 
 struct RefTask {
@@ -360,10 +392,14 @@ struct QueueFaults {
     fail_experts: std::ops::Range<usize>,
     /// Every second request for a part of an expert, counted likewise, is refused.
     refuse_parts: bool,
-    /// From the next request for a part of an expert on, no completion comes for so long.
-    delay_expert: Option<Duration>,
+    /// From the request for a part of an expert after so many others on, no completion comes for so long.
+    delay_expert: Option<(usize, Duration)>,
     /// The poll after so many others fails, once.
     fail_poll_after: Option<usize>,
+    /// Parts of the first shard: requests that touch one fail, those of read_at too.
+    fail_in: Vec<std::ops::Range<u64>>,
+    /// From the first request that touches one on, no completion comes for so long.
+    delay_in: Option<(Vec<std::ops::Range<u64>>, Duration)>,
     experts: usize,
     accepted: usize,
     reported: usize,
@@ -419,7 +455,22 @@ impl FailingIo {
 
     /// The next request for a part of an expert, and all completions from then on, come `delay` late.
     fn delay_experts(&self, delay: Duration) {
-        self.queue.lock().unwrap().delay_expert = Some(delay);
+        self.delay_experts_after(0, delay);
+    }
+
+    /// The same after `n` more requests.
+    fn delay_experts_after(&self, n: usize, delay: Duration) {
+        self.queue.lock().unwrap().delay_expert = Some((n, delay));
+    }
+
+    /// From now on, every read in these parts of the first shard fails.
+    fn fail_in(&self, parts: &[std::ops::Range<u64>]) {
+        self.queue.lock().unwrap().fail_in = parts.to_vec();
+    }
+
+    /// The next request in these parts of the first shard, and all completions from then on, come `delay` late.
+    fn delay_in(&self, parts: &[std::ops::Range<u64>], delay: Duration) {
+        self.queue.lock().unwrap().delay_in = Some((parts.to_vec(), delay));
     }
 
     /// The queue's `nth` poll from now on fails, and no other.
@@ -446,6 +497,11 @@ impl FailingIo {
 }
 
 #[cfg(feature = "cuda")]
+fn in_parts(parts: &[std::ops::Range<u64>], offset: u64) -> bool {
+    parts.iter().any(|p| p.contains(&offset))
+}
+
+#[cfg(feature = "cuda")]
 impl HostIo for FailingIo {
     fn read_at(&self, file: i32, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
         if dst.len() >= 64 << 10
@@ -456,6 +512,9 @@ impl HostIo for FailingIo {
                 0 => return Err(std::io::Error::other("injected expert read failure")),
                 ms => std::thread::sleep(Duration::from_millis(ms)),
             }
+        }
+        if file == 0 && in_parts(&self.queue.lock().unwrap().fail_in, offset) {
+            return Err(std::io::Error::other("injected read failure"));
         }
         self.inner.read_at(file, offset, dst)
     }
@@ -472,10 +531,19 @@ impl HostIo for FailingIo {
             }
             n => n.map(|n| n - 1),
         };
+        if r.file == 0 {
+            if in_parts(&q.fail_in, r.offset) {
+                r.offset = 1 << 50;
+            }
+            if let Some((_, delay)) = q.delay_in.take_if(|(parts, _)| in_parts(parts, r.offset)) {
+                q.quiet_until = Some(Instant::now() + delay);
+            }
+        }
         if r.len >= 64 << 10 {
             q.experts += 1;
-            if let Some(delay) = q.delay_expert.take() {
-                q.quiet_until = Some(Instant::now() + delay);
+            match q.delay_expert.take() {
+                Some((0, delay)) => q.quiet_until = Some(Instant::now() + delay),
+                n => q.delay_expert = n.map(|(n, delay)| (n - 1, delay)),
             }
             if q.fail_experts.contains(&q.experts) {
                 r.offset = 1 << 50;
@@ -632,14 +700,15 @@ fn qwen4exp_loads_and_reports_info() {
     assert_eq!(info.n_layers, 40);
     assert_eq!(info.d_model, 2048);
     assert_eq!(info.max_seq, MAX_SEQ);
-    assert!(!info.has_mtp);
-    assert_eq!(info.n_snapshot_slots, 0);
+    assert!(info.has_mtp);
+    assert_eq!(info.n_snapshot_slots, snapshot_slots(&desc, &[]));
     assert!(info.vram_bytes >= vram);
 
-    // Greedy-only engine refuses snapshot / restore / commit / round.
-    assert_eq!(eng.snapshot(0).unwrap_err().status, Status::Unsupported);
-    assert_eq!(eng.restore(0).unwrap_err().status, Status::Unsupported);
-    assert_eq!(eng.commit(1).unwrap_err().status, Status::Unsupported);
+    // It has no sequence yet, and nothing in its slots.
+    assert_eq!(eng.snapshot(0).unwrap_err().status, Status::Invalid);
+    assert_eq!(eng.restore(0).unwrap_err().status, Status::Invalid);
+    assert_eq!(round(&mut eng, 1, &[]).unwrap_err().status, Status::Invalid);
+    assert_eq!(eng.commit(1).unwrap_err().status, Status::Invalid);
 
     // One-token smoke prefill produces finite logits and a valid argmax.
     let pf = eng
@@ -649,6 +718,117 @@ fn qwen4exp_loads_and_reports_info() {
     let logits = pf.logits.expect("logits");
     assert_eq!(logits.len(), info.vocab);
     assert!(logits.iter().all(|x| x.is_finite()));
+
+    // What a round refuses leaves the sequence as it was.
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    invalid(eng.commit(1));
+    invalid(round(&mut eng, -1, &[]).map(drop));
+    invalid(round(&mut eng, 1, &[info.vocab as i32]).map(drop));
+    invalid(round(&mut eng, 1, &[1; 16]).map(drop));
+    for (kind, k, k_mtp) in [
+        (RoundKind::Mtp, 0, 16),
+        (RoundKind::Lookup, 16, 0),
+        (RoundKind::LookupGated, 1, 16),
+        (RoundKind::LookupGated, 0, 1),
+        (RoundKind::LookupGated, 1, 0),
+    ] {
+        let lookup = vec![1; k];
+        let r = eng.round(&RoundIn {
+            g: 1,
+            kind,
+            k,
+            k_mtp,
+            lookup,
+        });
+        assert_eq!(
+            r.unwrap_err().status,
+            Status::Invalid,
+            "{kind:?} {k} {k_mtp}"
+        );
+    }
+    invalid(mtp_round(&mut eng, -1, 1).map(drop));
+    // A round is committed, with one to all of its columns, before anything goes on from it.
+    round(&mut eng, pf.first, &[1, 2]).expect("round");
+    invalid(round(&mut eng, 1, &[]).map(drop));
+    invalid(eng.forward(&[1], 1).map(drop));
+    invalid(eng.prefill(&[248045, pf.first, 1], 1, &[], false).map(drop));
+    invalid(eng.commit(0));
+    invalid(eng.commit(4));
+    eng.commit(1).expect("commit");
+    invalid(eng.commit(1));
+    invalid(eng.forward(&[1], 1).map(drop));
+    eng.forward(&[1], 2).expect("forward");
+    // A new prompt needs no commit.
+    round(&mut eng, 1, &[1]).expect("round");
+    eng.prefill(&[248045], 0, &[], false).expect("prefill");
+    invalid(eng.commit(1));
+    // Rounds end where the sequence has to.
+    let long: Vec<i32> = (0..MAX_SEQ as i32 - 2).collect();
+    eng.prefill(&long, 0, &[], false).expect("prefill");
+    invalid(round(&mut eng, 1, &[1, 2]).map(drop));
+    invalid(mtp_round(&mut eng, 1, 2).map(drop));
+    invalid(gated_round(&mut eng, 1, &[1], 2).map(drop));
+    mtp_round(&mut eng, 1, 1).expect("round");
+    eng.commit(1).expect("commit");
+    invalid(mtp_round(&mut eng, 1, 1).map(drop));
+    mtp_round(&mut eng, 1, 0).expect("round");
+    eng.commit(1).expect("commit");
+    invalid(round(&mut eng, 1, &[]).map(drop));
+    invalid(mtp_round(&mut eng, 1, 0).map(drop));
+
+    // The profile counts every round's passes: the first, further drafts, and the one that verifies.
+    let profile = eng.profile().expect("profile");
+    assert_eq!([profile[0].1, profile[1].1, profile[2].1], [4, 0, 4]);
+    assert!(profile[0].0 > 0.0 && profile[1].0 == 0.0 && profile[2].0 > 0.0);
+}
+
+/// A round that verifies `drafts` after `g`.
+#[cfg(feature = "cuda")]
+fn round(e: &mut NativeEngine, g: i32, drafts: &[i32]) -> Result<RoundOut, EngineError> {
+    e.round(&RoundIn {
+        g,
+        kind: RoundKind::Lookup,
+        k: drafts.len(),
+        k_mtp: 0,
+        lookup: drafts.to_vec(),
+    })
+}
+
+/// A round with `k` drafts of the draft layer after `g`.
+#[cfg(feature = "cuda")]
+fn mtp_round(e: &mut NativeEngine, g: i32, k: usize) -> Result<RoundOut, EngineError> {
+    e.round(&RoundIn {
+        g,
+        kind: RoundKind::Mtp,
+        k: 0,
+        k_mtp: k,
+        lookup: Vec::new(),
+    })
+}
+
+/// A round with these drafts if the draft layer's first one equals theirs, and with `k_mtp` of its drafts if not.
+#[cfg(feature = "cuda")]
+fn gated_round(
+    e: &mut NativeEngine,
+    g: i32,
+    drafts: &[i32],
+    k_mtp: usize,
+) -> Result<RoundOut, EngineError> {
+    e.round(&RoundIn {
+        g,
+        kind: RoundKind::LookupGated,
+        k: drafts.len(),
+        k_mtp,
+        lookup: drafts.to_vec(),
+    })
+}
+
+/// The columns of a round that count: the token given and the drafts that the pass before chose too.
+#[cfg(feature = "cuda")]
+fn right_columns(out: &RoundOut) -> usize {
+    1 + (0..out.k)
+        .take_while(|&i| out.draft[i + 1] == out.target[i])
+        .count()
 }
 
 #[cfg(feature = "cuda")]
@@ -689,8 +869,8 @@ fn qwen4exp_placement_does_not_change_bits() {
     // 2. Every expert starts in RAM: more than this machine pins (on Windows the driver refuses
     //    at about half of physical RAM), so the engine pins what it can and demotes the rest.
     let mut all_ram = plan_pl.clone();
-    all_ram.expert_tier = vec![TIER_RAM; 40 * 256];
-    all_ram.ram_expert_bytes = 40 * 256 * 2_301_952;
+    all_ram.expert_tier = vec![TIER_RAM; EXPERT_LAYERS * 256];
+    all_ram.ram_expert_bytes = EXPERT_LAYERS as u64 * 256 * LARGEST_EXPERT;
     all_ram.ram_pageable_bytes = 0;
     assert_eq!(sha_of(&all_ram, &[]), want, "every expert in the RAM tier");
 
@@ -897,7 +1077,10 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
             .expect("forward");
         assert_eq!(next[0], task.greedy_tokens[1], "{fits} MiB");
         let st = eng.expert_stats().expect("expert_stats");
-        let room = (fits as u64) << 20;
+        // The snapshot slots are made first.
+        let slots = eng.info().n_snapshot_slots as u64;
+        assert_eq!(slots > 0, fits > 0, "{fits} MiB");
+        let room = ((fits as u64) << 20) - slots * SLOT_BYTES;
         let got = st.ram_pinned_bytes + st.ram_pageable_bytes;
         assert!(got <= room, "{fits} MiB: {st:?}");
         assert!(got + LARGEST_EXPERT > room, "{fits} MiB: {st:?}");
@@ -1137,20 +1320,23 @@ fn commit_limited_child() {
     let desc = qwen4exp();
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
-    let planned = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    // Without snapshot slots, whose number would differ between the engine measured and the others.
+    let set = [("snapshot_slots", 0)];
+    let planned = planned_placement(&desc, MAX_SEQ, &set, Some(4 << 30));
     let pl = with_pinned(&planned, 2 << 30);
     let total = planned.ram_expert_bytes + planned.ram_pageable_bytes;
 
     let mut no_tier = pl.clone();
     no_tier.expert_tier.fill(TIER_FILE);
-    let eng = create_with_placement(&desc, MAX_SEQ, &[], &no_tier);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &no_tier);
     let needs = commit::used();
+    let want = greedy(&mut eng, &task.prompt_tokens, 16);
     drop(eng);
     let free = free_vram_after_drop();
     let job = commit::Job::enter();
     job.limit(Some(needs + room));
 
-    let mut eng = match try_create(&desc, MAX_SEQ, &[], &pl) {
+    let mut eng = match try_create(&desc, MAX_SEQ, &set, &pl) {
         Ok(eng) => eng,
         Err(e) => {
             assert!(room < 256 << 20, "create: {e}");
@@ -1158,7 +1344,7 @@ fn commit_limited_child() {
             // The shortage passes: the same process can load the model.
             job.limit(None);
             assert_eq!(vram_missing(free), 0, "MiB of VRAM kept after: {e}");
-            let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+            let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
             assert_eq!(
                 prefill_sha(&mut eng, &task.prompt_tokens),
                 pinned_sha("implement")
@@ -1171,7 +1357,7 @@ fn commit_limited_child() {
         prefill_sha(&mut eng, &task.prompt_tokens),
         pinned_sha("implement")
     );
-    let steps = task.greedy_tokens.windows(2).take(16);
+    let steps = want.windows(2);
     for (pos, next) in (task.prompt_tokens.len()..).zip(steps) {
         let got = eng.forward(&next[..1], pos).expect("forward");
         assert_eq!(got[0], next[1], "at {pos}");
@@ -1248,43 +1434,27 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
         );
     }
 
-    // 3. A read takes longer than the GPU waits (1 s). The step fails and says why, the engine lives on.
+    // 3. A read takes longer than the GPU waits (1 s). The step runs again.
     io.arm_delay(10, 1500);
     let t0 = Instant::now();
-    let err = eng
+    let next = eng
         .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
-        .expect_err("the GPU gives up waiting");
+        .expect("a forward with a slow read");
     let took = t0.elapsed();
     io.disarm();
-    assert_slow_drive(&err);
+    assert!(took > Duration::from_secs(1), "took {took:?}");
     assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert_eq!(next[0], task.greedy_tokens[1]);
     assert_eq!(
         prefill_sha(&mut eng, &task.prompt_tokens),
         want,
-        "after a forward that waited too long"
+        "after a forward that ran again"
     );
-    let next = eng
-        .forward(&[task.greedy_tokens[0]], task.prompt_tokens.len())
-        .expect("forward after recovery");
-    assert_eq!(next[0], task.greedy_tokens[1]);
-}
-
-/// The error of a call whose expert reads took longer than the GPU waits: not a failure of the device,
-/// after which a server would load the model again, from the same slow drive.
-#[cfg(feature = "cuda")]
-fn assert_slow_drive(err: &EngineError) {
-    assert_eq!(err.status, Status::Io, "{err:?}");
-    assert!(
-        err.message.contains("took longer than 1.0 s"),
-        "{}",
-        err.message
-    );
-    assert!(err.message.contains("drive"), "{}", err.message);
 }
 
 /// A prompt whose narrow pass, all of it or the end of a long one, needs experts that come later than
-/// the GPU waits is read again as a whole, without that limit. Its logits are those of any other, and it
-/// is counted once. Nothing else that fails is tried again, nor is a prompt that continues a sequence.
+/// the GPU waits runs that pass again, without the limit. Its logits are those of any other, and it is
+/// counted once. Nothing else that fails is tried again.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
@@ -1296,8 +1466,10 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
     let long = &task.prompt_tokens;
     let short = &long[..12];
     let late = Duration::from_millis(1500);
-    // A wide pass, then one of 5 columns.
-    let set = tunables(&desc, &[("pf_cols", long.len() as i32 - 5)]);
+    // A wide pass, then one of 5 columns. Wide ones leave the CPU alone: what it computes tells a narrow pass that
+    // did not give up.
+    let two_passes = ("pf_cols", long.len() as i32 - 5);
+    let set = tunables(&desc, &[two_passes, ("pf_split", 0)]);
     let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
     pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
     let io = FailingIo::open(&pl.files);
@@ -1328,7 +1500,9 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
             .map(|(b, a)| b.iter().sum::<u64>() - a.iter().sum::<u64>())
             .collect();
         assert_eq!(hits, (8 * 40 * prompt.len()) as u64);
-        assert_eq!(by_layer, vec![8 * prompt.len() as u64; 40]);
+        let (trunk, draft_layer) = by_layer.split_at(TRUNK);
+        assert_eq!(trunk, [8 * prompt.len() as u64; TRUNK]);
+        assert_eq!(draft_layer, [0]);
         (sha, uses, b.cpu_uses - a.cpu_uses)
     };
 
@@ -1354,16 +1528,42 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
         }
     }
 
-    // A prompt that continues a sequence cannot start over: the state it began with is gone.
+    // By default wide passes compute on the CPU as well. They have no limit either.
+    eng.set_tunables(&tunables(&desc, &[two_passes]))
+        .expect("pf_split 1");
+    io.delay_experts(late);
+    let before = eng.expert_stats().unwrap().cpu_uses;
+    assert_eq!(prefill_sha(&mut eng, long), pinned_sha("implement"));
+    assert!(eng.expert_stats().unwrap().cpu_uses > before);
+
+    // So does a prompt that continues a sequence.
     eng.set_tunables(&set).expect("cold caches");
     eng.prefill(&long[..long.len() - 5], 0, &[], false)
         .expect("prefill");
     io.delay_experts(late);
-    let err = eng
-        .prefill(long, long.len() - 5, &[], false)
-        .expect_err("the GPU gives up waiting");
-    assert_slow_drive(&err);
-    assert_eq!(prefill_sha(&mut eng, long), pinned_sha("implement"));
+    let t0 = Instant::now();
+    let got = logits_from(&mut eng, long, long.len() - 5);
+    assert!(t0.elapsed() > Duration::from_secs(1), "no slow read");
+    assert!(got == logits_from(&mut eng, long, 0), "a continued prompt");
+
+    // A snapshot inside a narrow pass that runs again, after a pass whose columns the first try replayed.
+    let (first, all, at) = (12, 24, 17);
+    let want = logits_from(&mut eng, &long[..all], 0);
+    eng.set_tunables(&set).expect("cold caches");
+    eng.prefill(&long[..first], 0, &[], false).expect("prefill");
+    io.delay_experts(late);
+    let before = eng.expert_stats().unwrap().cpu_uses;
+    let snaps = [Snap { pos: at, slot: 0 }];
+    let pf = eng
+        .prefill(&long[..all], first, &snaps, true)
+        .expect("prefill");
+    let on_cpu = eng.expert_stats().unwrap().cpu_uses - before;
+    assert_eq!(on_cpu, 0, "no wait was given up");
+    let bits: Vec<u32> = pf.logits.unwrap().iter().map(|v| v.to_bits()).collect();
+    assert!(bits == want, "with a snapshot");
+    eng.restore(0).expect("restore");
+    let got = logits_from(&mut eng, &long[..all], at);
+    assert!(got == want, "from the snapshot of a pass that ran again");
 
     // A read that fails is not hidden by a second try, which would find the file well again.
     eng.set_tunables(&set).expect("cold caches");
@@ -1445,19 +1645,264 @@ fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
         assert!(want.logits == got.logits, "after read {nth} failed");
     }
 
-    // Reads later than the 1 s that the GPU waits end the call, and nothing is left under way.
+    // The step gives up reads that are later than the 1 s that the GPU waits, which here ends the delay too, and runs
+    // again. It does not wait for them, and leaves none under way.
+    let baseline = greedy(&mut eng, &task.prompt_tokens, 32);
     eng.prefill(&task.prompt_tokens, 0, &[], false)
         .expect("prefill");
     io.delay_experts(Duration::from_secs(20));
-    let err = task.greedy_tokens[..32]
-        .iter()
-        .enumerate()
-        .find_map(|(i, &tok)| eng.forward(&[tok], end + i).err())
-        .expect("the GPU gives up waiting");
-    assert_slow_drive(&err);
+    let t0 = Instant::now();
+    for (i, next) in baseline.windows(2).enumerate() {
+        assert_eq!(
+            eng.forward(&next[..1], end + i).expect("forward"),
+            next[1..]
+        );
+    }
+    let took = t0.elapsed();
+    assert!(took > Duration::from_secs(1), "no slow read: {took:?}");
+    assert!(took < Duration::from_secs(15), "took {took:?}");
     assert_eq!(io.outstanding(), 0);
     let sha = prefill_sha(&mut eng, &task.prompt_tokens);
-    assert_eq!(sha, pinned, "after the GPU gave up");
+    assert_eq!(sha, pinned, "after a step that ran again");
+}
+
+#[cfg(feature = "cuda")]
+const SLOW_STEPS: &str = "TORSION_TEST_SLOW_STEPS";
+
+/// The parts of the first shard that hold the draft layer's experts.
+#[cfg(feature = "cuda")]
+fn draft_experts(files: &[PathBuf]) -> Vec<std::ops::Range<u64>> {
+    let model = torsion_gguf::GgufModel::open(&files[0]).expect("open GGUF model");
+    ["gate", "up", "down"]
+        .map(|part| {
+            let name = format!("blk.{TRUNK}.ffn_{part}_exps.weight");
+            let t = model.tensor(&name).expect("the draft layer's experts");
+            assert_eq!(t.shard, 0);
+            t.file_offset..t.file_offset + t.info.n_bytes().expect("a known type")
+        })
+        .to_vec()
+}
+
+/// Runs `child`, whose steps meet slow reads, in a process of its own: only so can its stderr be read, where
+/// the engine logs. What it logged of each pass that ran again; the child says how many there were.
+#[cfg(feature = "cuda")]
+fn slow_steps_log(child: &str) -> Vec<String> {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture", child])
+        .env(SLOW_STEPS, "1")
+        .output()
+        .expect("run the child");
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    let slow: usize = text
+        .lines()
+        .find_map(|l| l.strip_prefix("child done, slow steps: "))
+        .expect("the child ran")
+        .parse()
+        .unwrap();
+    let log: Vec<String> = text
+        .lines()
+        .filter(|l| l.contains("runs again"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(log.len(), slow, "{text}");
+    for line in &log {
+        println!("{line}");
+        assert!(line.contains("took longer than 1.0 s"), "{line}");
+    }
+    log
+}
+
+/// The number after `before` in `line`, which must be there.
+#[cfg(feature = "cuda")]
+fn number_after(line: &str, before: &str) -> i64 {
+    let at = line
+        .find(before)
+        .unwrap_or_else(|| panic!("no {before:?}: {line}"));
+    let rest = &line[at + before.len()..];
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits]
+        .parse()
+        .unwrap_or_else(|_| panic!("{before:?}: {line}"))
+}
+
+/// A decode step or round that needs experts which come later than the GPU waits is taken back and runs
+/// again: the same tokens and logits as without the delay. The log says what the host was doing.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_steps_survive_slow_reads() {
+    let _g = gpu();
+    for line in &slow_steps_log("slow_steps_child") {
+        assert_eq!(
+            number_after(line, "gave up at layer "),
+            number_after(line, "the host was at layer ")
+        );
+        // It really waited: a look takes a few us.
+        assert!(number_after(line, "the GPU looked ") > 10_000, "{line}");
+        assert!(
+            (900..3000).contains(&number_after(line, "posted ")),
+            "{line}"
+        );
+        assert!(number_after(line, "reads under way: ") > 0, "{line}");
+        assert!(
+            (900..3000).contains(&number_after(line, "the oldest for ")),
+            "{line}"
+        );
+        assert_eq!(number_after(line, "read directly: "), 0, "{line}");
+    }
+}
+
+/// The host may notice that the GPU gave up only once it is done with the layer, for example when the
+/// layer's last read was the slow one. The log still says where it was held up, and for how long.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_the_log_names_the_layer_that_held_the_host_up() {
+    let _g = gpu();
+    for line in &slow_steps_log("slow_last_read_child") {
+        assert_eq!(
+            number_after(line, "gave up at layer "),
+            number_after(line, "the host was at layer "),
+            "{line}"
+        );
+        assert!(
+            (1400..3000).contains(&number_after(line, "posted ")),
+            "{line}"
+        );
+        // Which was a read of its own, not a thread that stood still.
+        assert!(number_after(line, "read directly: ") > 0, "{line}");
+        assert!(
+            (1400..3000).contains(&number_after(line, "directly: 8 in ")),
+            "{line}"
+        );
+    }
+}
+
+/// The child of `qwen4exp_the_log_names_the_layer_that_held_the_host_up`; does nothing by itself.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "run by qwen4exp_the_log_names_the_layer_that_held_the_host_up"]
+fn slow_last_read_child() {
+    if std::env::var_os(SLOW_STEPS).is_none() {
+        return;
+    }
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    // Without a RAM tier, a step reads every expert that is not in VRAM directly, in three parts each, layer by
+    // layer. So short a prompt is a narrow pass, which copies nothing to VRAM here: the caches stay as they are.
+    let prompt = &task.prompt_tokens[..12];
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let set = tunables(&desc, &[("promote_max", 0), ("lookahead", 0)]);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    // The token that the first step chooses, the experts that each of its layers reads, and how often it counts each
+    // expert as used.
+    let mut step = |slow: Option<i64>| -> (i32, Vec<i64>, Vec<u64>) {
+        eng.set_tunables(&set).expect("cold caches");
+        let first = eng.prefill(prompt, 0, &[], false).expect("prefill").first;
+        let a = eng.expert_stats().unwrap();
+        if let Some(nth) = slow {
+            io.arm_delay(nth, 1500);
+        }
+        let next = eng.forward(&[first], prompt.len());
+        io.disarm();
+        let b = eng.expert_stats().unwrap();
+        let reads = b
+            .layer_hits
+            .iter()
+            .zip(&a.layer_hits)
+            .map(|(b, a)| (b[2] - a[2]) as i64);
+        let uses = b.expert_uses.iter().zip(&a.expert_uses).map(|(b, a)| b - a);
+        (next.expect("forward")[0], reads.collect(), uses.collect())
+    };
+    let want = step(None);
+    let reads = &want.1;
+    let layers: Vec<usize> = (0..reads.len()).filter(|&l| reads[l] > 0).collect();
+    // The last part that a layer reads is slow: of the first one that reads, one in the middle, and the last.
+    let slow = [
+        layers[0],
+        layers[layers.len() / 2],
+        layers[layers.len() - 1],
+    ];
+    for l in slow {
+        let nth = 3 * reads[..=l].iter().sum::<i64>();
+        println!("layer {l}: the last of {} experts comes late", reads[l]);
+        // The step that ran again counts the same uses, once.
+        assert!(step(Some(nth)) == want, "layer {l}");
+    }
+    println!("child done, slow steps: {}", slow.len());
+}
+
+/// The child of `qwen4exp_steps_survive_slow_reads`; does nothing by itself.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "run by qwen4exp_steps_survive_slow_reads"]
+fn slow_steps_child() {
+    if std::env::var_os(SLOW_STEPS).is_none() {
+        return;
+    }
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let start = task.prompt_tokens.len();
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let set = tunables(&desc, &[]);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    let mut seq = task.prompt_tokens.clone();
+    let clean = greedy(&mut eng, &task.prompt_tokens, 64);
+    seq.extend_from_slice(&clean);
+    // Steps and rounds by turns, the latter with a wrong draft. Every third one meets a slow drive, after more or fewer
+    // layers: a pass that is given up has replayed the last one's columns into the states of some.
+    eng.set_tunables(&set).expect("cold caches");
+    eng.prefill(&task.prompt_tokens, 0, &[], false)
+        .expect("prefill");
+    let a = eng.expert_stats().unwrap();
+    let (mut p, mut n_slow, mut columns) = (start, 0, 0);
+    for step in 0.. {
+        if p + 4 >= seq.len() {
+            break;
+        }
+        if step % 3 == 2 {
+            io.delay_experts_after(step * 7, Duration::from_millis(1500));
+        }
+        let t0 = Instant::now();
+        if step % 2 == 0 {
+            assert_eq!(eng.forward(&seq[p..=p], p).expect("forward"), [seq[p + 1]]);
+            p += 1;
+            columns += 1;
+        } else {
+            let drafts = [seq[p + 1], seq[p + 2] ^ 1, seq[p + 3]];
+            let out = round(&mut eng, seq[p], &drafts).expect("round");
+            assert_eq!(out.target[..2], seq[p + 1..p + 3], "step {step}");
+            eng.commit(2).expect("commit");
+            p += 2;
+            columns += 4;
+        }
+        n_slow += usize::from(t0.elapsed() > Duration::from_secs(1));
+        if n_slow > 6 {
+            break;
+        }
+    }
+    let b = eng.expert_stats().unwrap();
+    let hits = b.hits.iter().sum::<u64>() - a.hits.iter().sum::<u64>();
+    assert_eq!(hits, 8 * 40 * columns, "every step is counted once");
+    assert!(n_slow >= 4, "only {n_slow} slow steps");
+    assert_eq!(io.outstanding(), 0);
+    let got = logits_from(&mut eng, &seq[..=p], p);
+    let whole = logits_from(&mut eng, &seq[..=p], 0);
+    assert!(got == whole, "other logits after slow steps");
+    println!("child done, slow steps: {n_slow}");
 }
 
 /// How far ahead experts are predicted, and how many, never changes a bit, whether the RAM tier has
@@ -1686,6 +2131,1087 @@ fn logits_from(e: &mut NativeEngine, seq: &[i32], start: usize) -> Vec<u32> {
     let pf = e.prefill(seq, start, &[], true).expect("prefill");
     let logits = pf.logits.expect("logits");
     logits.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Rounds choose the tokens and leave the state that one forward per token does, whatever part of their
+/// drafts is right: at short ranks, where the attention begins to select blocks, and beyond.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_rounds_equal_plain_decoding() {
+    const N: usize = 128;
+    const MORE: usize = 40;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let pl = planned_placement(&desc, 8192, &[], None);
+    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    let vocab = eng.info().vocab as i32;
+    let prompts = all_prompts();
+    let mut draw = 1u64;
+    let mut random = |n: usize| {
+        draw = draw
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (draw >> 33) as usize % n
+    };
+    for rank in [60, 2040, 4000] {
+        let mut seq = prompts[..rank].to_vec();
+        seq.push(eng.prefill(&seq, 0, &[], false).expect("prefill").first);
+        while seq.len() <= rank + N {
+            let next = eng.forward(&seq[seq.len() - 1..], seq.len() - 1);
+            seq.push(next.expect("forward")[0]);
+        }
+        // Then the last token, or a longer piece of text, which prompt passes read.
+        let end = rank + N;
+        let mut text = seq.clone();
+        text.extend_from_slice(&prompts[..MORE]);
+        let plain = logits_from(&mut eng, &seq, end);
+        assert!(plain == logits_from(&mut eng, &seq, 0), "forward at {rank}");
+        let plain_text = logits_from(&mut eng, &text, 0);
+
+        for right in ["all", "none", "some"] {
+            for (goes_on, want) in [(&seq, &plain), (&text, &plain_text)] {
+                eng.prefill(&seq[..rank], 0, &[], false).expect("prefill");
+                let mut p = rank;
+                let mut ks = [0, 1, 2, 5, 11, 15].into_iter().cycle();
+                while p < end {
+                    let k = ks.next().unwrap().min(end - p - 1);
+                    let n_right = match right {
+                        "all" => k,
+                        "none" => 0,
+                        _ => random(k + 1),
+                    };
+                    let mut drafts = seq[p + 1..p + 1 + k].to_vec();
+                    if n_right < k {
+                        drafts[n_right] = (drafts[n_right] + 1 + random(1000) as i32) % vocab;
+                    }
+                    let out = round(&mut eng, seq[p], &drafts).expect("round");
+                    let n = n_right + 1;
+                    let at = format!("rank {rank}, {right} right, {k} drafts at {p}");
+                    assert_eq!((out.k, out.gate_rejected), (k, false), "{at}");
+                    assert_eq!(
+                        (out.draft[0], &out.draft[1..]),
+                        (seq[p], &drafts[..]),
+                        "{at}"
+                    );
+                    assert_eq!(out.target[..n], seq[p + 1..p + 1 + n], "{at}");
+                    eng.commit(n).expect("commit");
+                    p += n;
+                    // Plain steps may come in between.
+                    if p < end && random(4) == 0 {
+                        assert_eq!(
+                            eng.forward(&seq[p..p + 1], p).expect("forward"),
+                            [seq[p + 1]]
+                        );
+                        p += 1;
+                    }
+                }
+                assert!(
+                    logits_from(&mut eng, goes_on, end) == *want,
+                    "rank {rank}, {right} right: other logits after {} more tokens",
+                    goes_on.len() - end
+                );
+            }
+        }
+    }
+}
+
+/// Rounds of the draft layer's drafts, the most there can be, and rounds of all kinds by turns, choose the tokens and
+/// leave the state that one forward per token does. A gate lets the caller's drafts pass exactly if the draft layer's
+/// first one is the same.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_rounds_with_drafts_equal_plain_decoding() {
+    const N: usize = 200;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], None);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let prompts = all_prompts();
+    let (mut drafted, mut accepted, mut passed, mut rejected) = (0, 0, 0, 0);
+    for rank in [70, 1990] {
+        let seq = [
+            &prompts[..rank],
+            &greedy(&mut eng, &prompts[..rank], N + 1)[..],
+        ]
+        .concat();
+        let end = rank + N;
+        let want = logits_from(&mut eng, &seq, 0);
+        for mixed in [false, true] {
+            eng.prefill(&seq[..rank], 0, &[], false).expect("prefill");
+            let (mut p, mut turn) = (rank, 0);
+            while p < end {
+                let room = end - p - 1;
+                let (g, k) = (seq[p], 15.min(room));
+                let kind = if mixed { turn % 7 } else { 0 };
+                turn += 1;
+                let at = format!("rank {rank}, mixed {mixed}, kind {kind} at {p}");
+                // The caller's drafts: the tokens that follow, or others from the third or the first on.
+                let mut theirs = seq[p + 1..=p + room.min(6)].to_vec();
+                match kind {
+                    4 => theirs.iter_mut().skip(2).for_each(|t| *t ^= 1),
+                    5 => theirs.iter_mut().for_each(|t| *t ^= 1),
+                    _ => (),
+                }
+                let out = match kind {
+                    1 => mtp_round(&mut eng, g, 0),
+                    2 => round(&mut eng, g, &theirs),
+                    3..=5 if room > 0 => gated_round(&mut eng, g, &theirs, k.min(4)),
+                    6 => {
+                        assert_eq!(eng.forward(&[g], p).expect("forward"), [seq[p + 1]]);
+                        p += 1;
+                        continue;
+                    }
+                    _ => mtp_round(&mut eng, g, k),
+                }
+                .expect(&at);
+                assert_eq!(out.draft[0], g, "{at}");
+                match kind {
+                    0 => assert_eq!(out.k, k, "{at}"),
+                    1 => assert_eq!(out.k, 0, "{at}"),
+                    3..=5 if out.gate_rejected => {
+                        assert_eq!(out.k, k.min(4), "{at}");
+                        assert_ne!(out.draft[1], theirs[0], "{at}");
+                        rejected += 1;
+                    }
+                    2..=5 if room > 0 => {
+                        assert_eq!(out.draft[1..], theirs, "{at}");
+                        passed += usize::from(kind > 2);
+                    }
+                    _ => (),
+                }
+                assert!(out.first_ms > 0.0 && out.verify_ms > out.first_ms, "{at}");
+                let chained = (kind == 0 || out.gate_rejected) && out.k > 1;
+                assert_eq!(out.chain_ms > 0.1, chained, "{at}: {}", out.chain_ms);
+                let n = right_columns(&out);
+                assert_eq!(out.target[..n], seq[p + 1..=p + n], "{at}");
+                eng.commit(n).expect("commit");
+                p += n;
+                if kind == 0 {
+                    drafted += out.k;
+                    accepted += n - 1;
+                }
+            }
+            assert!(
+                logits_from(&mut eng, &seq, end) == want,
+                "rank {rank}, mixed {mixed}: other logits after {N} tokens"
+            );
+        }
+    }
+    println!("{accepted} of {drafted} drafts right; gates: {passed} passed, {rejected} rejected");
+    assert!(accepted > 100 && passed > 10 && rejected > 10);
+}
+
+/// The next token after `seq`, of which `start` tokens are committed, and the `k` drafts for what follows it. Leaves a
+/// round that is not committed.
+#[cfg(feature = "cuda")]
+fn drafts_from(e: &mut NativeEngine, seq: &[i32], start: usize, k: usize) -> Vec<i32> {
+    let g = e.prefill(seq, start, &[], false).expect("prefill").first;
+    let out = mtp_round(e, g, k).expect("round");
+    assert_eq!(out.k, k);
+    out.draft
+}
+
+/// How many drafts the tests compare. Each depends on all before it.
+#[cfg(feature = "cuda")]
+const DRAFTS: usize = 15;
+
+/// Every pass fills the draft layer's caches: whether a prompt is read in one pass or many, and whether tokens come by
+/// steps, by rounds of which not all columns count, or after a chain of drafts that wrote to the same positions, the
+/// drafts that follow are the same. Attention selects blocks in the longest prompt, by the filled keys.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_every_pass_fills_the_draft_layer() {
+    const AT_LAST: usize = 60; // tokens that come by steps and rounds
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    let lengths = [12, 13, 96, 1100, 2400];
+    let mut want: Vec<Vec<i32>> = Vec::new();
+    let shapes: [&[(&str, i32)]; 3] = [
+        &[],
+        &[("pf_cols", 1024), ("pf_block", 64)],
+        &[("pf_cols", 16)],
+    ];
+    for shape in shapes {
+        let pl = planned_placement(&desc, MAX_SEQ, shape, None);
+        let mut eng = create_with_placement(&desc, MAX_SEQ, shape, &pl);
+        for (i, n) in lengths.into_iter().enumerate() {
+            let got = drafts_from(&mut eng, &text[..n], 0, DRAFTS);
+            match want.get(i) {
+                None => want.push(got),
+                Some(want) => assert_eq!(got, *want, "{shape:?}: a prompt of {n} tokens"),
+            }
+        }
+        for (n, want) in lengths.into_iter().zip(&want).skip(2) {
+            // Drafts are made after the prompt and before some of the tokens, whose entries replace theirs.
+            let start = n - AT_LAST;
+            eng.prefill(&text[..start], 0, &[], false).expect("prefill");
+            let mut p = start;
+            for k in [0, 1, 2, 5, 11, 15].into_iter().cycle() {
+                // Half of the drafts are not the tokens that follow. What counts is up to the caller.
+                let count = k / 2 + 1;
+                if p + count >= n {
+                    break;
+                }
+                let mut drafts = text[p + 1..=p + k].to_vec();
+                drafts[k / 2..].iter_mut().for_each(|t| *t ^= 1);
+                round(&mut eng, text[p], &drafts).expect("round");
+                eng.commit(count).expect("commit");
+                p += count;
+                if p + 2 < n {
+                    eng.forward(&text[p..=p], p).expect("forward");
+                    mtp_round(&mut eng, text[p + 1], 3).expect("round");
+                    eng.commit(1).expect("commit");
+                    p += 2;
+                }
+            }
+            assert!(p > start + 20);
+            let got = drafts_from(&mut eng, &text[..n], p, DRAFTS);
+            assert_eq!(got, *want, "{shape:?}: {n} tokens, the last by rounds");
+        }
+    }
+}
+
+/// Drafts change no bit of the trunk's, whether they count or not. The context is full after the last step.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_steps_after_drafts_equal_steps_without() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let n = task.prompt_tokens.len();
+    let steps = 7;
+    let seq = [&task.prompt_tokens[..], &task.greedy_tokens[..steps]].concat();
+    let pl = planned_placement(&desc, seq.len(), &[], None);
+    let mut eng = create_with_placement(&desc, seq.len(), &[], &pl);
+    let mut want = None;
+    for (drafts, compute) in [(0, 1), (3, 1), (3, 0)] {
+        eng.set_tunables(&tunables(&desc, &[("expert_compute", compute)]))
+            .unwrap();
+        let before = eng.expert_stats().unwrap().layer_hits[TRUNK];
+        eng.prefill(&seq[..n], 0, &[], false).expect("prefill");
+        let mut made = 0;
+        for p in n..seq.len() - 1 {
+            let k = drafts.min(seq.len() - p - 1);
+            let out = mtp_round(&mut eng, seq[p], k).expect("round");
+            assert_eq!((out.k, out.target[0]), (k, seq[p + 1]));
+            eng.commit(1).expect("commit");
+            made += k;
+        }
+        let after = eng.expert_stats().unwrap().layer_hits[TRUNK];
+        let uses: u64 = after.iter().sum::<u64>() - before.iter().sum::<u64>();
+        assert_eq!(uses, made as u64 * 8);
+        let got = logits_from(&mut eng, &seq, seq.len() - 1);
+        match &want {
+            None => want = Some(got),
+            Some(want) => assert!(
+                got == *want,
+                "{drafts} drafts, expert_compute {compute}: other logits"
+            ),
+        }
+    }
+}
+
+/// Where the draft layer's experts are computed changes no draft, nor does how many tokens they are taken from, except
+/// for a draft that is not among them. Their uses of experts are counted like those of any layer.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_drafts_do_not_depend_on_the_experts_place() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let prompt = &task.prompt_tokens;
+    let mut want = None;
+    let mut greedy_want: Option<Vec<i32>> = None;
+    let mut found = [0; 3];
+    for (ram, slots) in [
+        (None, None),
+        (Some(4 << 30), Some(256)),
+        (Some(0), Some(64)),
+    ] {
+        let mut pl = planned_placement(&desc, MAX_SEQ, &[], ram);
+        if let Some(slots) = slots {
+            pl.vram_expert_bytes = slots * LARGEST_EXPERT;
+        }
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+        for (compute, promote_max) in [(1, 64), (1, 0), (0, 64)] {
+            let what =
+                format!("{ram:?}, {slots:?}, expert_compute {compute}, promote_max {promote_max}");
+            let set = [("expert_compute", compute), ("promote_max", promote_max)];
+            eng.set_tunables(&tunables(&desc, &set)).expect(&what);
+            let before = eng.expert_stats().unwrap().layer_hits[TRUNK];
+            let mut got = vec![drafts_from(&mut eng, prompt, 0, DRAFTS)];
+            for (i, &t) in task.greedy_tokens[..4].iter().enumerate() {
+                assert_eq!(got[i][0], t, "{what}");
+                eng.commit(1).expect("commit");
+                let out = mtp_round(&mut eng, task.greedy_tokens[i + 1], DRAFTS);
+                got.push(out.expect("round").draft);
+            }
+            let after = eng.expert_stats().unwrap().layer_hits[TRUNK];
+            let by_tier: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+            let uses = (5 * DRAFTS * 8) as u64;
+            assert_eq!(by_tier.iter().sum::<u64>(), uses, "{what}");
+            found.iter_mut().zip(&by_tier).for_each(|(f, n)| *f += n);
+            match &want {
+                None => want = Some(got),
+                Some(want) => assert_eq!(got, *want, "{what}"),
+            }
+        }
+        // By default they are taken from the first 65,536.
+        let want = &want.as_ref().unwrap()[0];
+        for vocab in [1024, 100_000, 1 << 20] {
+            eng.set_tunables(&tunables(&desc, &[("draft_vocab", vocab)]))
+                .unwrap();
+            let got = drafts_from(&mut eng, prompt, 0, DRAFTS);
+            assert!(got[1..].iter().all(|&t| t < vocab), "draft_vocab {vocab}");
+            if let Some(i) = (1..=DRAFTS).find(|&i| got[i] != want[i]) {
+                let left_out = if vocab < 65536 { want[i] } else { got[i] };
+                assert!(
+                    left_out >= vocab.min(65536),
+                    "draft_vocab {vocab}: {got:?}, {want:?}"
+                );
+            }
+        }
+        eng.set_tunables(&tunables(&desc, &[])).unwrap();
+        assert_eq!(prefill_sha(&mut eng, prompt), pinned_sha("implement"));
+        let g = greedy(&mut eng, prompt, 16);
+        match &greedy_want {
+            None => greedy_want = Some(g),
+            Some(want) => assert_eq!(&g, want, "greedy decode depends on expert place"),
+        }
+    }
+    assert!(found.iter().all(|&n| n > 0), "by tier: {found:?}");
+}
+
+/// The first draft is the token that the trunk chooses next in at least half of the cases, for each prompt. llama.cpp's
+/// is in 50 to 66 %.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_drafts_agree_with_the_next_tokens() {
+    const N: usize = 64;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], None);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let mut shares = Vec::new();
+    for task in load_reference() {
+        let mut seq = task.prompt_tokens.clone();
+        seq.push(eng.prefill(&seq, 0, &[], false).expect("prefill").first);
+        let mut drafts = Vec::new();
+        for _ in 0..N + 3 {
+            let out = mtp_round(&mut eng, *seq.last().unwrap(), 3).expect("round");
+            eng.commit(1).expect("commit");
+            seq.push(out.target[0]);
+            drafts.push([1, 2, 3].map(|d| out.draft[d]));
+        }
+        // drafts[i] follow the token at position n + i.
+        let n = task.prompt_tokens.len();
+        let right = [0, 1, 2].map(|d| {
+            (0..N)
+                .filter(|&i| drafts[i][d] == seq[n + i + 1 + d])
+                .count()
+        });
+        let all = [0, 1, 2].map(|d| {
+            (0..N)
+                .filter(|&i| drafts[i][..=d] == seq[n + i + 1..=n + i + 1 + d])
+                .count()
+        });
+        println!(
+            "{}: drafts 1, 2, 3 right {right:?} of {N}, with all before them {all:?}",
+            task.name
+        );
+        shares.push((task.name, right[0]));
+    }
+    for (name, right) in shares {
+        assert!(
+            2 * right >= N,
+            "{name}: the first draft is right in {right} of {N}"
+        );
+    }
+}
+
+/// After a restore, no entry that the draft layer's caches had beyond the prefix counts: not those of the prompt it
+/// belonged to, of rounds, or of drafts. The residual that the first new entry needs comes from the snapshot.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_drafts_after_a_restore_equal_fresh_ones() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    let pl = planned_placement(&desc, 8192, &[], None);
+    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    // Snapshots inside narrow and wide passes, on and off the ends of the indexer's blocks.
+    for (n, at) in [
+        (12, [1, 7, 8]),
+        (90, [16, 42, 89]),
+        (2400, [1203, 2102, 2399]),
+    ] {
+        let fresh = at.map(|q| {
+            [1, 40].map(|t| drafts_from(&mut eng, &branch(&text, q, TAIL_FROM, t), 0, DRAFTS))
+        });
+        let snaps: Vec<Snap> = at
+            .iter()
+            .enumerate()
+            .map(|(slot, &pos)| Snap { pos, slot })
+            .collect();
+        eng.prefill(&text[..n], 0, &snaps, false).expect("prefill");
+        for (slot, &q) in at.iter().enumerate().rev() {
+            for (t, want) in [1, 40].into_iter().zip(&fresh[slot]) {
+                write_beyond(&mut eng, slot, q, &text[OTHER_FROM..], t == 1);
+                eng.restore(slot).expect("restore");
+                let got = drafts_from(&mut eng, &branch(&text, q, TAIL_FROM, t), q, DRAFTS);
+                assert_eq!(got, *want, "{t} tokens after a snapshot at {q} of {n}");
+            }
+        }
+        // And from a snapshot taken between calls, after a round of which only the first column counts.
+        let q = n + 1;
+        eng.prefill(&text[..n], 0, &[], false).expect("prefill");
+        round(&mut eng, text[n], &text[OTHER_FROM..OTHER_FROM + 5]).expect("round");
+        eng.commit(1).expect("commit");
+        eng.snapshot(3).expect("snapshot");
+        for commit in [true, false] {
+            write_beyond(&mut eng, 3, q, &text[OTHER_FROM..], commit);
+        }
+        eng.restore(3).expect("restore");
+        let got = drafts_from(&mut eng, &branch(&text, q, TAIL_FROM, 1), q, DRAFTS);
+        let want = drafts_from(&mut eng, &branch(&text, q, TAIL_FROM, 1), 0, DRAFTS);
+        assert_eq!(got, want, "after a round at {n}");
+    }
+}
+
+/// A round goes on without drafts whose experts cannot be read, and the next ones are as if none had failed. If it was
+/// the draft of a gate, the caller's stand.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_a_round_goes_on_without_drafts_that_fail() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let (prompt, next) = (&task.prompt_tokens, &task.greedy_tokens);
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
+    pl.vram_expert_bytes = 64 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let set = tunables(&desc, &[]);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    let experts = draft_experts(&pl.files);
+    for compute in [1, 0] {
+        let set = tunables(&desc, &[("expert_compute", compute)]);
+        let mut want = None;
+        for fails in [None, Some(RoundKind::Mtp), Some(RoundKind::LookupGated)] {
+            eng.set_tunables(&set).expect("cold caches");
+            assert_eq!(
+                eng.prefill(prompt, 0, &[], false).expect("prefill").first,
+                next[0]
+            );
+            if fails.is_some() {
+                io.fail_in(&experts);
+            }
+            let out = match fails {
+                Some(RoundKind::LookupGated) => gated_round(&mut eng, next[0], &next[1..3], 3),
+                _ => mtp_round(&mut eng, next[0], 3),
+            };
+            io.fail_in(&[]);
+            let what = format!("expert_compute {compute}, {fails:?}");
+            let out = out.expect(&what);
+            let drafts = match fails {
+                None => 3,
+                Some(RoundKind::LookupGated) => 2,
+                Some(_) => 0,
+            };
+            assert_eq!((out.k, out.gate_rejected), (drafts, false), "{what}");
+            assert_eq!(io.outstanding(), 0);
+            assert_eq!(out.target[0], next[1], "{what}");
+            eng.commit(1).expect("commit");
+            let got = mtp_round(&mut eng, next[1], DRAFTS).expect("round");
+            assert_eq!(got.k, DRAFTS);
+            match &want {
+                None => want = Some(got.draft),
+                Some(want) => assert_eq!(got.draft, *want, "after {what}"),
+            }
+        }
+    }
+}
+
+/// A draft that needs experts which come later than the GPU waits runs again, and is then the same.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_drafts_survive_slow_reads() {
+    let _g = gpu();
+    for line in &slow_steps_log("slow_drafts_child") {
+        assert!(line.contains("; the draft at "), "{line}");
+        for before in ["gave up at layer ", "the host was at layer "] {
+            assert_eq!(number_after(line, before), TRUNK as i64, "{line}");
+        }
+    }
+}
+
+/// The child of `qwen4exp_drafts_survive_slow_reads`; does nothing by itself.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "run by qwen4exp_drafts_survive_slow_reads"]
+fn slow_drafts_child() {
+    if std::env::var_os(SLOW_STEPS).is_none() {
+        return;
+    }
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let n = task.prompt_tokens.len();
+    let seq = [&task.prompt_tokens[..], &task.greedy_tokens[..9]].concat();
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let set = tunables(&desc, &[]);
+    let mut eng = desc
+        .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
+        .expect("create");
+    let experts = draft_experts(&pl.files);
+    let mut read = |slow: bool| {
+        eng.set_tunables(&set).expect("cold caches");
+        let before = eng.expert_stats().unwrap().layer_hits[TRUNK];
+        let (mut got, mut n_slow) = (Vec::new(), 0);
+        for end in n..seq.len() {
+            if slow {
+                io.delay_in(&experts, Duration::from_millis(1500));
+            }
+            let t0 = Instant::now();
+            if end == n {
+                got.push(drafts_from(&mut eng, &seq[..n], 0, 3));
+            } else {
+                eng.commit(1).expect("commit");
+                got.push(mtp_round(&mut eng, seq[end], 3).expect("round").draft);
+            }
+            n_slow += usize::from(t0.elapsed() > Duration::from_secs(1));
+        }
+        let after = eng.expert_stats().unwrap().layer_hits[TRUNK];
+        let uses = after.iter().sum::<u64>() - before.iter().sum::<u64>();
+        assert_eq!(uses, 9 * 3 * 8, "every draft is counted once");
+        (got, n_slow)
+    };
+    let (want, _) = read(false);
+    let (got, n_slow) = read(true);
+    assert!(got == want, "other drafts after slow reads");
+    assert!(n_slow >= 3, "only {n_slow} slow drafts");
+    assert_eq!(io.outstanding(), 0);
+    println!("child done, slow steps: {n_slow}");
+}
+
+/// A file without the draft layer loads, needs less VRAM, gives the same logits and refuses drafts. There is none, so
+/// the header of the first shard is copied and changed, and the copy filled up with nothing: the engine reads the
+/// weights through the host, which has the real one.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_loads_a_file_without_the_draft_layer() {
+    use std::io::{Seek, SeekFrom};
+    let _g = gpu();
+    let desc = qwen4exp();
+    let files = shard_paths();
+    let model = torsion_gguf::GgufModel::open(&files[0]).expect("open GGUF model");
+    let mut header = vec![0; model.header.data_offset as usize];
+    let mut real = std::fs::File::open(&files[0]).expect("open shard 1");
+    std::io::Read::read_exact(&mut real, &mut header).expect("read the header");
+    for (key, from, to) in [
+        ("block_count", 41u32, 40u32),
+        ("nextn_predict_layers", 1, 0),
+    ] {
+        let key = format!("qwen4exp.{key}");
+        let at = header
+            .windows(key.len())
+            .position(|w| w == key.as_bytes())
+            .expect("the key")
+            + key.len()
+            + 4; // the value's type
+        assert_eq!(header[at..at + 4], from.to_le_bytes(), "{key}");
+        header[at..at + 4].copy_from_slice(&to.to_le_bytes());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("trunk-00001-of-00002.gguf");
+    let mut f = std::fs::File::create(&copy).expect("create the copy");
+    #[cfg(windows)]
+    {
+        let done = Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(&copy)
+            .output();
+        assert!(done.expect("fsutil").status.success(), "a sparse file");
+    }
+    f.write_all(&header).expect("write the header");
+    f.seek(SeekFrom::Start(model.shard_sizes[0] - 1)).unwrap();
+    f.write_all(&[0]).expect("the size of the original");
+    drop(f);
+
+    let create = |set: &[(&str, i32)], first: &PathBuf| {
+        let model = torsion_gguf::GgufModel::open(&files[0]).expect("open GGUF model");
+        let layout = torsion_plan::ModelLayout::from_gguf(&model)
+            .unwrap()
+            .unwrap();
+        assert_eq!(layout.n_moe_layers as usize, EXPERT_LAYERS);
+        let mut pl = Placement::new(vec![first.clone(), files[1].clone()]);
+        pl.vram_expert_bytes = 1024 * LARGEST_EXPERT;
+        let io = Arc::new(ShardIo::open(&files).expect("open shards"));
+        let vram = desc
+            .vram_bytes_with(first, MAX_SEQ, &tunables(&desc, set), Some(&pl))
+            .expect("vram_bytes_with");
+        let eng = desc.create_with(first, MAX_SEQ, &tunables(&desc, set), Some(&pl), Some(io));
+        (vram, eng.expect("create"))
+    };
+    let (with, mut eng) = create(&[], &files[0]);
+    assert_eq!(eng.expert_stats().unwrap().layer_hits.len(), EXPERT_LAYERS);
+    drop(eng);
+    let (without, mut eng) = create(&[], &copy);
+    println!("VRAM besides the experts: {with} B with the draft layer, {without} B without");
+    assert!(without + (30 << 20) < with);
+    assert_eq!(eng.info().n_layers, TRUNK);
+    assert_eq!(eng.expert_stats().unwrap().layer_hits.len(), TRUNK);
+    let rf = load_reference_file();
+    let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
+    let (prompt, n) = (&task.prompt_tokens, task.prompt_tokens.len());
+    let next = &task.greedy_tokens;
+    assert_eq!(prefill_sha(&mut eng, prompt), pinned_sha("implement"));
+    assert_eq!(greedy(&mut eng, prompt, 8), next[..8]);
+    eng.prefill(prompt, 0, &[], false).expect("prefill");
+    eng.snapshot(0).expect("snapshot");
+    // Rounds take the caller's drafts and no others.
+    assert!(!eng.info().has_mtp);
+    for r in [
+        mtp_round(&mut eng, next[0], 0),
+        mtp_round(&mut eng, next[0], 1),
+        gated_round(&mut eng, next[0], &next[1..2], 1),
+    ] {
+        assert_eq!(r.unwrap_err().status, Status::Unsupported);
+    }
+    let out = round(&mut eng, next[0], &next[1..4]).expect("round");
+    assert_eq!((out.k, &out.target[..]), (3, &next[1..5]));
+    assert_eq!((out.first_ms, out.chain_ms), (0.0, 0.0));
+    eng.commit(4).expect("commit");
+    assert_eq!(eng.forward(&next[4..5], n + 4).expect("forward"), [next[5]]);
+    eng.restore(0).expect("restore");
+    assert_eq!(eng.forward(&next[..1], n).expect("forward"), next[1..2]);
+}
+
+/// The first q tokens of `text`, then `n` of its tokens from `from` on.
+#[cfg(feature = "cuda")]
+fn branch(text: &[i32], q: usize, from: usize, n: usize) -> Vec<i32> {
+    [&text[..q], &text[from..from + n]].concat()
+}
+
+/// Goes back to `slot`, which holds text[..q], and on from there with other tokens, by a step and rounds of which
+/// some columns count and most do not. The last round is only committed if `commit`, which leaves columns due to the
+/// recurrent state; without, it is as when a client disconnects.
+#[cfg(feature = "cuda")]
+fn write_beyond(e: &mut NativeEngine, slot: usize, q: usize, other: &[i32], commit: bool) {
+    e.restore(slot).expect("restore");
+    e.forward(&other[..1], q).expect("forward");
+    round(e, other[1], &other[2..13]).expect("round");
+    e.commit(3).expect("commit");
+    round(e, other[4], &other[20..22]).expect("round");
+    e.commit(1).expect("commit");
+    round(e, other[5], &other[30..38]).expect("round");
+    if commit {
+        e.commit(2).expect("commit");
+    }
+}
+
+/// Lengths of what is read after a restore: a token, a few, too many for a narrow pass, and enough for two blocks.
+#[cfg(feature = "cuda")]
+const TAILS: [usize; 4] = [1, 7, 40, 300];
+
+/// Where the tokens come from that the snapshot tests put after a restored prefix, and those they write there
+/// first.
+#[cfg(feature = "cuda")]
+const TAIL_FROM: usize = 700;
+#[cfg(feature = "cuda")]
+const OTHER_FROM: usize = 1500;
+
+/// Tokens read after a narrow continuation: enough for attention to leave blocks out, and so to depend on the keys that
+/// the continuation pooled.
+#[cfg(feature = "cuda")]
+const READ_ON: usize = 300;
+
+/// The logits after text[..q] and `t` tokens from TAIL_FROM on, of which the first `start` are committed; if a narrow
+/// pass reads the `t` tokens and attention selects blocks there, also those after READ_ON more.
+#[cfg(feature = "cuda")]
+fn tail_logits(
+    e: &mut NativeEngine,
+    text: &[i32],
+    q: usize,
+    t: usize,
+    start: usize,
+) -> Vec<Vec<u32>> {
+    let mut got = vec![logits_from(e, &branch(text, q, TAIL_FROM, t), start)];
+    if t <= 16 && q > 2050 {
+        let from = if start == 0 { 0 } else { q + t };
+        got.push(logits_from(
+            e,
+            &branch(text, q, TAIL_FROM, t + READ_ON),
+            from,
+        ));
+    }
+    got
+}
+
+/// Which of `tail_logits` are not those wanted: 0 right after the `t` tokens, 1 after READ_ON more.
+#[cfg(feature = "cuda")]
+fn first_wrong(got: &[Vec<u32>], want: &[Vec<u32>]) -> Option<usize> {
+    assert_eq!(got.len(), want.len());
+    got.iter().zip(want).position(|(g, w)| g != w)
+}
+
+/// A snapshot that a prompt takes at any position (of an indexer block, a block of columns or a pass) changes no bit
+/// of the prompt's logits. Once restored, its prefix goes on as if it had just been read, whatever was written after it
+/// in between: that is, the indexer's keys of the open block below it still stand.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_snapshots_inside_a_prompt_equal_fresh_prefills() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    // Blocks of columns end at multiples of 64 or, in the default shape, 16; attention selects blocks from 2,051 on.
+    type Prompts<'a> = &'a [(usize, &'a [usize])];
+    let shapes: [(&[(&str, i32)], Prompts); 3] = [
+        (
+            &[],
+            &[
+                (90, &[1, 40, 41, 42, 43, 89]),
+                (2400, &[1203, 2100, 2101, 2102, 2103, 2399]),
+            ],
+        ),
+        (
+            &[("pf_cols", 1024), ("pf_block", 64)],
+            &[(2120, &[1, 63, 64, 65, 1023, 1024, 1025, 2049])],
+        ),
+        // Narrow passes alone.
+        (
+            &[("pf_cols", 16)],
+            &[(12, &[1, 4, 11]), (60, &[15, 16, 17, 31, 32, 34, 35, 59])],
+        ),
+    ];
+    for (shape, prompts) in shapes {
+        let mut set = shape.to_vec();
+        set.push(("snapshot_slots", 8));
+        let pl = planned_placement(&desc, 8192, &set, None);
+        let mut eng = create_with_placement(&desc, 8192, &set, &pl);
+        assert_eq!(eng.info().n_snapshot_slots, 8);
+        for (n, at) in prompts {
+            let prompt = &text[..*n];
+            let plain = logits_from(&mut eng, prompt, 0);
+            // All of them now: reading a prefix again would write what a restore has to find.
+            let tails = |k: usize| [TAILS[0], TAILS[1 + k % 3]];
+            let mut fresh = Vec::new();
+            for (k, &q) in at.iter().enumerate() {
+                fresh.push(tails(k).map(|t| tail_logits(&mut eng, &text, q, t, 0)));
+            }
+            let snaps: Vec<Snap> = at
+                .iter()
+                .enumerate()
+                .map(|(slot, &pos)| Snap { pos, slot })
+                .collect();
+            let pf = eng.prefill(prompt, 0, &snaps, true).expect("prefill");
+            let bits: Vec<u32> = pf.logits.unwrap().iter().map(|v| v.to_bits()).collect();
+            assert!(bits == plain, "{shape:?}: {n} tokens with snapshots {at:?}");
+            // From the last on: going on from a prefix ends those that are longer.
+            for (k, &q) in at.iter().enumerate().rev() {
+                for (i, (t, want)) in tails(k).into_iter().zip(&fresh[k]).enumerate() {
+                    write_beyond(&mut eng, k, q, &text[OTHER_FROM..], (k + i) % 2 == 0);
+                    eng.restore(k).expect("restore");
+                    let got = tail_logits(&mut eng, &text, q, t, q);
+                    assert_eq!(
+                        first_wrong(&got, want),
+                        None,
+                        "{shape:?}: {t} tokens after a snapshot at {q} of {n}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The same for snapshots taken between calls: after a prompt, a step, and rounds with columns that do not count.
+/// The sequence goes on from a snapshot as without it.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_snapshots_between_calls_equal_fresh_prefills() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let set = [("snapshot_slots", 8)];
+    let pl = planned_placement(&desc, 8192, &set, None);
+    let mut eng = create_with_placement(&desc, 8192, &set, &pl);
+    let text = all_prompts();
+    for start in [57, 2101] {
+        // The columns that count of a call after `start`; the first one is a step, the others are rounds of 6.
+        let steps = [1, 1, 2, 3, 6, 4];
+        let ends: Vec<usize> = steps
+            .iter()
+            .scan(start, |p, n| {
+                *p += n;
+                Some(*p)
+            })
+            .collect();
+        let end = ends[steps.len() - 1];
+        let at: Vec<usize> = std::iter::once(start).chain(ends).collect();
+        let tails = |k: usize| [TAILS[0], TAILS[1 + k % 3]];
+        let mut fresh = Vec::new();
+        for (k, &q) in at.iter().enumerate() {
+            fresh.push(tails(k).map(|t| tail_logits(&mut eng, &text, q, t, 0)));
+        }
+        let plain = logits_from(&mut eng, &text[..end + 1], 0);
+
+        eng.prefill(&text[..start], 0, &[], false).expect("prefill");
+        eng.snapshot(0).expect("snapshot");
+        for (k, n) in steps.into_iter().enumerate() {
+            let p = at[k];
+            if k == 0 {
+                eng.forward(&text[p..p + 1], p).expect("forward");
+            } else {
+                let mut drafts = text[p + 1..p + 6].to_vec();
+                if n < 6 {
+                    drafts[n - 1] += 1;
+                }
+                round(&mut eng, text[p], &drafts).expect("round");
+                assert_eq!(
+                    eng.snapshot(7).unwrap_err().status,
+                    Status::Invalid,
+                    "a pending round"
+                );
+                eng.commit(n).expect("commit");
+            }
+            eng.snapshot(k + 1).expect("snapshot");
+        }
+        assert!(
+            logits_from(&mut eng, &text[..end + 1], end) == plain,
+            "after snapshots from {start} on"
+        );
+        for (k, &q) in at.iter().enumerate().rev() {
+            for (i, (t, want)) in tails(k).into_iter().zip(&fresh[k]).enumerate() {
+                write_beyond(&mut eng, k, q, &text[OTHER_FROM..], (k + i) % 2 == 0);
+                eng.restore(k).expect("restore");
+                let got = tail_logits(&mut eng, &text, q, t, q);
+                assert_eq!(
+                    first_wrong(&got, want),
+                    None,
+                    "{t} tokens after a snapshot at {q}"
+                );
+            }
+        }
+    }
+}
+
+/// `restore` gives back a prefix only as long as the KV cache holds it (engine.h). What snapshot, restore and
+/// prefill refuse leaves the sequence and the slots as they were.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_restore_needs_the_prefix_in_the_kv_cache() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let set = [("snapshot_slots", 3)];
+    let pl = planned_placement(&desc, MAX_SEQ, &set, Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+    assert_eq!(eng.info().n_snapshot_slots, 3);
+    let text = all_prompts();
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    let snap = |pos, slot| Snap { pos, slot };
+    let prompt = &text[..100];
+    let set_up = |eng: &mut NativeEngine| {
+        let snaps = [snap(30, 0), snap(60, 1)];
+        eng.prefill(prompt, 0, &snaps, false).expect("prefill");
+        eng.snapshot(2).expect("snapshot");
+    };
+    let other = branch(&text, 45, TAIL_FROM, 40);
+
+    set_up(&mut eng);
+    // Nothing of this touches the sequence or a slot.
+    for snaps in [
+        &[snap(100, 0)][..],
+        &[snap(120, 0)],
+        &[snap(110, 3)],
+        &[snap(110, 0), snap(110, 1)],
+        &[snap(111, 0), snap(110, 1)],
+    ] {
+        invalid(eng.prefill(&text[..120], 100, snaps, false).map(drop));
+    }
+    invalid(eng.snapshot(3));
+    invalid(eng.restore(3));
+    invalid(eng.drop_slot(3));
+    eng.forward(&text[100..101], 100).expect("forward");
+    // Going back and forth between prefixes of what the KV cache holds.
+    for slot in [0, 2, 1, 2, 0] {
+        eng.restore(slot).expect("restore");
+    }
+    // After a restore only its own end goes on, and not with a round.
+    invalid(round(&mut eng, text[30], &[]).map(drop));
+    invalid(eng.commit(1));
+    invalid(eng.forward(&text[60..61], 60).map(drop));
+    eng.forward(&text[30..31], 30).expect("forward");
+    round(&mut eng, text[31], &[]).expect("round");
+    // That pass began before the end of the longer prefixes, and stopped short of it.
+    invalid(eng.restore(1));
+    invalid(eng.restore(2));
+    eng.restore(0).expect("restore");
+
+    // A pass that begins at 0, with the same tokens as far as a prefix goes. It goes on after a refused restore.
+    let longer = [&other[..], &text[..1]].concat();
+    let want = eng.prefill(&longer, 0, &[], false).expect("prefill").first;
+    set_up(&mut eng);
+    eng.prefill(&other, 0, &[], false).expect("prefill");
+    invalid(eng.restore(1));
+    invalid(eng.restore(2));
+    assert_eq!(
+        eng.forward(&text[..1], other.len()).expect("forward"),
+        [want]
+    );
+    eng.restore(0).expect("restore");
+    // Another text altogether, and then the first one again.
+    eng.prefill(&text[TAIL_FROM..TAIL_FROM + 80], 0, &[], false)
+        .expect("prefill");
+    invalid(eng.restore(0));
+    eng.prefill(&text[..61], 0, &[], false).expect("prefill");
+    invalid(eng.restore(2));
+    eng.restore(1).expect("restore");
+
+    // Drafts that were rejected never count as held, nor does a round that waits for its commit once it was taken back.
+    set_up(&mut eng);
+    eng.restore(0).expect("restore");
+    eng.forward(&text[30..31], 30).expect("forward");
+    round(&mut eng, text[31], &text[32..40]).expect("round");
+    eng.commit(2).expect("commit");
+    invalid(eng.restore(1));
+
+    eng.restore(0).expect("restore");
+    eng.drop_slot(0).expect("drop");
+    invalid(eng.restore(0));
+    // The sequence itself is still there.
+    assert!(
+        logits_from(&mut eng, &text[..50], 30) == logits_from(&mut eng, &text[..50], 0),
+        "after the slot was dropped"
+    );
+
+    // A prompt that fails to start a pass drops nothing; new settings drop all, as for a new engine.
+    set_up(&mut eng);
+    eng.set_tunables(&tunables(&desc, &set))
+        .expect("set_tunables");
+    for slot in 0..3 {
+        invalid(eng.restore(slot));
+    }
+    let e = eng.set_tunables(&tunables(&desc, &[("snapshot_slots", 4)]));
+    assert_eq!(e.unwrap_err().status, Status::Unsupported);
+}
+
+/// A prompt whose read fails, or that is given up, leaves the prefixes before it: they go on as before.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_a_failed_prompt_leaves_the_prefix_it_went_on_from() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let set = [("snapshot_slots", 2)];
+    // Every pass reads experts from the files.
+    let mut pl = planned_placement(&desc, MAX_SEQ, &set, Some(0));
+    pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
+    let io = FailingIo::open(&pl.files);
+    let mut eng = desc
+        .create_with(
+            &pl.files[0],
+            MAX_SEQ,
+            &tunables(&desc, &set),
+            Some(&pl),
+            Some(io.clone()),
+        )
+        .expect("qwen4exp engine creates");
+    let text = all_prompts();
+    let q = 42;
+    for t in [12, 60] {
+        let go_on = branch(&text, q, TAIL_FROM, t);
+        let want = logits_from(&mut eng, &go_on, 0);
+        // Slot 1 holds a prefix that the KV cache keeps, until the prompt that fails asks for the slot.
+        let snaps = [(q - 10, 1), (q, 0)].map(|(pos, slot)| Snap { pos, slot });
+        eng.prefill(&text[..90], 0, &snaps, false).expect("prefill");
+        eng.restore(1).expect("restore");
+        eng.restore(0).expect("restore");
+        io.arm(20);
+        let snaps = [Snap {
+            pos: q + 3,
+            slot: 1,
+        }];
+        let e = eng.prefill(&go_on, q, &snaps, false).unwrap_err();
+        io.disarm();
+        assert_eq!(e.status, Status::Io, "{e}");
+        assert_eq!(eng.snapshot(1).unwrap_err().status, Status::Invalid);
+        assert_eq!(eng.restore(1).unwrap_err().status, Status::Invalid);
+        eng.restore(0).expect("restore");
+        assert!(
+            logits_from(&mut eng, &go_on, q) == want,
+            "{t} tokens after a failure"
+        );
+    }
+}
+
+/// With too little RAM an engine makes fewer slots than it was asked for, and says how many. Without any, it has no
+/// snapshots.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_makes_as_many_slots_as_fit() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    const MARGIN_MIB: i32 = 1000;
+    // What the planner counts for a slot must hold one.
+    let slot_mib = (torsion_plan::SNAPSHOT_SLOT_BYTES >> 20) as i32;
+    // MiB beside the margin (0 = as many as there are), slots asked for, slots.
+    for (fits, asked, slots) in [
+        (3 * slot_mib, 8, 3),
+        (slot_mib / 2, 8, 0),
+        (0, 0, 0),
+        (0, 16, 16),
+    ] {
+        let mut set = vec![("snapshot_slots", asked), ("ram_margin_mib", MARGIN_MIB)];
+        if fits > 0 {
+            set.push(("ram_available_mib", MARGIN_MIB + fits));
+        }
+        let pl = planned_placement(&desc, MAX_SEQ, &set, Some(2 << 30));
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+        let what = format!("{asked} slots in {fits} MiB");
+        assert_eq!(eng.info().n_snapshot_slots, slots, "{what}");
+        eng.prefill(&text[..40], 0, &[], false).expect("prefill");
+        if slots == 0 {
+            for r in [eng.snapshot(0), eng.restore(0), eng.drop_slot(0)] {
+                assert_eq!(r.unwrap_err().status, Status::Unsupported, "{what}");
+            }
+            let snaps = [Snap { pos: 20, slot: 0 }];
+            let e = eng.prefill(&text[..40], 0, &snaps, false).unwrap_err();
+            assert_eq!(e.status, Status::Invalid, "{what}");
+            continue;
+        }
+        let want = logits_from(&mut eng, &text[..50], 40);
+        eng.prefill(&text[..40], 0, &[], false).expect("prefill");
+        eng.snapshot(slots - 1).expect("snapshot");
+        assert_eq!(
+            eng.snapshot(slots).unwrap_err().status,
+            Status::Invalid,
+            "{what}"
+        );
+        eng.forward(&text[..1], 40).expect("forward");
+        eng.restore(slots - 1).expect("restore");
+        assert!(logits_from(&mut eng, &text[..50], 40) == want, "{what}");
+    }
 }
 
 /// What an engine computes along a fixed token sequence: 32 decode steps, passes of 3 and of 16
@@ -1999,26 +3525,52 @@ fn qwen4exp_set_tunables_forgets_what_ran_before() {
     let rf = load_reference_file();
     let task = |name: &str| rf.tasks.iter().find(|t| t.name == name).unwrap();
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
-    // Without background copies and predictions, nothing depends on timing.
-    let set = [("promote_max", 0), ("lookahead", 0)];
-    let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
-    let traffic = |eng: &mut NativeEngine, name: &str| {
-        let a = eng.expert_stats().unwrap();
-        decode_trace(eng, task(name));
-        let b = eng.expert_stats().unwrap();
-        let hits: Vec<u64> = (0..3).map(|t| b.hits[t] - a.hits[t]).collect();
-        (hits, b.direct_reads - a.direct_reads)
-    };
-    let first = traffic(&mut eng, "implement");
-    let again = traffic(&mut eng, "implement");
-    assert_ne!(first, again, "the RAM tier has learned the prompt");
-    traffic(&mut eng, "refactor");
-    let read = eng.expert_stats().unwrap().bytes_in;
-    eng.set_tunables(&tunables(&desc, &set)).unwrap();
-    assert_eq!(eng.expert_stats().unwrap().bytes_in, read);
-    let e = eng.forward(&[1], 1).expect_err("no sequence is left");
-    assert_eq!(e.status, Status::Invalid, "{e}");
-    assert_eq!(traffic(&mut eng, "implement"), first);
+    // Without background copies and predictions, nothing in narrow passes depends on timing. Wide ones split the
+    // experts by measured times: fresh engines differ by 0.2% of all uses, and reading the prompt again by 35%. So
+    // the wide case only tells that the caches were reset; `.._forgets_what_prompts_taught` is about the rest.
+    let narrow = ("pf_cols", 16);
+    for (what, setting, exact) in [
+        ("narrow, copied", [narrow, ("expert_compute", 0)], true),
+        ("narrow", [narrow, ("expert_compute", 1)], true),
+        ("wide", [("pf_split", 1), ("expert_compute", 1)], false),
+    ] {
+        let set = [&[("promote_max", 0), ("lookahead", 0)], &setting[..]].concat();
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+        let traffic = |eng: &mut NativeEngine, name: &str| {
+            let a = eng.expert_stats().unwrap();
+            decode_trace(eng, task(name));
+            let b = eng.expert_stats().unwrap();
+            let hits: Vec<u64> = (0..3).map(|t| b.hits[t] - a.hits[t]).collect();
+            (hits, b.direct_reads - a.direct_reads)
+        };
+        let same = |a: &(Vec<u64>, u64), b: &(Vec<u64>, u64)| {
+            let uses: u64 = a.0.iter().sum();
+            let near =
+                a.0.iter()
+                    .zip(&b.0)
+                    .all(|(a, b)| a.abs_diff(*b) <= uses / 100)
+                    && a.1.abs_diff(b.1) <= uses / 100;
+            if exact { a == b } else { near }
+        };
+        let first = traffic(&mut eng, "implement");
+        let again = traffic(&mut eng, "implement");
+        assert!(
+            !same(&first, &again),
+            "{what}: the caches have learned the prompt"
+        );
+        traffic(&mut eng, "refactor");
+        let read = eng.expert_stats().unwrap().bytes_in;
+        eng.set_tunables(&tunables(&desc, &set)).unwrap();
+        assert_eq!(eng.expert_stats().unwrap().bytes_in, read);
+        let e = eng.forward(&[1], 1).expect_err("no sequence is left");
+        assert_eq!(e.status, Status::Invalid, "{e}");
+        let reset = traffic(&mut eng, "implement");
+        eprintln!("{what}: {first:?} first, {again:?} again, {reset:?} after set_tunables");
+        assert!(
+            same(&first, &reset),
+            "{what}: {first:?} first, {reset:?} after"
+        );
+    }
 }
 
 /// If the experts of the RAM or the VRAM tier cannot be read again, `set_tunables` fails with no read left
@@ -2078,9 +3630,12 @@ fn qwen4exp_counts_the_passes_that_use_an_expert() {
     assert!(task.prompt_tokens.len() > 16, "the prompt is a wide pass");
     eng.prefill(&task.prompt_tokens, 0, &[], false).unwrap();
     let wide = eng.expert_stats().unwrap();
-    assert_eq!((wide.n_experts, wide.expert_uses.len()), (256, 40 * 256));
+    assert_eq!(
+        (wide.n_experts, wide.expert_uses.len()),
+        (256, EXPERT_LAYERS * 256)
+    );
     assert!(wide.expert_uses.iter().all(|u| *u <= 1), "one pass");
-    for layer in wide.expert_uses.chunks(256) {
+    for layer in wide.expert_uses.chunks(256).take(TRUNK) {
         assert!(layer.iter().sum::<u64>() > 8, "many columns, many experts");
     }
     for (i, tok) in task.greedy_tokens[..5].iter().enumerate() {
@@ -2090,6 +3645,7 @@ fn qwen4exp_counts_the_passes_that_use_an_expert() {
     for (l, (a, b)) in after
         .chunks(256)
         .zip(wide.expert_uses.chunks(256))
+        .take(TRUNK)
         .enumerate()
     {
         let new = a.iter().sum::<u64>() - b.iter().sum::<u64>();
@@ -2246,6 +3802,7 @@ fn qwen4exp_expert_stats_add_up() {
     let pl = planned_placement(&desc, MAX_SEQ, &[], Some(2 << 30));
     let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
     let pf = eng.prefill(prompt, 0, &[], false).expect("prefill");
+    let after_prompt = eng.expert_stats().expect("expert_stats");
     let next = eng.forward(&[pf.first], prompt.len()).expect("forward 1");
     let _ = eng
         .forward(&[next[0]], prompt.len() + 1)
@@ -2256,8 +3813,9 @@ fn qwen4exp_expert_stats_add_up() {
     let stats = eng.expert_stats().expect("expert_stats");
     let got_total: u64 = stats.hits.iter().sum();
     assert_eq!(got_total, want_total, "stats={stats:?}");
-    assert_eq!(stats.layer_hits.len(), 40);
-    for (l, lh) in stats.layer_hits.iter().enumerate() {
+    assert_eq!(stats.layer_hits.len(), EXPERT_LAYERS);
+    assert_eq!(stats.layer_hits[TRUNK], [0; 3], "no drafts were made");
+    for (l, lh) in stats.layer_hits.iter().take(TRUNK).enumerate() {
         assert_eq!(
             lh.iter().sum::<u64>(),
             8 * cols,
@@ -2275,9 +3833,16 @@ fn qwen4exp_expert_stats_add_up() {
     assert!(stats.hits[2] > 0, "expected FILE tier hits: {stats:?}");
     assert!(stats.bytes_in[1] > 0 && stats.bytes_in[2] > 0);
     assert!(stats.stall_ms > 0.0);
-    // The two decode steps computed their misses on the CPU, the prompt's were copied.
-    assert!(stats.cpu_uses > 0 && stats.cpu_ms > 0.0, "{stats:?}");
-    assert!(stats.cpu_uses <= 2 * 8 * 40, "{stats:?}");
+    // The prompt copied some of its misses and computed others on the CPU, the two decode steps computed theirs.
+    let on_cpu = after_prompt.cpu_uses;
+    assert!(on_cpu > 0 && on_cpu < 8 * 40 * prompt.len() as u64);
+    assert!(after_prompt.bytes_in[1] > 0, "{after_prompt:?}");
+    let decoding = stats.cpu_uses - on_cpu;
+    assert!(
+        decoding > 0 && stats.cpu_ms > after_prompt.cpu_ms,
+        "{stats:?}"
+    );
+    assert!(decoding <= 2 * 8 * 40, "{stats:?}");
     assert!(stats.promoted <= 2 * 64, "{stats:?}");
 }
 
@@ -2292,9 +3857,9 @@ fn qwen4exp_tiny_ram_budget_fails_cleanly() {
 
     // 1. Placement marks experts for RAM but ram_expert_bytes is tiny (1 MiB): must return OOM naming sizes.
     let mut pl = Placement::new(files.clone());
-    pl.n_moe_layers = 40;
+    pl.n_moe_layers = EXPERT_LAYERS;
     pl.n_experts = 256;
-    pl.expert_tier = vec![TIER_RAM; 40 * 256];
+    pl.expert_tier = vec![TIER_RAM; EXPERT_LAYERS * 256];
     pl.ram_expert_bytes = 1 << 20;
     let err = desc
         .create_with(
@@ -2411,6 +3976,225 @@ fn qwen4exp_long_prefill_is_chunk_independent() {
             sha, &shas[0].1,
             "write tests prefill logits at pf_cols={pf_cols} differ from pf_cols={}",
             shas[0].0
+        );
+    }
+}
+
+/// SHA-256 of the prefill logits of the first n tokens of all reference prompts, one after the other, as
+/// the engine gave them when a prompt was read in passes that copied every missing expert.
+#[cfg(feature = "cuda")]
+const PROMPT_SHAS: [(usize, &str); 4] = [
+    (
+        17,
+        "dacf4b094038d8f63dd2f57bba0b3f5b5783b0d41761cce745d2fcb443d63100",
+    ),
+    (
+        96,
+        "a45bc536beaaa3e16403b6b242a855f48bde52394b50b89224f9d08c421664a0",
+    ),
+    (
+        1000,
+        "27d845e2ae0d6385680451c690f47de2f5a4db579395b386ef8c8dcd4a44ba6a",
+    ),
+    (
+        5000,
+        "f04d069e71331db414bdda5d336135e5c90c50e9e66687023e560eac67c86f58",
+    ),
+];
+
+#[cfg(feature = "cuda")]
+fn all_prompts() -> Vec<i32> {
+    load_reference()
+        .into_iter()
+        .flat_map(|t| t.prompt_tokens)
+        .collect()
+}
+
+/// How a prompt is cut into passes and blocks, and where its experts are computed, changes no bit.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prompt_passes_do_not_depend_on_their_shape() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    for (pf_cols, pf_block) in [(64, 64), (1024, 64), (1024, 1024), (4096, 64), (4096, 1024)] {
+        let shape = [("pf_cols", pf_cols), ("pf_block", pf_block)];
+        let pl = planned_placement(&desc, 8192, &shape, None);
+        let mut eng = create_with_placement(&desc, 8192, &shape, &pl);
+        for pf_split in [1, 0, 2] {
+            let mut set = shape.to_vec();
+            set.push(("pf_split", pf_split));
+            eng.set_tunables(&tunables(&desc, &set)).expect("pf_split");
+            for (n, want) in PROMPT_SHAS {
+                // 79 passes of 64 columns that copy, or compute on the CPU, every expert take minutes.
+                if pf_cols == 64 && pf_split != 1 && n > 96 {
+                    continue;
+                }
+                let before = eng.expert_stats().expect("stats").cpu_uses;
+                assert_eq!(
+                    prefill_sha(&mut eng, &tokens[..n]),
+                    want,
+                    "{n} tokens at pf_cols {pf_cols}, pf_block {pf_block}, pf_split {pf_split}"
+                );
+                let on_cpu = eng.expert_stats().expect("stats").cpu_uses - before;
+                match pf_split {
+                    // The last pass of 1000 and 5000 tokens in passes of 64 or 1024 may be a narrow one.
+                    0 if n <= 96 => assert_eq!(on_cpu, 0, "{n} tokens"),
+                    2 => assert!(on_cpu > 0, "{n} tokens"),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// A VRAM cache with room for a fraction of a layer: blocks take slots from each other, and the CPU computes
+/// more than one buffer of outputs holds.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prompt_passes_make_do_with_few_slots() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let mut pl = planned_placement(&desc, 8192, &[], None);
+    pl.vram_expert_bytes = 48 * LARGEST_EXPERT;
+    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    for pf_split in [1, 0] {
+        eng.set_tunables(&tunables(&desc, &[("pf_split", pf_split)]))
+            .expect("pf_split");
+        for (n, want) in PROMPT_SHAS {
+            assert_eq!(
+                prefill_sha(&mut eng, &tokens[..n]),
+                want,
+                "{n} tokens at pf_split {pf_split}"
+            );
+        }
+    }
+}
+
+/// `pl` with a VRAM cache of just the first `each` experts of the first `layers` layers.
+#[cfg(feature = "cuda")]
+fn with_vram_experts(pl: &Placement, layers: usize, each: usize) -> Placement {
+    let mut p = pl.clone();
+    p.vram_expert_bytes = (layers * each) as u64 * LARGEST_EXPERT;
+    for of_layer in p.expert_tier.chunks_mut(256).take(layers) {
+        of_layer[..each].fill(TIER_VRAM);
+    }
+    p
+}
+
+/// A copy made before the last block of a layer has chosen its experts may push out one that this block then
+/// chooses. It counts like any other: which experts a pass uses depends on the tokens alone.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prompt_passes_count_experts_pushed_out_early() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let pl = with_vram_experts(&planned_placement(&desc, 8192, &[], None), 4, 75);
+    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    let mut read = |pf_split: i32, prompt: &[i32]| {
+        eng.set_tunables(&tunables(&desc, &[("pf_split", pf_split)]))
+            .expect("pf_split");
+        let a = eng.expert_stats().expect("stats");
+        let sha = prefill_sha(&mut eng, prompt);
+        let b = eng.expert_stats().expect("stats");
+        let hits: u64 = b.hits.iter().sum::<u64>() - a.hits.iter().sum::<u64>();
+        assert_eq!(hits, (8 * 40 * prompt.len()) as u64);
+        let uses: Vec<u64> = b
+            .expert_uses
+            .iter()
+            .zip(&a.expert_uses)
+            .map(|(b, a)| b - a)
+            .collect();
+        (sha, uses)
+    };
+    for prompt in [&tokens[..600], &tokens[1000..1800], &tokens[2000..3000]] {
+        // Nothing is copied early if the CPU computes all that is missing.
+        let (sha, want) = read(2, prompt);
+        assert!(want.iter().all(|&n| n <= 1), "one pass");
+        for pf_split in [0, 1] {
+            let (got_sha, got) = read(pf_split, prompt);
+            assert_eq!(got_sha, sha);
+            let uncounted = want.iter().zip(&got).filter(|(w, g)| w != g).count();
+            assert_eq!(
+                uncounted,
+                0,
+                "{} tokens at pf_split {pf_split}",
+                prompt.len()
+            );
+        }
+    }
+}
+
+/// What wide passes have learned about the experts is forgotten by `set_tunables`. Here nothing depends on timing: a
+/// prompt of one block, no CPU, and no RAM tier, whose reads end in any order. What is learned decides which of the
+/// experts that the VRAM cache begins with are given up first. The measured speeds are forgotten as well, but no
+/// test tells: they only move the split between the CPU and the GPU, as timing does by itself.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_set_tunables_forgets_what_prompts_taught() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let set = [("pf_split", 0), ("promote_max", 0), ("lookahead", 0)];
+    let pl = with_vram_experts(&planned_placement(&desc, MAX_SEQ, &set, Some(0)), 40, 15);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+    let mut layer_hits = |prompt: &[i32]| {
+        let a = eng.expert_stats().expect("stats").layer_hits;
+        eng.prefill(prompt, 0, &[], false).expect("prefill");
+        let b = eng.expert_stats().expect("stats").layer_hits;
+        eng.set_tunables(&tunables(&desc, &set)).expect("reset");
+        let of = |b: &[u64; 3], a: &[u64; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        b.iter().zip(&a).map(|(b, a)| of(b, a)).collect::<Vec<_>>()
+    };
+    let first = layer_hits(&tokens[..200]);
+    assert!(
+        first.iter().any(|h| h[0] > 0),
+        "no expert was found in VRAM"
+    );
+    layer_hits(&tokens[3000..3200]);
+    assert_eq!(layer_hits(&tokens[..200]), first);
+}
+
+/// Reading a prompt leaves the VRAM cache as useful to decoding as it was: 16 tokens find as many experts in
+/// VRAM right after the whole prompt was read once more as they do without that.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_prompt_passes_keep_the_vram_cache() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let pl = planned_placement(&desc, 8192, &[], None);
+    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    for n in [96, 1000, 5000] {
+        let decoded = greedy(&mut eng, &tokens[..n], 48);
+        // From here on 32 tokens of decoding have shaped the cache.
+        let (shaping, next) = decoded.split_at(32);
+        let seq = [&tokens[..n], shaping].concat();
+        let hits = |eng: &mut NativeEngine| {
+            let before = eng.expert_stats().expect("stats").hits[0];
+            for (i, &t) in next.iter().enumerate() {
+                eng.forward(&[t], seq.len() + i).expect("forward");
+            }
+            eng.expert_stats().expect("stats").hits[0] - before
+        };
+        greedy(&mut eng, &tokens[..n], 33);
+        let without = hits(&mut eng);
+        greedy(&mut eng, &tokens[..n], 33);
+        eng.prefill(&seq, 0, &[], false).expect("prefill");
+        let with = hits(&mut eng);
+        assert!(
+            with >= without && without > 0,
+            "{n} tokens: {with} experts found in VRAM after the prompt was read again, {without} without"
+        );
+        println!(
+            "{n} tokens: {with} experts found in VRAM after the prompt was read again, {without} without"
         );
     }
 }
@@ -2747,5 +4531,557 @@ fn qwen4exp_logits_match_reference() {
             .as_deref()
             .expect("prefill_logits_sha256 pinned in bench/data/qwen4_35b_reference.json");
         assert_eq!(got, want, "{} prefill_logits_sha256 mismatch", t.name);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_sampling_with_drafts_equals_plain_for_a_seed() {
+    use torsion_sys::engine::Sampling;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let prompt = &rf.tasks[0].prompt_tokens[..64];
+    let pl = planned_placement(&desc, 2048, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, 2048, &[], &pl);
+
+    let greedy_first = eng.prefill(prompt, 0, &[], false).unwrap().first;
+    let s = Sampling {
+        temperature: 0.9,
+        top_p: 0.9,
+        top_k: 40,
+        seed: 20261227,
+    };
+
+    // Plain 1-column forward under the seed (20 tokens).
+    const N: usize = 20;
+    eng.set_sampling(Some(s)).unwrap();
+    let mut plain = Vec::with_capacity(N);
+    plain.push(eng.prefill(prompt, 0, &[], false).unwrap().first);
+    let mut pos = prompt.len();
+    while plain.len() < N {
+        let last = *plain.last().unwrap();
+        plain.push(eng.forward(&[last], pos).unwrap()[0]);
+        pos += 1;
+    }
+
+    // Speculative rounds with MTP drafts under the same seed must produce identical tokens.
+    let mut spec = Vec::with_capacity(N);
+    let mut g = eng.prefill(prompt, 0, &[], false).unwrap().first;
+    spec.push(g);
+    let mut total_drafted = 0usize;
+    while spec.len() < N {
+        let rem = N - spec.len();
+        let k_mtp = rem.min(3);
+        let out = eng
+            .round(&RoundIn {
+                g,
+                kind: RoundKind::Mtp,
+                k: 0,
+                k_mtp,
+                lookup: Vec::new(),
+            })
+            .unwrap();
+        total_drafted += out.k;
+        let mut n = 1;
+        while n <= out.k && out.draft[n] == out.target[n - 1] {
+            n += 1;
+        }
+        eng.commit(n).unwrap();
+        let take = n.min(N - spec.len());
+        spec.extend_from_slice(&out.target[..take]);
+        g = out.target[n - 1];
+    }
+    assert_eq!(spec, plain, "speculative sampled tokens must match plain");
+    assert!(total_drafted > 0);
+
+    // Edge cases: temperature 0, top_p 0, top_k 1 match greedy; huge temp produces valid token.
+    for edge in [
+        Sampling {
+            temperature: 0.0,
+            ..s
+        },
+        Sampling { top_p: 0.0, ..s },
+        Sampling { top_k: 1, ..s },
+    ] {
+        eng.set_sampling(Some(edge)).unwrap();
+        assert_eq!(
+            eng.prefill(prompt, 0, &[], false).unwrap().first,
+            greedy_first,
+            "edge={edge:?}"
+        );
+    }
+    eng.set_sampling(Some(Sampling {
+        temperature: 1e30,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 7,
+    }))
+    .unwrap();
+    let huge_tok = eng.prefill(prompt, 0, &[], false).unwrap().first;
+    assert!(huge_tok >= 0 && (huge_tok as usize) < eng.info().vocab);
+    eng.set_sampling(None).unwrap();
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_kv_modes_are_chunk_round_and_restore_invariant() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let prompt = &rf.tasks[0].prompt_tokens[..64];
+
+    // Engine VRAM (with 0 expert cache) must strictly shrink from fp16 (0) -> kv8 (1) -> k8v4 (2).
+    let files = shard_paths();
+    let mut base = Placement::new(files.clone());
+    base.n_moe_layers = EXPERT_LAYERS;
+    base.n_experts = 256;
+    let vram_of = |mode: i32| {
+        let t = tunables(&desc, &[("kv_mode", mode)]);
+        desc.vram_bytes_with(&files[0], 32768, &t, Some(&base))
+            .expect("vram_bytes")
+    };
+    let (v0, v1, v2) = (vram_of(0), vram_of(1), vram_of(2));
+    println!(
+        "kv_mode VRAM at ctx=32768 (MiB): fp16={} kv8={} k8v4={}",
+        v0 >> 20,
+        v1 >> 20,
+        v2 >> 20
+    );
+    assert!(
+        v0 > v1 && v1 > v2,
+        "expected fp16 ({v0}) > kv8 ({v1}) > k8v4 ({v2})"
+    );
+
+    for (mode, name) in [(0, "fp16"), (1, "kv8"), (2, "k8v4")] {
+        // 1. Chunk independence: pf_cols=8192 vs pf_cols=17 must produce bit-identical logits.
+        let (wide_sha, wide_first, wide_toks) = {
+            let pl = planned_placement(&desc, 2048, &[("kv_mode", mode)], Some(4 << 30));
+            let mut eng = create_with_placement(&desc, 2048, &[("kv_mode", mode)], &pl);
+            let p = eng.prefill(prompt, 0, &[], true).unwrap();
+            let sha = sha_logits(p.logits.as_ref().unwrap());
+            // Plain 1-column forward over 16 tokens.
+            let mut plain = vec![p.first];
+            let mut pos = prompt.len();
+            while plain.len() < 16 {
+                let last = *plain.last().unwrap();
+                plain.push(eng.forward(&[last], pos).unwrap()[0]);
+                pos += 1;
+            }
+            // Changing kv_mode at runtime must be refused as unsupported (create-only).
+            let other = tunables(&desc, &[("kv_mode", (mode + 1) % 3)]);
+            let err = eng
+                .set_tunables(&other)
+                .expect_err("kv_mode must be create-only");
+            assert_eq!(err.status, Status::Unsupported, "kv_mode={name}: {err}");
+
+            // Speculative rounds (MTP) must equal plain decoding token for token.
+            let mut spec = Vec::with_capacity(16);
+            let mut g = eng.prefill(prompt, 0, &[], false).unwrap().first;
+            spec.push(g);
+            while spec.len() < 16 {
+                let rem = 16 - spec.len();
+                let out = eng
+                    .round(&RoundIn {
+                        g,
+                        kind: RoundKind::Mtp,
+                        k: 0,
+                        k_mtp: rem.min(3),
+                        lookup: Vec::new(),
+                    })
+                    .unwrap();
+                let mut n = 1;
+                while n <= out.k && out.draft[n] == out.target[n - 1] {
+                    n += 1;
+                }
+                eng.commit(n).unwrap();
+                let take = n.min(16 - spec.len());
+                spec.extend_from_slice(&out.target[..take]);
+                g = out.target[n - 1];
+            }
+            assert_eq!(spec, plain, "kv_mode={name}: speculative != plain");
+
+            // Restored == fresh bitwise across every snap % 4 offset (17, 18, 19, 20), even after
+            // continuing 40+ tokens past the snapshot (wrapping the 32-entry raw indexer key ring!).
+            let snaps = [
+                Snap { pos: 17, slot: 0 },
+                Snap { pos: 18, slot: 1 },
+                Snap { pos: 19, slot: 2 },
+                Snap { pos: 20, slot: 3 },
+            ];
+            let fresh_p = eng.prefill(prompt, 0, &snaps, true).unwrap();
+            assert_eq!(sha_logits(fresh_p.logits.as_ref().unwrap()), sha);
+            for sn in snaps {
+                eng.restore(sn.slot).unwrap();
+                let restored = eng.prefill(prompt, sn.pos, &[], true).unwrap();
+                assert_eq!(
+                    restored.first, fresh_p.first,
+                    "kv_mode={name} restore pos={}",
+                    sn.pos
+                );
+                assert_eq!(
+                    sha_logits(restored.logits.as_ref().unwrap()),
+                    sha,
+                    "kv_mode={name} restore logits pos={}",
+                    sn.pos
+                );
+            }
+            (sha, p.first, plain)
+        };
+
+        // Chunked prefill (pf_cols = 17) equals wide prefill bitwise.
+        {
+            let pl = planned_placement(
+                &desc,
+                2048,
+                &[("kv_mode", mode), ("pf_cols", 17)],
+                Some(4 << 30),
+            );
+            let mut eng =
+                create_with_placement(&desc, 2048, &[("kv_mode", mode), ("pf_cols", 17)], &pl);
+            let p = eng.prefill(prompt, 0, &[], true).unwrap();
+            assert_eq!(p.first, wide_first, "kv_mode={name}: pf_cols=17 first");
+            assert_eq!(
+                sha_logits(p.logits.as_ref().unwrap()),
+                wide_sha,
+                "kv_mode={name}: pf_cols=17 logits"
+            );
+            let mut plain = vec![p.first];
+            let mut pos = prompt.len();
+            while plain.len() < 16 {
+                let last = *plain.last().unwrap();
+                plain.push(eng.forward(&[last], pos).unwrap()[0]);
+                pos += 1;
+            }
+            assert_eq!(plain, wide_toks, "kv_mode={name}: pf_cols=17 decode");
+        }
+        println!("kv_mode={name} OK (sha={wide_sha})");
+    }
+
+    // 2. Sparse attention (> kSparseFirstRank = 2051): kv8 and k8v4 must be chunk- and round-invariant
+    //    across the dense -> sparse transition.
+    let long_prompt: Vec<i32> = rf.tasks[0]
+        .prompt_tokens
+        .iter()
+        .copied()
+        .cycle()
+        .take(2100)
+        .collect();
+    for (mode, name) in [(1, "kv8"), (2, "k8v4")] {
+        let pl = planned_placement(&desc, 2560, &[("kv_mode", mode)], Some(4 << 30));
+        let mut eng = create_with_placement(&desc, 2560, &[("kv_mode", mode)], &pl);
+        let p = eng.prefill(&long_prompt, 0, &[], true).unwrap();
+        let wide_sha = sha_logits(p.logits.as_ref().unwrap());
+        let mut plain = vec![p.first];
+        let mut pos = long_prompt.len();
+        while plain.len() < 8 {
+            let last = *plain.last().unwrap();
+            plain.push(eng.forward(&[last], pos).unwrap()[0]);
+            pos += 1;
+        }
+        // Speculative MTP rounds past position 2100 must equal plain 1-col decoding token for token.
+        let mut spec = Vec::with_capacity(8);
+        let mut g = eng.prefill(&long_prompt, 0, &[], false).unwrap().first;
+        spec.push(g);
+        while spec.len() < 8 {
+            let rem = 8 - spec.len();
+            let out = eng
+                .round(&RoundIn {
+                    g,
+                    kind: RoundKind::Mtp,
+                    k: 0,
+                    k_mtp: rem.min(3),
+                    lookup: Vec::new(),
+                })
+                .unwrap();
+            let mut n = 1;
+            while n <= out.k && out.draft[n] == out.target[n - 1] {
+                n += 1;
+            }
+            eng.commit(n).unwrap();
+            let take = n.min(8 - spec.len());
+            spec.extend_from_slice(&out.target[..take]);
+            g = out.target[n - 1];
+        }
+        assert_eq!(spec, plain, "kv_mode={name} sparse: speculative != plain");
+        drop(eng);
+
+        // Chunked prefill crossing 2051 (pf_cols = 513) equals wide prefill bitwise.
+        let pl_c = planned_placement(
+            &desc,
+            2560,
+            &[("kv_mode", mode), ("pf_cols", 513)],
+            Some(4 << 30),
+        );
+        let mut eng_c =
+            create_with_placement(&desc, 2560, &[("kv_mode", mode), ("pf_cols", 513)], &pl_c);
+        let pc = eng_c.prefill(&long_prompt, 0, &[], true).unwrap();
+        assert_eq!(
+            pc.first, p.first,
+            "kv_mode={name} sparse: pf_cols=513 first"
+        );
+        assert_eq!(
+            sha_logits(pc.logits.as_ref().unwrap()),
+            wide_sha,
+            "kv_mode={name} sparse: pf_cols=513 logits"
+        );
+        println!("kv_mode={name} sparse (2100 tok) OK (sha={wide_sha})");
+    }
+}
+
+/// Task 12: RAM-tiered KV cache must match untiered KV bit for bit at 8K and 30K over 512 tokens
+/// (including speculative rounds and snapshot restores across mod-4 boundaries), even with the
+/// smallest legal VRAM KV cache (1026 slots/layer = 89 MiB for fp16, 45 MiB for kv8, 36 MiB for k8v4).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_kv_tiered_equals_untiered_bitwise_at_8k_and_30k() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let base_prompt: Vec<i32> = rf.tasks[0].prompt_tokens.clone();
+
+    // 1. Validation: kv_vram_mib below the exact binary MiB minimum (89 MiB for fp16) fails with
+    //    Status::Invalid, and kv_vram_mib is create-only (set_tunables returns Status::Unsupported).
+    {
+        let pl = planned_placement(&desc, 8192, &[], Some(2 << 30));
+        let err = try_create(&desc, 8192, &[("kv_vram_mib", 88)], &pl)
+            .map(drop)
+            .expect_err("kv_vram_mib=88 must fail");
+        assert_eq!(err.status, Status::Invalid, "{err}");
+
+        let mut eng = create_with_placement(&desc, 8192, &[("kv_vram_mib", 89)], &pl);
+        let t_other = tunables(&desc, &[("kv_vram_mib", 128)]);
+        let err = eng
+            .set_tunables(&t_other)
+            .expect_err("kv_vram_mib must be create-only");
+        assert_eq!(err.status, Status::Unsupported, "{err}");
+    }
+
+    // Helper: run a prompt prefill (with a mod-4 non-aligned snapshot), 512 tokens of continuation
+    // (prefill tail + speculative MTP rounds + plain forwards + snapshot restore + verify), and
+    // return (final_prefill_sha, generated_tokens, restored_sha).
+    let run_seq = |max_seq: usize,
+                   prompt: &[i32],
+                   cont_toks: &[i32],
+                   snap_pos: usize,
+                   overrides: &[(&str, i32)]| {
+        let pl = planned_placement(&desc, max_seq, overrides, Some(4 << 30));
+        let mut eng = create_with_placement(&desc, max_seq, overrides, &pl);
+        let snap = [Snap {
+            pos: snap_pos,
+            slot: 0,
+        }];
+        let p = eng.prefill(prompt, 0, &snap, true).expect("prefill");
+        let pf_sha = sha_logits(p.logits.as_ref().unwrap());
+        // Feed 480 continuation tokens in chunks (crossing block boundaries) + 32 speculative decode
+        // tokens = 512 tokens past the prompt.
+        let p2 = eng
+            .prefill(&[prompt, cont_toks].concat(), prompt.len(), &[], true)
+            .expect("cont prefill");
+        let cont_sha = sha_logits(p2.logits.as_ref().unwrap());
+        let mut toks = Vec::with_capacity(32);
+        let mut g = p2.first;
+        toks.push(g);
+        while toks.len() < 32 {
+            let rem = 32 - toks.len();
+            let out = eng
+                .round(&RoundIn {
+                    g,
+                    kind: RoundKind::Mtp,
+                    k: 0,
+                    k_mtp: rem.min(3),
+                    lookup: Vec::new(),
+                })
+                .expect("round");
+            let mut n = 1;
+            while n <= out.k && out.draft[n] == out.target[n - 1] {
+                n += 1;
+            }
+            eng.commit(n).expect("commit");
+            let take = n.min(32 - toks.len());
+            toks.extend_from_slice(&out.target[..take]);
+            g = out.target[n - 1];
+        }
+        // Restore to snap_pos (non-mod-4!) and re-prefill the tail to verify partial-block reload.
+        eng.restore(0).expect("restore");
+        let pr = eng
+            .prefill(prompt, snap_pos, &[], true)
+            .expect("restore prefill");
+        let rest_sha = sha_logits(pr.logits.as_ref().unwrap());
+        assert_eq!(
+            rest_sha, pf_sha,
+            "restore != fresh (overrides={overrides:?})"
+        );
+        assert_eq!(pr.first, p.first);
+        (pf_sha, cont_sha, toks)
+    };
+
+    // 2. fp16 at 8K and 30K: untiered (kv_vram_mib=0) vs smallest legal tiered cache (kv_vram_mib=89).
+    for (ctx, prompt_len, snap_pos) in [
+        (10240usize, 8192usize, 6001usize),
+        (32768usize, 30720usize, 28003usize),
+    ] {
+        let prompt: Vec<i32> = base_prompt
+            .iter()
+            .copied()
+            .cycle()
+            .take(prompt_len)
+            .collect();
+        let cont: Vec<i32> = base_prompt
+            .iter()
+            .copied()
+            .cycle()
+            .skip(17)
+            .take(480)
+            .collect();
+        let untiered = run_seq(ctx, &prompt, &cont, snap_pos, &[("kv_vram_mib", 0)]);
+        let tiered = run_seq(ctx, &prompt, &cont, snap_pos, &[("kv_vram_mib", 89)]);
+        assert_eq!(
+            tiered.0, untiered.0,
+            "fp16 tiered prefill logits differ at prompt_len={prompt_len}"
+        );
+        assert_eq!(
+            tiered.1, untiered.1,
+            "fp16 tiered 480-tok continuation logits differ at prompt_len={prompt_len}"
+        );
+        assert_eq!(
+            tiered.2, untiered.2,
+            "fp16 tiered 32-tok speculative decode differs at prompt_len={prompt_len}"
+        );
+        println!(
+            "fp16 tiered == untiered bitwise at {prompt_len} + 512 tok OK (pf={} cont={})",
+            tiered.0, tiered.1
+        );
+    }
+
+    // 3. kv8 (min 45 MiB) and k8v4 (min 36 MiB) tiered == untiered bitwise at 5K + 128 tok.
+    let prompt_5k: Vec<i32> = base_prompt.iter().copied().cycle().take(5120).collect();
+    let cont_96: Vec<i32> = base_prompt
+        .iter()
+        .copied()
+        .cycle()
+        .skip(31)
+        .take(96)
+        .collect();
+    for (mode, min_mib, name) in [(1, 45, "kv8"), (2, 36, "k8v4")] {
+        let untiered = run_seq(
+            6144,
+            &prompt_5k,
+            &cont_96,
+            4002,
+            &[("kv_mode", mode), ("kv_vram_mib", 0)],
+        );
+        let tiered = run_seq(
+            6144,
+            &prompt_5k,
+            &cont_96,
+            4002,
+            &[("kv_mode", mode), ("kv_vram_mib", min_mib)],
+        );
+        assert_eq!(tiered, untiered, "{name} tiered != untiered");
+        println!("{name} tiered (min {min_mib} MiB) == untiered bitwise OK");
+    }
+}
+
+/// Task 12: measure decode speed at 32K vs 256K with RAM-tiered fp16 KV cache.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_kv_tiered_32k_vs_256k_speed() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let base_prompt: Vec<i32> = rf.tasks[0].prompt_tokens.clone();
+
+    for (ctx, prompt_len) in [(32768usize, 32000usize), (262144usize, 260000usize)] {
+        let prompt: Vec<i32> = base_prompt
+            .iter()
+            .copied()
+            .cycle()
+            .take(prompt_len)
+            .collect();
+        let files = shard_paths();
+        let model = torsion_gguf::GgufModel::open(&files[0]).expect("open GGUF model");
+        let layout = torsion_plan::ModelLayout::from_gguf(&model)
+            .expect("layout")
+            .expect("qwen4exp has MoE experts");
+        let mut pl = Placement::new(files);
+        pl.n_moe_layers = layout.n_moe_layers as usize;
+        pl.n_experts = layout.n_experts as usize;
+        let engine_vram = desc
+            .vram_bytes_with(&pl.files[0], ctx, &tunables(&desc, &[]), Some(&pl))
+            .expect("vram_bytes_with");
+        let hw = torsion_hw::detect();
+        let mut req = torsion_plan::PlanRequest::new(ctx as u32);
+        req.snapshot_slots = snapshot_slots(&desc, &[]) as u32;
+        let plan = torsion_plan::plan(&hw, &layout, engine_vram, &req).expect("plan");
+        assert_eq!(plan.ctx as usize, ctx, "expected full ctx {ctx}: {plan:?}");
+        pl.vram_expert_bytes = plan.vram_expert_bytes;
+        pl.ram_expert_bytes = plan.ram_expert_bytes;
+        pl.ram_pageable_bytes = plan.ram_pageable_bytes;
+        pl.expert_tier = plan.expert_tier;
+        let kv_vram_mib = plan.kv_vram_mib as i32;
+        println!(
+            "plan ctx={ctx}: kv_vram={}MiB kv_ram={}MiB exp_vram={}MiB exp_ram={}MiB",
+            plan.kv_vram_bytes >> 20,
+            plan.kv_ram_bytes >> 20,
+            plan.vram_expert_bytes >> 20,
+            (plan.ram_expert_bytes + plan.ram_pageable_bytes) >> 20,
+        );
+        let mut eng = create_with_placement(&desc, ctx, &[("kv_vram_mib", kv_vram_mib)], &pl);
+        let t_pf0 = Instant::now();
+        let p = eng.prefill(&prompt, 0, &[], false).expect("prefill");
+        let pf_s = t_pf0.elapsed().as_secs_f64();
+        let mut g = p.first;
+        // Warmup 4 tokens, then time 64 plain decode tokens + 64 MTP speculative tokens.
+        let mut pos = prompt.len();
+        for _ in 0..4 {
+            g = eng.forward(&[g], pos).expect("warm")[0];
+            pos += 1;
+        }
+        let t0 = Instant::now();
+        for _ in 0..64 {
+            g = eng.forward(&[g], pos).expect("decode")[0];
+            pos += 1;
+        }
+        let plain_tps = 64.0 / t0.elapsed().as_secs_f64();
+
+        // Speculative decode (MTP k=3) for 64 tokens.
+        let t1 = Instant::now();
+        let mut got = 0usize;
+        while got < 64 {
+            let out = eng
+                .round(&RoundIn {
+                    g,
+                    kind: RoundKind::Mtp,
+                    k: 0,
+                    k_mtp: (64 - got).min(3),
+                    lookup: Vec::new(),
+                })
+                .expect("round");
+            let mut n = 1;
+            while n <= out.k && out.draft[n] == out.target[n - 1] {
+                n += 1;
+            }
+            eng.commit(n).expect("commit");
+            g = out.target[n - 1];
+            got += n;
+        }
+        let spec_tps = got as f64 / t1.elapsed().as_secs_f64();
+        let st = eng.expert_stats().expect("expert_stats");
+        println!(
+            "ctx={ctx} prompt={prompt_len} kv_vram_mib={kv_vram_mib} vram={}MiB pf={:.1}s ({:.1} tok/s) plain={:.2} tok/s spec={:.2} tok/s hits=[vram:{},ram:{},file:{}]",
+            eng.info().vram_bytes >> 20,
+            pf_s,
+            prompt_len as f64 / pf_s,
+            plain_tps,
+            spec_tps,
+            st.hits[0],
+            st.hits[1],
+            st.hits[2],
+        );
     }
 }

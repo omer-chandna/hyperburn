@@ -51,6 +51,14 @@ struct RawModelInfo {
 }
 
 #[repr(C)]
+struct RawSampling {
+    temperature: f32,
+    top_p: f32,
+    top_k: i32,
+    seed: u64,
+}
+
+#[repr(C)]
 struct RawSnap {
     pos: i32,
     slot: i32,
@@ -179,6 +187,8 @@ struct RawDesc {
     expert_stats: Option<unsafe extern "C" fn(*mut RawEngine, *mut RawExpertStats) -> RawStatus>,
     /// NULL: tunables are for create only (`Status::Unsupported`).
     set_tunables: Option<unsafe extern "C" fn(*mut RawEngine, *const i32) -> RawStatus>,
+    /// Sets sampling parameters (`NULL` = greedy).
+    set_sampling: Option<unsafe extern "C" fn(*mut RawEngine, *const RawSampling) -> RawStatus>,
 }
 
 type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
@@ -256,6 +266,20 @@ pub struct ModelInfo {
     pub max_cols: usize,
     pub n_snapshot_slots: usize,
     pub vram_bytes: u64,
+    /// The engine was created with a placement of routed experts. Those that VRAM has no room for are computed or
+    /// fetched when a column needs them, so that every column makes a pass much slower. From the placement, not from
+    /// the engine.
+    pub routed_experts: bool,
+}
+
+/// Sampling settings (`torsion_sampling`). `temperature == 0.0`, `top_p == 0.0`, or `top_k == 1`
+/// selects greedy decoding. `top_k == 0` disables top-k filtering; `top_p == 1.0` disables top-p.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub seed: u64,
 }
 
 /// A snapshot taken during prefill: the prefix `[0, pos)` goes into `slot`.
@@ -331,9 +355,9 @@ pub enum TunableKind {
 /// Expert traffic since create (`torsion_expert_stats`); index `i` of an array is tier `i`
 /// (`TIER_VRAM`, `TIER_RAM`, `TIER_FILE`).
 ///
-/// A prefill may read its prompt a second time if experts took too long to come. The counts of uses
-/// (`hits`, `layer_hits`, `cpu_uses`, `expert_uses`) are then those of the second time alone; all
-/// others are of what was really done.
+/// A pass of any call (prefill, forward, round) may run a second time if experts took too long to
+/// come. The counts of uses (`hits`, `layer_hits`, `cpu_uses`, `expert_uses`) are then those of the
+/// second time alone; all others are of what was really done.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExpertStats {
     /// Uses (one per column and chosen expert) by the tier the expert was found in, wherever it was
@@ -461,6 +485,8 @@ pub trait Engine {
             "this engine takes tunables only when it is created",
         ))
     }
+    /// Sets how `prefill`, `forward` and `round` choose each output token (`None` = greedy).
+    fn set_sampling(&mut self, sampling: Option<Sampling>) -> Result<(), EngineError>;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -704,6 +730,7 @@ impl EngineDesc {
             max_cols: info.max_cols.max(0) as usize,
             n_snapshot_slots: info.n_snapshot_slots.max(0) as usize,
             vram_bytes: info.vram_bytes,
+            routed_experts: placement.is_some_and(|p| p.n_moe_layers > 0),
         };
         Ok(NativeEngine {
             desc: self.clone(),
@@ -1272,6 +1299,25 @@ impl Engine for NativeEngine {
         let values = self.desc.tunables_ptr(values)?;
         // SAFETY: a live engine; `values` is NULL or holds one value per tunable (`tunables_ptr`).
         let st = unsafe { f(self.raw, values) };
+        self.desc.check(st)
+    }
+
+    fn set_sampling(&mut self, sampling: Option<Sampling>) -> Result<(), EngineError> {
+        let Some(f) = self.desc.d().set_sampling else {
+            return Err(EngineError::host(
+                Status::Unsupported,
+                format!("engine {} does not support sampling", self.desc.name()),
+            ));
+        };
+        let raw = sampling.map(|s| RawSampling {
+            temperature: s.temperature,
+            top_p: s.top_p,
+            top_k: s.top_k,
+            seed: s.seed,
+        });
+        let ptr = raw.as_ref().map_or(ptr::null(), |r| r as *const _);
+        // SAFETY: `self.raw` is a live engine and `ptr` is NULL or points to a valid `RawSampling`.
+        let st = unsafe { f(self.raw, ptr) };
         self.desc.check(st)
     }
 }

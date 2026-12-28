@@ -9,12 +9,31 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use torsion_gguf::SamplingDefaults;
+use torsion_sys::engine::Sampling;
+
 use crate::model::Msg;
 use crate::parse::ToolCall;
 use crate::render::Rendered;
 use crate::usage::Agent;
 
-/// A chat completion request. Unknown fields (`temperature`, ...) are accepted and ignored.
+fn deser_seed<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(v) = Option::<Value>::deserialize(d)? else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_u64()
+        .or_else(|| v.as_i64().map(|i| i as u64))
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("`seed` must be an integer"))
+}
+
+/// A chat completion request. Unknown fields are accepted and ignored.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ChatRequest {
@@ -29,6 +48,11 @@ pub struct ChatRequest {
     pub stop: Option<Value>,
     /// Choices to generate; only 1 is served.
     pub n: Option<u64>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<i64>,
+    #[serde(default, deserialize_with = "deser_seed")]
+    pub seed: Option<u64>,
     /// Set by the Messages front door: `max_tokens` is clamped to the context the prompt leaves, and the prompt is
     /// refused only when it does not leave this many tokens for output.
     #[serde(skip)]
@@ -88,7 +112,68 @@ impl ChatRequest {
                 ..ApiError::invalid("this server returns one choice per request; `n` must be 1")
             });
         }
+        if let Some(t) = self.temperature
+            && (!t.is_finite() || t < 0.0)
+        {
+            return Err(ApiError {
+                param: Some("temperature"),
+                ..ApiError::invalid("`temperature` must be a finite number >= 0")
+            });
+        }
+        if let Some(p) = self.top_p
+            && (!p.is_finite() || !(0.0..=1.0).contains(&p))
+        {
+            return Err(ApiError {
+                param: Some("top_p"),
+                ..ApiError::invalid("`top_p` must be between 0 and 1")
+            });
+        }
+        if let Some(k) = self.top_k
+            && (k < 0 || i32::try_from(k).is_err())
+        {
+            return Err(ApiError {
+                param: Some("top_k"),
+                ..ApiError::invalid("`top_k` must be a non-negative 32-bit integer")
+            });
+        }
         Ok(())
+    }
+
+    /// Merges request sampling fields over the GGUF file's `general.sampling.*` defaults.
+    /// Returns `None` for greedy decoding.
+    pub fn resolve_sampling(&self, defaults: SamplingDefaults) -> Option<Sampling> {
+        let any = self.temperature.is_some()
+            || self.top_p.is_some()
+            || self.top_k.is_some()
+            || defaults.temperature.is_some()
+            || defaults.top_p.is_some()
+            || defaults.top_k.is_some();
+        if !any {
+            return None;
+        }
+        let temperature = self
+            .temperature
+            .map(|v| v.min(f64::from(f32::MAX)) as f32)
+            .or(defaults.temperature)
+            .unwrap_or(1.0);
+        let top_p = self
+            .top_p
+            .map(|v| v as f32)
+            .or(defaults.top_p)
+            .unwrap_or(1.0);
+        let top_k = self.top_k.map(|v| v as i32).or(defaults.top_k).unwrap_or(0);
+        if temperature == 0.0 || top_p == 0.0 || top_k == 1 {
+            return None;
+        }
+        let seed = self
+            .seed
+            .unwrap_or_else(|| RandomState::new().build_hasher().finish());
+        Some(Sampling {
+            temperature,
+            top_p,
+            top_k,
+            seed,
+        })
     }
 }
 

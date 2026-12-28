@@ -98,14 +98,14 @@ Isa best_isa() {
     return isa;
 }
 
-void gemv(Isa isa, int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y,
-          int row0, int row1, int K) {
+void gemv_cols(Isa isa, int code, const uint8_t* W, const ActBlock* const* acts, const int8_t* const* xq,
+               const float* const* xd, float* const* y, int nc, int row0, int row1, int K) {
     switch (isa) {
 #if defined(TORSION_CPU_X86)
-        case Isa::Avx512: return avx512::gemv(code, W, acts, xq, xd, y, row0, row1, K);
-        case Isa::Avx2: return avx2::gemv(code, W, acts, xq, xd, y, row0, row1, K);
+        case Isa::Avx512: return avx512::gemv_cols(code, W, acts, xq, xd, y, nc, row0, row1, K);
+        case Isa::Avx2: return avx2::gemv_cols(code, W, acts, xq, xd, y, nc, row0, row1, K);
 #endif
-        default: return scalar::gemv(code, W, acts, xq, xd, y, row0, row1, K);
+        default: return scalar::gemv_cols(code, W, acts, xq, xd, y, nc, row0, row1, K);
     }
 }
 
@@ -113,32 +113,60 @@ void gemv(Isa isa, int code, const uint8_t* W, const ActBlock* acts, const int8_
 
 extern "C" int32_t torsion_cpu_best_isa(void) { return static_cast<int32_t>(torsion::cpu::best_isa()); }
 
+// What both products below require of their arguments but the columns.
+static torsion_status check_gemv(int32_t isa, int32_t code, int32_t row0, int32_t row1, int32_t k) {
+    using namespace torsion::cpu;
+    if (!is_expert_format(code)) return torsion_fail(TORSION_ERR_INVALID, "weight format code %d", code);
+    if (row0 < 0 || row1 < row0) return torsion_fail(TORSION_ERR_INVALID, "rows %d to %d", row0, row1);
+    if (k <= 0 || k % 256 != 0) {
+        return torsion_fail(TORSION_ERR_INVALID, "rows of %d values: need whole super-blocks of 256", k);
+    }
+    if (isa < -1 || isa > static_cast<int32_t>(Isa::Avx512)) {
+        return torsion_fail(TORSION_ERR_INVALID, "instruction set %d", isa);
+    }
+    if (isa > static_cast<int32_t>(best_isa())) {
+        return torsion_fail(TORSION_ERR_UNSUPPORTED, "this CPU or OS lacks instruction set %d", isa);
+    }
+    return TORSION_OK;
+}
+
 extern "C" torsion_status torsion_cpu_gemv(int32_t isa, int32_t code, const uint8_t* w, const int8_t* xq,
                                            const float* xd, float* y, int32_t row0, int32_t row1, int32_t k) {
+    return torsion_guard([&]() -> torsion_status {
+        if (isa != -1) return torsion_cpu_gemv_cols(isa, code, w, &xq, &xd, &y, 1, row0, row1, k);
+        if (!w || !xq || !xd || !y) return torsion_fail(TORSION_ERR_INVALID, "null argument");
+        const torsion_status st = check_gemv(isa, code, row0, row1, k);
+        if (st != TORSION_OK) return st;
+        const size_t row_bytes = akd::qt_bytes(code, static_cast<size_t>(k));
+        for (int32_t r = row0; r < row1; ++r) {
+            y[r] = akd::ref::qgemv_ll_dot(code, w + static_cast<size_t>(r) * row_bytes, xq, xd, k);
+        }
+        return TORSION_OK;
+    });
+}
+
+extern "C" torsion_status torsion_cpu_gemv_cols(int32_t isa, int32_t code, const uint8_t* w, const int8_t* const* xq,
+                                                const float* const* xd, float* const* y, int32_t nc, int32_t row0,
+                                                int32_t row1, int32_t k) {
     using namespace torsion::cpu;
     return torsion_guard([&]() -> torsion_status {
         if (!w || !xq || !xd || !y) return torsion_fail(TORSION_ERR_INVALID, "null argument");
-        if (!is_expert_format(code)) return torsion_fail(TORSION_ERR_INVALID, "weight format code %d", code);
-        if (row0 < 0 || row1 < row0) return torsion_fail(TORSION_ERR_INVALID, "rows %d to %d", row0, row1);
-        if (k <= 0 || k % 256 != 0) {
-            return torsion_fail(TORSION_ERR_INVALID, "rows of %d values: need whole super-blocks of 256", k);
+        if (nc < 1 || nc > kMaxGemvCols) return torsion_fail(TORSION_ERR_INVALID, "%d columns", nc);
+        for (int32_t c = 0; c < nc; ++c) {
+            if (!xq[c] || !xd[c] || !y[c]) return torsion_fail(TORSION_ERR_INVALID, "null argument");
         }
-        if (isa < -1 || isa > static_cast<int32_t>(Isa::Avx512)) {
-            return torsion_fail(TORSION_ERR_INVALID, "instruction set %d", isa);
+        const torsion_status st = check_gemv(isa, code, row0, row1, k);
+        if (st != TORSION_OK) return st;
+        if (isa == -1) return torsion_fail(TORSION_ERR_INVALID, "the reference takes one column");
+        const size_t blocks = (static_cast<size_t>(k) / 256 + 1) / 2;
+        std::vector<ActBlock> acts(blocks * static_cast<size_t>(nc));
+        const ActBlock* of_column[kMaxGemvCols];
+        for (int32_t c = 0; c < nc; ++c) {
+            ActBlock* a = acts.data() + blocks * static_cast<size_t>(c);
+            prepare_acts(xq[c], xd[c], k, a);
+            of_column[c] = a;
         }
-        if (isa > static_cast<int32_t>(best_isa())) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "this CPU or OS lacks instruction set %d", isa);
-        }
-        if (isa == -1) {
-            const size_t row_bytes = akd::qt_bytes(code, static_cast<size_t>(k));
-            for (int32_t r = row0; r < row1; ++r) {
-                y[r] = akd::ref::qgemv_ll_dot(code, w + static_cast<size_t>(r) * row_bytes, xq, xd, k);
-            }
-            return TORSION_OK;
-        }
-        std::vector<ActBlock> acts(static_cast<size_t>(k) / 256);
-        prepare_acts(xq, xd, k, acts.data());
-        gemv(static_cast<Isa>(isa), code, w, acts.data(), xq, xd, y, row0, row1, k);
+        gemv_cols(static_cast<Isa>(isa), code, w, of_column, xq, xd, y, nc, row0, row1, k);
         return TORSION_OK;
     });
 }

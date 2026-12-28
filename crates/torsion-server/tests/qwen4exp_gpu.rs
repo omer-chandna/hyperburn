@@ -1,0 +1,413 @@
+//! The prefix cache and the server on the real `qwen4exp` / `cuda` engine.
+//!
+//! Ignored by default: they need an NVIDIA GPU (sm_80 or newer), a `cuda` build, and the Qwen4 35B-A3B
+//! `UD-Q4_K_M` GGUF shard 1 named by `TORSION_QWEN4_GGUF`. Run them in a release build:
+//! `cargo test -p torsion-server --features cuda --release --test qwen4exp_gpu -- --ignored`.
+//!
+//! Each holds `GPU` while it runs: one instance fits.
+#![cfg(feature = "cuda")]
+
+mod common;
+
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::{post_json, request};
+use serde_json::{Value, json};
+use torsion_runtime::{
+    Costs, Finish, GenRequest, PrefixCache, RuntimeError, generate, generate_with, greedy_reference,
+};
+use torsion_server::placement::{PlaceRequest, place};
+use torsion_server::{
+    AppState, Event, ModelSource, ModelSpec, ServeError, ServerConfig, serve_until,
+};
+use torsion_sys::engine::{Engine, EngineDesc, NativeEngine};
+use torsion_sys::plugin::CudaPlugin;
+
+static GPU: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn gguf() -> PathBuf {
+    std::env::var_os("TORSION_QWEN4_GGUF")
+        .map(PathBuf::from)
+        .expect("set TORSION_QWEN4_GGUF to shard 1 of the Qwen4 35B-A3B GGUF")
+}
+
+fn qwen4exp() -> EngineDesc {
+    CudaPlugin::load()
+        .expect("torsion_cuda plugin loads")
+        .engines()
+        .into_iter()
+        .find(|d| d.name() == "qwen4exp")
+        .expect("the CUDA plugin lists the qwen4exp engine")
+}
+
+/// The engine with the default settings, placed as the server places it.
+fn create(ctx: usize) -> NativeEngine {
+    let desc = qwen4exp();
+    let want = PlaceRequest {
+        ctx,
+        ram_safety: torsion_plan::RAM_SAFETY_BYTES,
+        ..PlaceRequest::default()
+    };
+    let p = place(&desc, &gguf(), &torsion_hw::detect, &want)
+        .expect("a placement")
+        .expect("the model has experts");
+    desc.create_with(
+        &gguf(),
+        p.plan.ctx as usize,
+        &p.tunables,
+        Some(&p.placement),
+        Some(p.io.clone()),
+    )
+    .expect("qwen4exp engine creates")
+}
+
+/// The tokens of all reference prompts, one after the other.
+fn text() -> Vec<i32> {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/data/qwen4_35b_reference.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("the reference"))
+        .expect("reference is JSON");
+    v["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .flat_map(|t| t["prompt_tokens"].as_array().expect("prompt tokens"))
+        .map(|t| t.as_i64().expect("token id") as i32)
+        .collect()
+}
+
+fn req(prompt: &[i32], max_new: usize) -> GenRequest<'_> {
+    GenRequest {
+        prompt,
+        max_new,
+        stop: &[],
+        reuse: None,
+        sampling: None,
+    }
+}
+
+/// Agents' requests, one after the other through one cache, get the tokens that each would get from a fresh engine:
+/// a session that grows by messages, by one token or not at all, two sessions by turns, one after an unrelated
+/// request, and one after a request that was cancelled. Each uses the longest prefix that is still there.
+#[tokio::test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+async fn sessions_through_the_cache_equal_fresh_ones() {
+    let _gpu = GPU.lock().await;
+    let mut e = create(8192);
+    let text = text();
+    const NEW: usize = 24;
+    let cat = |parts: &[&[i32]]| parts.concat();
+    let system = &text[..400];
+    let a1 = cat(&[system, &text[1000..1300]]);
+    let a2 = cat(&[&a1, &text[1300..1450]]);
+    let a3 = cat(&[&a2, &text[1450..1451]]);
+    let b1 = cat(&[system, &text[2000..2090]]);
+    let b2 = cat(&[&b1, &text[2090..2097]]);
+    let other = &text[3000..3500];
+
+    // Prompt, snapshot points, whether it is cancelled after 5 tokens, and the prefix it finds.
+    type Request<'a> = (&'a str, &'a [i32], Vec<usize>, bool, usize);
+    let requests: Vec<Request> = vec![
+        ("a session", &a1, vec![400, 697], false, 0),
+        ("the same prompt", &a1, vec![400, 697], false, 697),
+        ("new messages", &a2, vec![400, 700, 847], false, 697),
+        // With a point where the last prompt ended: one token is left to read, and then none beyond the snapshot.
+        ("one more token", &a3, vec![400, 850], false, 847),
+        ("that prompt again", &a3, vec![400, 850], false, 850),
+        ("without its last token", &a2, vec![400, 847], false, 847),
+        ("a second session", &b1, vec![400, 487], false, 400),
+        ("cancelled", &b2, vec![400, 490, 494], true, 487),
+        ("after that", &b2, vec![400, 490, 494], false, 494),
+        ("the first session", &a3, vec![400, 850], false, 400),
+        ("and the second", &b2, vec![400, 494], false, 400),
+        ("an unrelated prompt", other, vec![100, 497], false, 0),
+        ("the first after that", &a2, vec![400, 847], false, 0),
+    ];
+    let fresh: Vec<Vec<i32>> = requests
+        .iter()
+        .map(|(_, prompt, ..)| {
+            generate(
+                &mut e,
+                &req(prompt, NEW),
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .expect("fresh")
+            .tokens
+        })
+        .collect();
+
+    let slots = e.info().n_snapshot_slots;
+    assert!(slots >= 4, "{slots} slots");
+    let mut cache = PrefixCache::new(slots);
+    let mut total_drafted = 0;
+    for ((what, prompt, points, cancelled, finds), want) in requests.into_iter().zip(&fresh) {
+        let mut emitted = 0;
+        let got = cache
+            .generate(&mut e, &req(prompt, NEW), &points, &mut |toks| {
+                emitted += toks.len();
+                if cancelled && emitted >= 5 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_or_else(|err| panic!("{what}: {err}"));
+        println!(
+            "{what}: {} tokens, {} of them cached, first token after {:.0} ms (drafted {}, accepted {})",
+            prompt.len(),
+            got.cached_tokens,
+            got.out.prompt_ms,
+            got.out.stats.drafted,
+            got.out.stats.accepted,
+        );
+        assert_eq!(got.cached_tokens, finds, "{what}");
+        total_drafted += got.out.stats.drafted;
+        if cancelled {
+            assert_eq!(got.out.finish, Finish::Cancelled, "{what}");
+            assert!(
+                got.out.tokens.len() >= 5 && got.out.tokens.len() < NEW,
+                "{what}: cancelled with {} tokens",
+                got.out.tokens.len()
+            );
+            assert!(
+                got.out.stats.drafted > 0,
+                "{what}: cancelled request must run speculative rounds"
+            );
+            assert_eq!(got.out.tokens, want[..got.out.tokens.len()], "{what}");
+        } else {
+            assert_eq!(got.out.tokens, *want, "{what}");
+        }
+    }
+    assert!(total_drafted > 0, "sessions must draft speculatively");
+}
+
+struct Qwen4;
+
+impl ModelSource for Qwen4 {
+    fn resolve(&self, name: &str) -> Result<ModelSpec, ServeError> {
+        if name != "qwen4" {
+            return Err(ServeError::UnknownModel(name.into()));
+        }
+        Ok(ModelSpec {
+            name: name.into(),
+            gguf: gguf(),
+            engine: qwen4exp(),
+        })
+    }
+
+    fn list(&self) -> Vec<String> {
+        vec!["qwen4".into()]
+    }
+}
+
+/// A client that leaves in the middle of a speculative answer changes nothing for its next request, which finds the
+/// prefix the two share.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+async fn a_request_after_a_disconnect_equals_a_fresh_one() {
+    let _gpu = GPU.lock().await;
+    let cfg = ServerConfig {
+        port: 0,
+        ctx: 8192,
+        ..ServerConfig::default()
+    };
+    let tracking = Arc::new(AtomicBool::new(false));
+    let prev_total = Arc::new(AtomicUsize::new(0));
+    let spec_jumps = Arc::new(AtomicUsize::new(0));
+    let saw_gone = Arc::new(AtomicBool::new(false));
+    let (t_flag, p_tot, s_jmp, s_gone) = (
+        tracking.clone(),
+        prev_total.clone(),
+        spec_jumps.clone(),
+        saw_gone.clone(),
+    );
+    let state = AppState::with_hook(
+        &cfg,
+        Arc::new(Qwen4),
+        Arc::new(move |ev| {
+            if !t_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            match ev {
+                Event::Started => p_tot.store(0, Ordering::Relaxed),
+                Event::Tokens { total, gone } => {
+                    let prev = p_tot.swap(total, Ordering::Relaxed);
+                    if total > prev + 1 {
+                        s_jmp.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if gone() {
+                        s_gone.store(true, Ordering::Relaxed);
+                    }
+                }
+                _ => {}
+            }
+        }),
+    )
+    .unwrap();
+    let listener = torsion_server::bind(&cfg).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stopped = stop.clone();
+    let server = tokio::spawn(serve_until(
+        listener,
+        state,
+        move || {
+            let stopped = stopped.clone();
+            async move { stopped.notified().await }
+        },
+        Duration::from_secs(60),
+        || (),
+    ));
+
+    let ask = |question: &str, max_tokens: u32| {
+        json!({"model": "qwen4", "temperature": 0, "max_tokens": max_tokens, "messages": [
+            {"role": "system", "content": "You are a terse assistant for a Rust code base. ".repeat(12)},
+            {"role": "user", "content": question}]})
+    };
+    let body = ask("Name three traits of the standard library.", 40);
+    let (status, fresh) = post_json(addr, "/v1/chat/completions", &body).await;
+    assert_eq!(status, 200, "{fresh}");
+    let cached = |v: &Value| {
+        v["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(cached(&fresh), 0);
+
+    tracking.store(true, Ordering::Relaxed);
+    let mut long = ask("Explain ownership at length.", 2000);
+    long["stream"] = json!(true);
+    let mut left = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&long.to_string()),
+    )
+    .await;
+    // Wait until real speculative rounds (multi-token jumps) are under way, then drop the client mid-stream.
+    for i in 0..32 {
+        left.next_event().await.expect("an event of the answer");
+        if i >= 5 && spec_jumps.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+    }
+    assert!(
+        spec_jumps.load(Ordering::Relaxed) > 0,
+        "streaming request did not accept any speculative drafts before disconnect"
+    );
+    drop(left);
+
+    let (status, again) = post_json(addr, "/v1/chat/completions", &body).await;
+    assert_eq!(status, 200, "{again}");
+    assert!(cached(&again) > 0, "{again}");
+    assert_eq!(again["choices"], fresh["choices"]);
+    assert!(
+        saw_gone.load(Ordering::Relaxed),
+        "disconnect was not observed during streaming generation"
+    );
+
+    // The engine is gone before the next test makes one.
+    stop.notify_one();
+    server.await.unwrap().unwrap();
+}
+
+/// Speculative decoding through `generate_with` equals plain `greedy_reference` token for token on all six coding
+/// prompts for 256 tokens (thinking on and off), and fills `max_seq` exactly without exceeding it.
+#[tokio::test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+async fn speculative_generate_equals_greedy_reference_and_fills_max_seq() {
+    let _gpu = GPU.lock().await;
+    let file = torsion_gguf::GgufFile::open(&gguf()).expect("open GGUF");
+    let tok = torsion_tokenizer::Tokenizer::from_gguf(&file).expect("tokenizer");
+    let template = torsion_tokenizer::ChatTemplate::from_gguf(&file).expect("chat template");
+    let suite: Value =
+        serde_json::from_str(include_str!("../../../bench/data/coding_prompts.json"))
+            .expect("coding prompts JSON");
+    let tasks = suite["tasks"].as_array().expect("tasks");
+    assert_eq!(tasks.len(), 6);
+
+    let mut prompts = Vec::new();
+    for think in [true, false] {
+        for task in tasks {
+            let name = task["name"].as_str().expect("name").to_string();
+            let messages = task["messages"].as_array().expect("messages");
+            let rendered = template
+                .render(messages, None, &json!({"enable_thinking": think}))
+                .expect("render");
+            prompts.push((name, think, tok.encode(&rendered)));
+        }
+    }
+
+    const N_GEN: usize = 256;
+    let mut implement_prompt = Vec::new();
+    let mut implement_want = Vec::new();
+    let mut costs = Costs::default();
+    {
+        let mut e = create(32768);
+        assert!(e.info().has_mtp, "qwen4exp has an MTP draft layer");
+        for (name, think, ids) in &prompts {
+            let t0 = Instant::now();
+            let want = greedy_reference(&mut e, ids, N_GEN).expect("greedy_reference");
+            let greedy_s = t0.elapsed().as_secs_f64();
+            let got = generate_with(&mut e, &req(ids, N_GEN), &mut costs, &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .expect("generate_with");
+            assert_eq!(got.finish, Finish::Length, "{name} think={think}");
+            assert_eq!(
+                got.tokens, want,
+                "{name} think={think}: speculative output differs from greedy_reference"
+            );
+            assert!(
+                got.stats.rounds > 0 && got.stats.drafted > 0 && got.stats.accepted > 0,
+                "{name} think={think}: expected speculative drafts ({:?})",
+                got.stats
+            );
+            println!(
+                "{name:12} think={think:<5} | greedy {greedy_s:.1}s | spec {:.1} tok/s | mean_draft {:.2} acc {:.2}",
+                (got.tokens.len() - 1) as f64 * 1000.0 / got.decode_ms,
+                got.stats.mean_draft,
+                got.stats.acceptance,
+            );
+            if name == "implement" && *think {
+                implement_prompt = ids.clone();
+                implement_want = want;
+            }
+        }
+    }
+
+    // Fill `max_seq` exactly: rounds near the end shorten their drafts and the output ends with `Finish::Length`.
+    const FILL_NEW: usize = 64;
+    let max_seq = implement_prompt.len() + FILL_NEW;
+    let mut e = create(max_seq);
+    assert_eq!(e.info().max_seq, max_seq);
+    let got = generate_with(
+        &mut e,
+        &req(&implement_prompt, FILL_NEW),
+        &mut costs,
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .expect("generate up to max_seq");
+    assert_eq!(got.finish, Finish::Length);
+    assert_eq!(got.tokens, implement_want[..FILL_NEW]);
+    assert!(got.stats.drafted > 0);
+    let err = generate_with(
+        &mut e,
+        &req(&implement_prompt, FILL_NEW + 1),
+        &mut costs,
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .expect_err("one token past max_seq must be refused");
+    assert_eq!(
+        err,
+        RuntimeError::ContextLength {
+            prompt: implement_prompt.len(),
+            max_new: FILL_NEW + 1,
+            max_seq,
+        }
+    );
+}

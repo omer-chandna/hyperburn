@@ -69,7 +69,7 @@ requests. One layer's misses are split by rows across all threads: gate + up, ba
 **Decode pass (T <= 16 columns).** Per MoE layer the GPU runs: router, post (ids, q8_1 activations, then a sequence flag),
 shared expert, wait A, grouped expert kernels, wait B, fetch, reduce. The host, per layer: wait for the flag; look the
 ids up; write the slot pointer table (null = computed on the CPU) and set A; compute the misses into a mapped buffer; set
-B. Prompt reading keeps M3's streaming path.
+B. Wider passes, which read prompts: `2026-12-26-m6-speculation-kv-prefill-design.md`, 4.3.
 
 A pass of one column, which is what decoding runs, does the same in fewer launches: router and post in one kernel
 (`k_router_post`); wait A (`k_hand_table`); the shared expert together with the grouped ones, one launch each for gate + up,
@@ -132,7 +132,8 @@ from there. The RAM tier is a cache: its memory is cut into places of an expert'
 decode pass an expert read from the files replaces the least used one of its size (lowest aged count, then least
 recently used). A place is reused only when nothing reads or writes it: no read under way into it, no background copy to
 VRAM from it, no use by the layer being served. The new expert counts as resident once all of it is there; a read that
-fails or is cancelled leaves the place empty. Wide passes (more than 16 columns) use the tier and do not change it.
+fails or is cancelled leaves the place empty. A wide pass (more than 16 columns) takes the place of an expert that is in
+VRAM as well, so that the two tiers hold more different experts between them.
 
 All experts a layer lacks are asked for at once through the host's read queue, before the CPU starts on those it has,
 and are computed as they arrive. One that cannot be read that way is read again directly, and only if that fails too

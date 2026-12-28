@@ -26,6 +26,7 @@
 
 #include "dequant.cuh"
 #include "expert_act.h"
+#include "qgemm_ll.cuh"
 #include "qgemv.cuh"
 #include "qtypes.h"
 
@@ -63,6 +64,13 @@ constexpr int kIdxPool = 4;         // attention.compress_ratios on attention la
 constexpr int kIdxTopK = 2048;      // attention.indexer.top_k
 constexpr int kIdxTopBlocks = kIdxTopK / kIdxPool;  // 512 selected blocks
 constexpr int kIdxBatch = 64;       // sparse columns scored per scratch slice
+
+// Uses [first, first + n) of a launch are of one expert, whose weights are at w. In a named namespace, as every type
+// that a kernel takes: the stubs of the kernels name it.
+struct ExpertTile {
+    const uint8_t* w;
+    int first, n;
+};
 
 // ---- ggml-cuda's elementwise forms (unary.cu:48-94, unary.cuh:98). Under -use_fast_math: sigmoid is
 // rcp.approx(1 + ex2.approx(-x log2 e)), silu div.approx(x, 1 + ex2.approx(...)).
@@ -104,17 +112,21 @@ __global__ void k_fast_math_probe(int* ok) {
 // ---- Token embedding (facts §3.1): rows of token_embd (Q5_K in Q4_K_M, Q6_K in Q6_K; gathered on the host),
 // dequantized as ggml's dequantize_row_q{5,6}_K, copied into the four residual streams. grid T, 256 threads.
 template <int code>
+__device__ __forceinline__ float embed_at(const uint8_t* row, int i) {
+    if constexpr (code == akd::kQtQ5_K) {
+        return akd::dequant_at<akd::kQtQ5_K>(row, i);
+    } else {
+        static_assert(code == akd::kQtQ6_K, "token_embd: Q5_K or Q6_K");
+        return akd::q6k_at(row + (i >> 8) * 210, i & 255);
+    }
+}
+
+template <int code>
 __global__ void __launch_bounds__(256) k_embed(const uint8_t* rows, size_t row_bytes, float* R) {
     const size_t c = blockIdx.x;
     const uint8_t* row = rows + c * row_bytes;
     for (int i = threadIdx.x; i < kD; i += blockDim.x) {
-        float v;
-        if constexpr (code == akd::kQtQ5_K) {
-            v = akd::dequant_at<akd::kQtQ5_K>(row, i);
-        } else {
-            static_assert(code == akd::kQtQ6_K, "k_embed: Q5_K or Q6_K");
-            v = akd::q6k_at(row + (i >> 8) * 210, i & 255);
-        }
+        const float v = embed_at<code>(row, i);
 #pragma unroll
         for (int s = 0; s < kHc; ++s) R[c * kDH + s * kD + i] = v;
     }
@@ -122,7 +134,15 @@ __global__ void __launch_bounds__(256) k_embed(const uint8_t* rows, size_t row_b
 
 // ---- Hyper-connection mix (facts §3.2, qwen4exp.cpp:362-433).
 // Grouped RMSNorm: per stream s, xn = (rsqrtf(sum(x^2) / d + eps) * x) * gamma (norm.cu rms_norm_f32 with the
-// fused multiply), written as f32 and as llama.cpp-exact q8_1 for the down_inject GEMV. grid (hc, T), 256 threads.
+// fused multiply), written as f32 and as llama.cpp-exact q8_1 for the down_inject GEMV.
+__device__ __forceinline__ float hc_inverse_norm(float ss, float eps) {
+    return rsqrtf(ss / static_cast<float>(kD) + eps);
+}
+__device__ __forceinline__ float hc_normed(float inv, float x, float gamma) {
+    return __fmul_rn(__fmul_rn(inv, x), gamma);
+}
+
+// grid (hc, T), 256 threads.
 __global__ void __launch_bounds__(256) k_hc_norm(const float* R, const float* gamma, float* xn, int8_t* xq, float* xd,
                                                  float eps) {
     __shared__ float sm[8];
@@ -137,12 +157,12 @@ __global__ void __launch_bounds__(256) k_hc_norm(const float* R, const float* ga
         ss = __fmaf_rn(v[j], v[j], ss);
     }
     ss = block_sum<8>(ss, sm);
-    const float inv = rsqrtf(ss / static_cast<float>(kD) + eps);
+    const float inv = hc_inverse_norm(ss, eps);
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const float y = __fmul_rn(__fmul_rn(inv, v[j]), gamma[s * kD + threadIdx.x + 256 * j]);
+        const float y = hc_normed(inv, v[j], gamma[s * kD + threadIdx.x + 256 * j]);
         const size_t base = c * kDH + s * kD + 32 * warp + 256 * j;  // this warp's 32-value block
         xn[base + lane] = y;
         akd::q8_1_ll_lane(y, xq + base, xd + base / 32, lane);
@@ -222,17 +242,43 @@ __global__ void __launch_bounds__(256) k_hc_post(float* R, const float* o, const
     R[c * kDH + idx] = hc_combine(R[c * kDH + idx], o[c * kD + i], inj[c * kHc + s]);
 }
 
+// ---- Columns that can be taken back. The kernels that advance a recurrent state (k_gdn_conv, k_gdn, k_ple_conv_add)
+// take `saved`, `due` and `save`. With `save` they compute T columns from the state, but keep their inputs in `saved`
+// and leave them out of the state. The next pass says how many of them were accepted: it first replays that many
+// (`due`) from `saved` into the state. So the state is the one before the last pass until the next one runs. Without
+// `save` the T columns go into the state at once, and nothing may be due.
+
 // ---- Gated DeltaNet (facts §3.7).
+constexpr int kLinearState = 3 * kConvC + kHv * kDk * kDk;  // floats: the conv's history, then the delta rule's state
+constexpr int kGdnSaved = kConvC + 2 * kHv;  // floats that a column saves: the conv's input, then beta and alpha
 // Causal conv (ssm-conv.cu: sumf = 0; sumf += x[j] * w[j] oldest first -> an FMA chain from 0; sumf += 0 (no bias);
-// silu) over T columns; state [3][C] oldest first, advanced; w [C][4] (ggml ssm_conv1d [4, C]). grid C / 128, 128.
-__global__ void __launch_bounds__(128) k_gdn_conv(const float* in, int in_stride, float* state, const float* w,
-                                                  float* out, int T) {
+// silu) over the `due` columns of saved [due][kGdnSaved] and T columns of `in`: out [due + T][C]; state [3][C] oldest
+// first; w [C][4] (ggml ssm_conv1d [4, C]). ba [due + T][64], for k_gdn: the caller wrote the last T, this fills in
+// the first. A thread has read the replayed columns of its channel when it saves its own over them.
+// grid C / 128, with `save` kGdnSaved / 128 rounded up; 128 threads.
+__global__ void __launch_bounds__(128) k_gdn_conv(const float* in, int in_stride, float* ba, float* state,
+                                                  const float* w, float* out, int T, float* saved, int due,
+                                                  bool save) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= kConvC) return;
+    if (ch >= kConvC) {
+        if (!save || ch >= kGdnSaved) return;
+        float* own = ba + static_cast<size_t>(due) * 2 * kHv;
+        const int i = ch - kConvC;
+        for (int c = 0; c < due; ++c) ba[c * 2 * kHv + i] = saved[static_cast<size_t>(c) * kGdnSaved + ch];
+        for (int c = 0; c < T; ++c) saved[static_cast<size_t>(c) * kGdnSaved + ch] = own[c * 2 * kHv + i];
+        return;
+    }
     float s0 = state[ch], s1 = state[kConvC + ch], s2 = state[2 * kConvC + ch];
+    float k0 = s0, k1 = s1, k2 = s2;  // the state to keep
     const float4 ww = reinterpret_cast<const float4*>(w)[ch];
-    for (int c = 0; c < T; ++c) {
-        const float xn = in[static_cast<size_t>(c) * in_stride + ch];
+    for (int c = 0; c < due + T; ++c) {
+        float xn;
+        if (c < due) {
+            xn = saved[static_cast<size_t>(c) * kGdnSaved + ch];
+        } else {
+            xn = in[static_cast<size_t>(c - due) * in_stride + ch];
+            if (save) saved[static_cast<size_t>(c - due) * kGdnSaved + ch] = xn;
+        }
         float y = __fmaf_rn(s0, ww.x, 0.0f);
         y = __fmaf_rn(s1, ww.y, y);
         y = __fmaf_rn(s2, ww.z, y);
@@ -242,10 +288,16 @@ __global__ void __launch_bounds__(128) k_gdn_conv(const float* in, int in_stride
         s0 = s1;
         s1 = s2;
         s2 = xn;
+        if (!save || c < due) {
+            k0 = s0;
+            k1 = s1;
+            k2 = s2;
+        }
     }
-    state[ch] = s0;
-    state[kConvC + ch] = s1;
-    state[2 * kConvC + ch] = s2;
+    if (save && due == 0) return;
+    state[ch] = k0;
+    state[kConvC + ch] = k1;
+    state[2 * kConvC + ch] = k2;
 }
 
 // 8-lane sum (the lanes of one state row in k_gdn).
@@ -284,17 +336,17 @@ __device__ __forceinline__ float dot8(const float4* m, const float4* qq) {
     return sum8(o);
 }
 
-// Gated delta rule over T columns (qwen35's k_gdn layout without its replay / snapshot machinery: greedy-only engine,
-// ruling M3-R4). grid (Hv, Dk / 32), 256 threads; each warp holds 4 state rows j of value head h in registers, 8 lanes
-// per row. Value head h reads key head h % Hk. conv [T][C] = [q | k | v]; ba [T][64] = [beta 32 | alpha 32] (merged
-// order, facts §3.7). Per column, as llama.cpp's graph: q, k = build_gdn_l2_norm = (rsqrtf(sum / 128 + eps / 128) * x)
-// * 1/sqrt(128) (models.h:14-18); decay = expf(softplus(alpha + dt_bias) * ssm_a); beta = sigmoid; o = (S q) /
-// sqrt(128) (gated_delta_net.cu).
+// Gated delta rule over the columns that k_gdn_conv left in conv [due + T][C] = [q | k | v] and ba [due + T][64] =
+// [beta 32 | alpha 32] (merged order, facts §3.7); out [T][kDInner] has the last T. Replayed columns take the same path
+// through the code as all others, so they give the same bits. grid (Hv, Dk / 32), 256 threads; each warp holds 4 state
+// rows j of value head h in registers, 8 lanes per row. Value head h reads key head h % Hk. Per column, as llama.cpp's
+// graph: q, k = build_gdn_l2_norm = (rsqrtf(sum / 128 + eps / 128) * x) * 1/sqrt(128) (models.h:14-18); decay =
+// expf(softplus(alpha + dt_bias) * ssm_a); beta = sigmoid; o = (S q) / sqrt(128) (gated_delta_net.cu).
 constexpr int kSub = 8;
 constexpr int kGdnRows = 32;
 __global__ void __launch_bounds__(256) k_gdn(const float* conv, const float* ba, const float* dt_bias,
                                              const float* ssm_a, float* state, float* out, int T, float eps_n,
-                                             float qk_scale) {
+                                             float qk_scale, int due, bool save) {
     __shared__ __align__(16) float qs[kSub][kDk];
     __shared__ __align__(16) float ks[kSub][kDk];
     __shared__ float vs[kSub][kGdnRows];
@@ -313,8 +365,10 @@ __global__ void __launch_bounds__(256) k_gdn(const float* conv, const float* ba,
     float4 m[4];
 #pragma unroll
     for (int q = 0; q < 4; ++q) m[q] = *reinterpret_cast<const float4*>(Srow + d0 + 32 * q);
-    for (int c0 = 0; c0 < T; c0 += kSub) {
-        const int n = min(kSub, T - c0);
+    const int cols = due + T;
+    const int keep = save ? due : cols;  // the state has these columns
+    for (int c0 = 0; c0 < cols; c0 += kSub) {
+        const int n = min(kSub, cols - c0);
         __syncthreads();
         if (warp < n) {
             const int c = c0 + warp;
@@ -347,20 +401,27 @@ __global__ void __launch_bounds__(256) k_gdn(const float* conv, const float* ba,
             }
         }
         __syncthreads();
-        for (int cc = 0; cc < n; ++cc) {
-            float4 kk[4], qq[4];
+        // Up to the state to keep, and on from there: the loop over the columns has no check for it.
+        for (int cc = 0; cc < n;) {
+            const int end = keep > c0 + cc && keep < c0 + n ? keep - c0 : n;
+            const bool put = sub == 0 && c0 + cc >= due;
+            for (; cc < end; ++cc) {
+                float4 kk[4], qq[4];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                kk[q] = *reinterpret_cast<const float4*>(&ks[cc][d0 + 32 * q]);
-                qq[q] = *reinterpret_cast<const float4*>(&qs[cc][d0 + 32 * q]);
+                for (int q = 0; q < 4; ++q) {
+                    kk[q] = *reinterpret_cast<const float4*>(&ks[cc][d0 + 32 * q]);
+                    qq[q] = *reinterpret_cast<const float4*>(&qs[cc][d0 + 32 * q]);
+                }
+                gdn_step8(m, kk, sdecay[cc], sbeta[cc], vs[cc][rl]);
+                const float oj = dot8(m, qq);
+                if (put) out[static_cast<size_t>(c0 + cc - due) * kDInner + h * kDk + j] = oj * qk_scale;
             }
-            gdn_step8(m, kk, sdecay[cc], sbeta[cc], vs[cc][rl]);
-            const float oj = dot8(m, qq);
-            if (sub == 0) out[static_cast<size_t>(c0 + cc) * kDInner + h * kDk + j] = oj * qk_scale;
+            if (c0 + cc == keep) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) *reinterpret_cast<float4*>(Srow + d0 + 32 * q) = m[q];
+            }
         }
     }
-#pragma unroll
-    for (int q = 0; q < 4; ++q) *reinterpret_cast<float4*>(Srow + d0 + 32 * q) = m[q];
 }
 
 // Output gate per value head: y = sigmoid(z) * ((rsqrtf(sum / 128 + eps) * o) * w) (build_norm_gated,
@@ -388,14 +449,11 @@ __global__ void __launch_bounds__(128) k_gdn_gated_norm(const float* o, const fl
 // powf(1e7, -2/64) from the host, cosf / sinf, x0 cos - x1 sin as two rounded products and a subtraction, x0 sin + x1
 // cos as fma(x0, sin, cos x1) (its PTX). k and v go to the fp16 cache at pos0 + c; q is written compact [c][Hq][256].
 // One warp per head (Hq query heads, then Hkv key heads); lanes hold dims lane + 32 j. qg columns [Hq x (q | gate)]
-// (8192), k / v columns [Hkv x 256]. grid ((Hq + Hkv + 7) / 8, T), 256 threads.
-__global__ void __launch_bounds__(256) k_attn_prep(const float* qg, const float* kin, const float* vin,
-                                                   const float* qw, const float* kw, float* qout, __half* kc,
-                                                   __half* vc, int pos0, float eps, float theta_scale) {
+// (8192), k / v columns [Hkv x 256]. One head of column c.
+__device__ __forceinline__ void attn_prep_head(int head, int c, const float* qg, const float* kin, const float* vin,
+                                               const float* qw, const float* kw, float* qout, __half* kc, __half* vc,
+                                               int pos0, float eps, float theta_scale) {
     const int lane = threadIdx.x & 31;
-    const int head = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int c = blockIdx.y;
-    if (head >= kHq + kHkv) return;
     const bool isk = head >= kHq;
     const int hh = isk ? head - kHq : head;
     const float* src = isk ? kin + static_cast<size_t>(c) * kHkv * kHd + hh * kHd
@@ -434,10 +492,28 @@ __global__ void __launch_bounds__(256) k_attn_prep(const float* qg, const float*
     }
 }
 
+// grid ((Hq + Hkv + 7) / 8, T), 256 threads.
+__global__ void __launch_bounds__(256) k_attn_prep(const float* qg, const float* kin, const float* vin,
+                                                   const float* qw, const float* kw, float* qout, __half* kc,
+                                                   __half* vc, int pos0, float eps, float theta_scale) {
+    const int head = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (head >= kHq + kHkv) return;
+    attn_prep_head(head, blockIdx.y, qg, kin, vin, qw, kw, qout, kc, vc, pos0, eps, theta_scale);
+}
+
+// Its key heads alone, which fill the cache. grid T, 32 * Hkv threads.
+__global__ void __launch_bounds__(32 * kHkv) k_attn_keys(const float* kin, const float* vin, const float* kw,
+                                                         __half* kc, __half* vc, int pos0, float eps,
+                                                         float theta_scale) {
+    attn_prep_head(kHq + (threadIdx.x >> 5), blockIdx.x, nullptr, kin, vin, nullptr, kw, nullptr, kc, vc, pos0, eps,
+                   theta_scale);
+}
+
 // Dense causal attention, one block per (group of kAttnNr query heads, column): the column sees keys
 // [0, pos0 + c]; query head h reads KV head h / 8. Eight warps take keys in turn with an online softmax (scores
 // q k / 16, expf), merged in shared memory; then y = sigmoid(gate) * o (the fused sigmoid-multiply), f32
-// [c][Hq * 256]. Lanes hold 8 contiguous dims (one 16-byte fp16 load per key). grid (Hq / kAttnNr, T), 256 threads.
+// [c][Hq * 256]. Lanes hold 8 contiguous dims (one 16-byte fp16 load per key). What is fused is written out, as in
+// k_attn_columns, which must give the same bits. grid (Hq / kAttnNr, T), 256 threads.
 constexpr int kAttnNr = 4;
 __global__ void __launch_bounds__(256) k_attn(const float* q, const __half* kc, const __half* vc, const float* qg,
                                               float* y, int pos0) {
@@ -483,7 +559,7 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const __half* kc, 
         for (int r = 0; r < kAttnNr; ++r) {
             float dot = 0.f;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) dot += qr[r][j] * kf[j];
+            for (int j = 0; j < 8; ++j) dot = __fmaf_rn(qr[r][j], kf[j], dot);
             dots[r] = dot;
         }
 #pragma unroll
@@ -496,9 +572,9 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const __half* kc, 
             const float mn = fmaxf(m[r], dots[r]);
             const float corr = g_exp(m[r] - mn);
             const float p = g_exp(dots[r] - mn);
-            l[r] = l[r] * corr + p;
+            l[r] = __fmaf_rn(corr, l[r], p);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) acc[r][j] = acc[r][j] * corr + p * vf[j];
+            for (int j = 0; j < 8; ++j) acc[r][j] = __fmaf_rn(corr, acc[r][j], __fmul_rn(p, vf[j]));
             m[r] = mn;
         }
     }
@@ -520,8 +596,8 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const __half* kc, 
         float L = 0.f, o = 0.f;
         for (int w = 0; w < 8; ++w) {
             const float e = sm_l[w][r] > 0.f ? g_exp(sm_m[w][r] - M) : 0.f;
-            L += sm_l[w][r] * e;
-            o += sm_o[w][r][dd] * e;
+            L = __fmaf_rn(sm_l[w][r], e, L);
+            o = __fmaf_rn(sm_o[w][r][dd], e, o);
         }
         const int h = h0 + r;
         const float val = o / L;
@@ -646,6 +722,7 @@ __global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score
     __shared__ int si[kIdxTopBlocks];
     __shared__ float cv[kIdxTopBlocks];
     __shared__ int ci[kIdxTopBlocks];
+    __shared__ int n_cand;
     const int c = blockIdx.x;
     const int tid = threadIdx.x;
     const int n_vis = (pos0 + c + 1) / kIdxPool;
@@ -653,6 +730,7 @@ __global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score
 
     sv[tid] = sc[tid];
     si[tid] = tid;
+    if (tid == 0) n_cand = 0;
     __syncthreads();
     // Bitonic sort (sv, si) descending by idx_better (sv[0] best, sv[511] 512th best).
     for (int k = 2; k <= kIdxTopBlocks; k <<= 1) {
@@ -675,12 +753,9 @@ __global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score
         }
     }
 
-    for (int b0 = kIdxTopBlocks; b0 < n_vis; b0 += kIdxTopBlocks) {
-        const int b = b0 + tid;
-        if (b < n_vis) {
-            cv[tid] = sc[b];
-            ci[tid] = b;
-        } else {
+    auto flush_cand = [&]() {
+        const int nc = n_cand;
+        if (tid >= nc) {
             cv[tid] = -INFINITY;
             ci[tid] = 0x7fffffff;
         }
@@ -723,7 +798,35 @@ __global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score
             }
             __syncthreads();
         }
+        if (tid == 0) n_cand = 0;
+        __syncthreads();
+    };
+
+    // Threshold-filtered scan: only elements beating the current 512th-best (sv[511], si[511]) enter cv,
+    // cutting bitonic sorts at 256K (65,536 blocks) from 127 down to ~5 while keeping exact bits.
+    for (int b0 = kIdxTopBlocks; b0 < n_vis; b0 += kIdxTopBlocks) {
+        const int b = b0 + tid;
+        const float v = b < n_vis ? sc[b] : -INFINITY;
+        float tv = sv[kIdxTopBlocks - 1];
+        int ti = si[kIdxTopBlocks - 1];
+        bool beats = (b < n_vis) && (isnan(tv) || idx_better(v, b, tv, ti));
+        const int cur_cand = n_cand;
+        const int cnt = __syncthreads_count(beats);
+        if (cnt == 0) continue;
+        if (cur_cand + cnt > kIdxTopBlocks) {
+            flush_cand();
+            tv = sv[kIdxTopBlocks - 1];
+            ti = si[kIdxTopBlocks - 1];
+            beats = (b < n_vis) && (isnan(tv) || idx_better(v, b, tv, ti));
+        }
+        if (beats) {
+            const int dst = atomicAdd(&n_cand, 1);
+            cv[dst] = v;
+            ci[dst] = b;
+        }
+        __syncthreads();
     }
+    if (n_cand > 0) flush_cand();
 
     // Canonical ascending block-index order for sparse attention.
     for (int k = 2; k <= kIdxTopBlocks; k <<= 1) {
@@ -742,104 +845,6 @@ __global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score
         }
     }
     sel[static_cast<size_t>(c) * kIdxTopBlocks + tid] = si[tid];
-}
-
-// Sparse causal attention over the 512 selected blocks (2048 cells) + open-block tail ((pos0 + c + 1) % 4 cells).
-// Same arithmetic and layout as k_attn. grid (Hq / kAttnNr, n_cols), 256 threads.
-__global__ void __launch_bounds__(256) k_attn_sparse(const float* q, const __half* kc, const __half* vc,
-                                                     const float* qg, const int* sel, float* y, int pos0) {
-    __shared__ float sm_m[8][kAttnNr];
-    __shared__ float sm_l[8][kAttnNr];
-    __shared__ float sm_o[8][kAttnNr][kHd];
-    const int h0 = blockIdx.x * kAttnNr;
-    const int g = h0 / (kHq / kHkv);
-    const int c = blockIdx.y;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int r = pos0 + c;
-    const int tail = (r + 1) & (kIdxPool - 1);
-    const int tail_base = (r + 1) - tail;
-    const int n_cells = kIdxTopK + tail;
-    const int* sel_c = sel + static_cast<size_t>(c) * kIdxTopBlocks;
-    float qr[kAttnNr][8], acc[kAttnNr][8], m[kAttnNr], l[kAttnNr];
-#pragma unroll
-    for (int ri = 0; ri < kAttnNr; ++ri) {
-        m[ri] = -1.0e30f;
-        l[ri] = 0.f;
-        const float* qh = q + (static_cast<size_t>(c) * kHq + h0 + ri) * kHd + lane * 8;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            qr[ri][j] = qh[j] * 0.0625f;
-            acc[ri][j] = 0.f;
-        }
-    }
-    for (int u = warp; u < n_cells; u += 8) {
-        const int t = (u < kIdxTopK) ? (sel_c[u >> 2] * kIdxPool + (u & 3)) : (tail_base + (u - kIdxTopK));
-        const size_t off = (static_cast<size_t>(t) * kHkv + g) * kHd + lane * 8;
-        const uint4 kraw = *reinterpret_cast<const uint4*>(kc + off);
-        const uint4 vraw = *reinterpret_cast<const uint4*>(vc + off);
-        const __half2* k2 = reinterpret_cast<const __half2*>(&kraw);
-        const __half2* v2 = reinterpret_cast<const __half2*>(&vraw);
-        float kf[8], vf[8];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 a = __half22float2(k2[j]);
-            const float2 b = __half22float2(v2[j]);
-            kf[2 * j] = a.x;
-            kf[2 * j + 1] = a.y;
-            vf[2 * j] = b.x;
-            vf[2 * j + 1] = b.y;
-        }
-        float dots[kAttnNr];
-#pragma unroll
-        for (int ri = 0; ri < kAttnNr; ++ri) {
-            float dot = 0.f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) dot += qr[ri][j] * kf[j];
-            dots[ri] = dot;
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-#pragma unroll
-            for (int ri = 0; ri < kAttnNr; ++ri) dots[ri] += __shfl_xor_sync(0xffffffff, dots[ri], o);
-        }
-#pragma unroll
-        for (int ri = 0; ri < kAttnNr; ++ri) {
-            const float mn = fmaxf(m[ri], dots[ri]);
-            const float corr = g_exp(m[ri] - mn);
-            const float p = g_exp(dots[ri] - mn);
-            l[ri] = l[ri] * corr + p;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) acc[ri][j] = acc[ri][j] * corr + p * vf[j];
-            m[ri] = mn;
-        }
-    }
-#pragma unroll
-    for (int ri = 0; ri < kAttnNr; ++ri) {
-        if (lane == 0) {
-            sm_m[warp][ri] = m[ri];
-            sm_l[warp][ri] = l[ri];
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) sm_o[warp][ri][lane * 8 + j] = acc[ri][j];
-    }
-    __syncthreads();
-    for (int idx = threadIdx.x; idx < kAttnNr * kHd; idx += blockDim.x) {
-        const int ri = idx / kHd;
-        const int dd = idx - ri * kHd;
-        float M = -1.0e30f;
-        for (int w = 0; w < 8; ++w) M = fmaxf(M, sm_m[w][ri]);
-        float L = 0.f, o = 0.f;
-        for (int w = 0; w < 8; ++w) {
-            const float e = sm_l[w][ri] > 0.f ? g_exp(sm_m[w][ri] - M) : 0.f;
-            L += sm_l[w][ri] * e;
-            o += sm_o[w][ri][dd] * e;
-        }
-        const int h = h0 + ri;
-        const float val = o / L;
-        const float gate = qg[static_cast<size_t>(c) * kHq * 2 * kHd + h * 2 * kHd + kHd + dd];
-        y[static_cast<size_t>(c) * kHq * kHd + h * kHd + dd] = __fmul_rn(g_sigmoid(gate), val);
-    }
 }
 
 // ---- MoE (facts §3.9).
@@ -978,24 +983,6 @@ __global__ void __launch_bounds__(256) k_moe_reduce(const float* ybuf, const flo
     out[c * kD + i] = moe_sum(y, w + c * kNUsed, sh[c * kD + i], sg[c]);
 }
 
-// Gathers the q8_1 activation columns cols[0..n) of K values (xd: K / 32 per column) into consecutive columns.
-// grid n, 256 threads.
-__global__ void __launch_bounds__(256) k_gather_q8(const int8_t* xq, const float* xd, const int* cols, int8_t* oq,
-                                                   float* od, int K) {
-    const size_t src = cols[blockIdx.x];
-    const size_t dst = blockIdx.x;
-    for (int i = threadIdx.x * 4; i < K; i += blockDim.x * 4) {
-        *reinterpret_cast<int*>(oq + dst * K + i) = *reinterpret_cast<const int*>(xq + src * K + i);
-    }
-    for (int i = threadIdx.x; i < K / 32; i += blockDim.x) od[dst * (K / 32) + i] = xd[src * (K / 32) + i];
-}
-
-// Scatters consecutive d-value columns y[0..n) to ybuf + slot[i] * d. grid n, 256 threads.
-__global__ void __launch_bounds__(256) k_scatter(const float* y, const int* slot, float* ybuf) {
-    const size_t dst = slot[blockIdx.x];
-    for (int i = threadIdx.x; i < kD; i += blockDim.x) ybuf[dst * kD + i] = y[static_cast<size_t>(blockIdx.x) * kD + i];
-}
-
 // ---- PLE (facts §3.6, qwen4exp.cpp:1540-1647).
 // Dequantizes 16 rows per column (IQ4_NL in Q4_K_M, Q8_0 in Q6_K) into e [T][2048].
 // grid (kPleHeads, T), 128 threads.
@@ -1074,14 +1061,26 @@ __global__ void __launch_bounds__(256) k_ple_gate_norm(const float* key, const f
 }
 
 // Dilated depthwise causal conv (K = 4, dilation = 3, hist = 9) + silu + residual update R += gv + silu(conv).
-// state [kPleHist][kDH] oldest first, advanced; w [kDH][4] F16 (ggml ple_conv1d [4, 8192]). grid kDH / 128, 128.
+// state [kPleHist][kDH] oldest first; w [kDH][4] F16 (ggml ple_conv1d [4, 8192]); saved [due][kDH] has columns of nv.
+// grid kDH / 128, 128.
 __global__ void __launch_bounds__(128) k_ple_conv_add(const float* nv, const float* gv, float* state, const __half* w,
-                                                      float* R, int T) {
+                                                      float* R, int T, float* saved, int due, bool save) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= kDH) return;
-    float h0 = state[0 * kDH + ch], h1 = state[1 * kDH + ch], h2 = state[2 * kDH + ch];
-    float h3 = state[3 * kDH + ch], h4 = state[4 * kDH + ch], h5 = state[5 * kDH + ch];
-    float h6 = state[6 * kDH + ch], h7 = state[7 * kDH + ch], h8 = state[8 * kDH + ch];
+    float h[kPleHist];
+#pragma unroll
+    for (int i = 0; i < kPleHist; ++i) h[i] = state[i * kDH + ch];
+    const auto push = [&h](float x) {
+#pragma unroll
+        for (int i = 0; i + 1 < kPleHist; ++i) h[i] = h[i + 1];
+        h[kPleHist - 1] = x;
+    };
+    const auto store = [&] {
+#pragma unroll
+        for (int i = 0; i < kPleHist; ++i) state[i * kDH + ch] = h[i];
+    };
+    for (int c = 0; c < due; ++c) push(saved[static_cast<size_t>(c) * kDH + ch]);
+    if (due > 0) store();
     const float w0 = __half2float(w[4 * ch + 0]);
     const float w1 = __half2float(w[4 * ch + 1]);
     const float w2 = __half2float(w[4 * ch + 2]);
@@ -1089,31 +1088,16 @@ __global__ void __launch_bounds__(128) k_ple_conv_add(const float* nv, const flo
     for (int c = 0; c < T; ++c) {
         const size_t idx = static_cast<size_t>(c) * kDH + ch;
         const float xn = nv[idx];
-        float y = __fmaf_rn(h0, w0, 0.0f);
-        y = __fmaf_rn(h3, w1, y);
-        y = __fmaf_rn(h6, w2, y);
+        if (save) saved[idx] = xn;
+        float y = __fmaf_rn(h[0], w0, 0.0f);
+        y = __fmaf_rn(h[3], w1, y);
+        y = __fmaf_rn(h[6], w2, y);
         y = __fmaf_rn(xn, w3, y);
         const float co = g_silu(y);
         R[idx] = __fadd_rn(R[idx], __fadd_rn(gv[idx], co));
-        h0 = h1;
-        h1 = h2;
-        h2 = h3;
-        h3 = h4;
-        h4 = h5;
-        h5 = h6;
-        h6 = h7;
-        h7 = h8;
-        h8 = xn;
+        push(xn);
     }
-    state[0 * kDH + ch] = h0;
-    state[1 * kDH + ch] = h1;
-    state[2 * kDH + ch] = h2;
-    state[3 * kDH + ch] = h3;
-    state[4 * kDH + ch] = h4;
-    state[5 * kDH + ch] = h5;
-    state[6 * kDH + ch] = h6;
-    state[7 * kDH + ch] = h7;
-    state[8 * kDH + ch] = h8;
+    if (!save) store();
 }
 
 // ---- Argmax over n logits per column (ties to the lower index): grid (ceil(n / 4096), T), then k_argmax_final.
@@ -1137,22 +1121,6 @@ __global__ void __launch_bounds__(128) k_gemv_ll(const uint8_t* W, const int8_t*
     const int per_block = (blockDim.x >> 5) * akd::qgemv_ll_rows_per_warp(code);
     const int row0 = blockIdx.x * per_block;
     if (row0 >= rows || c0 >= ncols) return;
-    akd::qgemv_ll_rows_mc<code, NC>(W + static_cast<size_t>(row0) * akd::qt_bytes(code, static_cast<size_t>(K)),
-                                    xq + static_cast<size_t>(c0) * K, xd + static_cast<size_t>(c0) * (K >> 5),
-                                    y + static_cast<size_t>(c0) * ystride + row0, ystride, min(per_block, rows - row0),
-                                    K, min(NC, ncols - c0));
-}
-
-// Same GEMV reading the expert's base address from the GPU indirection table `ptrs[slot_idx] + mat_off`.
-template <int code, int NC>
-__global__ void __launch_bounds__(128) k_gemv_ll_ind(const uint8_t* const* ptrs, int slot_idx, size_t mat_off,
-                                                     const int8_t* xq, const float* xd, float* y, int ystride, int rows,
-                                                     int K, int ncols) {
-    const int c0 = blockIdx.y * NC;
-    const int per_block = (blockDim.x >> 5) * akd::qgemv_ll_rows_per_warp(code);
-    const int row0 = blockIdx.x * per_block;
-    if (row0 >= rows || c0 >= ncols) return;
-    const uint8_t* W = ptrs[slot_idx] + mat_off;
     akd::qgemv_ll_rows_mc<code, NC>(W + static_cast<size_t>(row0) * akd::qt_bytes(code, static_cast<size_t>(K)),
                                     xq + static_cast<size_t>(c0) * K, xd + static_cast<size_t>(c0) * (K >> 5),
                                     y + static_cast<size_t>(c0) * ystride + row0, ystride, min(per_block, rows - row0),
@@ -1195,7 +1163,7 @@ __device__ __forceinline__ void expert_group_block(const uint8_t* expert, int bx
 
 // N matrices of every pair's expert, matrix m at ptrs[p] + off_m, each times the q8_1 column p / pairs_per_x of xq, xd
 // (8: the pair's token column; 1: a column of its own). Writes y_m[p * rows + row], with the row arithmetic of
-// k_gemv_ll_ind. off1 and y1 are unused if N is 1. grid expert_group_grid(code, N, rows, pairs).
+// k_gemv_ll. off1 and y1 are unused if N is 1. grid expert_group_grid(code, N, rows, pairs).
 template <int code, int N>
 __global__ void __launch_bounds__(kExpertGroupThreads)
     k_expert_gemv_group(const uint8_t* const* ptrs, size_t off0, size_t off1, int pairs_per_x, const int8_t* xq,
@@ -1212,6 +1180,69 @@ __global__ void __launch_bounds__(256)
     if (!ptrs[blockIdx.y]) return;
     const size_t b0 = static_cast<size_t>(blockIdx.y) * kFf + blockIdx.x * 256;
     swiglu_expert_block(gate + b0, up + b0, yq + b0, yd + b0 / 32);
+}
+
+// ---- The experts of a wide pass (qwen4exp_wide.cuh): one launch for all uses of a block's experts, in tiles of
+// columns of one expert (qgemm_ll.cuh).
+
+// What of an expert a launch computes.
+enum ExpertPart {
+    kGateUp,  // gate and up, when they have one format
+    kOneIn,   // gate or up
+    kDown,
+};
+
+// uses[u] is a use of an expert: column * 8 + k, its k-th choice. A tile computes uses[first .. first + n). In kGateUp
+// and kOneIn, a use's input is its column of xq, xd, and its output goes to y[u * rows]. In kDown, its input is column
+// u and its output goes to y[uses[u] * rows]. Matrix m of an expert lies at w + off_m; off1 and y1 are for kGateUp's
+// up. The values are those of k_gemv_ll. rows is a multiple of R. grid (tiles, matrices * blocks of
+// qgemm_ll_rows_per_block(K) rows), qgemm_ll_threads(R) threads.
+__host__ __device__ constexpr int expert_tile_K(int part) { return part == kDown ? kFf : kD; }
+
+template <int code, int R, int C, int part>
+__global__ void __launch_bounds__(akd::qgemm_ll_threads(R))
+    k_expert_tiles(const ExpertTile* tiles, const int* uses, size_t off0, size_t off1, const int8_t* xq,
+                   const float* xd, float* y0, float* y1, int rows) {
+    constexpr int K = expert_tile_K(part);
+    constexpr int per_block = akd::qgemm_ll_rows_per_block(K);
+    constexpr size_t row_bytes = K / akd::QgTile<code>::kGroup * akd::QgTile<code>::kGroupBytes;
+    const ExpertTile tile = tiles[blockIdx.x];
+    const int blocks = (rows + per_block - 1) / per_block;
+    const bool second = part == kGateUp && static_cast<int>(blockIdx.y) >= blocks;
+    // The columns from n on repeat the last one: what they give is not stored.
+    akd::QgPick<akd::QgActQ8, C> cols;
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const int u = tile.first + min(c, tile.n - 1);
+        cols.x[c] = akd::QgActQ8{xq, xd}.at(static_cast<size_t>(part == kDown ? u : uses[u] / kNUsed) * K);
+    }
+    const int begin = (static_cast<int>(blockIdx.y) - (second ? blocks : 0)) * per_block;
+    const int end = min(rows, begin + per_block);
+    float* y = second ? y1 : y0;
+    for (int row0 = begin + static_cast<int>(threadIdx.x >> 5) * R; row0 < end; row0 += 16) {
+        const uint8_t* w = tile.w + (second ? off1 : off0) + static_cast<size_t>(row0) * row_bytes;
+        akd::qgemm_ll_tile<code, R, K>([=](int r) { return w + r * row_bytes; }, cols, [=](int r, int c, float v) {
+            if (c >= tile.n) return;
+            const int u = tile.first + c;
+            y[static_cast<size_t>(part == kDown ? uses[u] : u) * rows + row0 + r] = v;
+        });
+    }
+}
+
+// Copies n words between VRAM and pinned memory. For what the compute stream needs at once: a copy command would queue
+// behind the experts' copies, which take milliseconds. grid (n + 255) / 256, 256 threads.
+__global__ void __launch_bounds__(256) k_move_words(const int* from, int* to, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) to[i] = static_cast<const volatile int*>(from)[i];
+}
+
+// Takes outputs the CPU computed: place from[i].x of `out`, in host memory, is use from[i].y. grid (kD / 256, n), 256
+// threads.
+__global__ void __launch_bounds__(256) k_cpu_outputs(const float* out, const int2* from, float* ybuf) {
+    const int2 at = from[blockIdx.y];
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const volatile float* from_host = out + static_cast<size_t>(at.x) * kD;
+    ybuf[static_cast<size_t>(at.y) * kD + i] = from_host[i];
 }
 
 template <int code, int NC>

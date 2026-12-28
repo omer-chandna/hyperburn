@@ -14,7 +14,7 @@
 namespace akd::ref {
 
 // out[0..K) = row dequantized as ggml's dequantize_row_* computes it (ggml-quants.c, MSVC build: no FMA
-// contraction). code: kQtQ5_K, kQtIQ4_XS, kQtIQ4_NL, kQtBF16 or kQtF16; K a multiple of the block size.
+// contraction). code: kQtQ5_K, kQtQ6_K, kQtIQ4_XS, kQtIQ4_NL, kQtBF16 or kQtF16; K a multiple of the block size.
 void dequant_row(int code, const uint8_t* row, float* out, int K);
 
 // llama.cpp's quantize_q8_1 (ggml-cuda/quantize.cu:128-156) over K values (a multiple of 32): per 32-value block
@@ -30,6 +30,10 @@ float div_approx_ftz(float a, float b, const float* rcp_mant);
 // One output of qgemv_ll_rows_mc: row . column for code kQtQ8_0, kQtQ4_K, kQtQ5_K, kQtQ6_K or kQtIQ4_XS, with q8_1
 // activations xq[K], xd[K / 32].
 float qgemv_ll_dot(int code, const uint8_t* row, const int8_t* xq, const float* xd, int K);
+
+// One output of qwen4exp's trunk Q8_0 products (qwen4exp_tc.cuh): exact 32-value integer dot per Q8_0 block,
+// accumulated sequentially over blocks b = 0 .. K/32 - 1 via std::fma(h2f(blk) * xd[b], float(sumi), acc).
+float qgemv_q8_0_s32_dot(const uint8_t* row, const int8_t* xq, const float* xd, int K);
 
 // One output of fgemv_rows_mc: row . x for code kQtBF16 or kQtF32, f32 activations.
 float fgemv_dot(int code, const uint8_t* row, const float* x, int K);

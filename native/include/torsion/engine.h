@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define TORSION_ABI_VERSION 4u
+#define TORSION_ABI_VERSION 5u
 
 /* ABI version of the native library; the host refuses to run on a mismatch. */
 uint32_t torsion_abi_version(void);
@@ -51,6 +51,13 @@ typedef struct {
     int32_t vocab, n_layers, d_model, max_seq, has_mtp, max_cols, n_snapshot_slots;
     uint64_t vram_bytes;
 } torsion_model_info;
+
+/* Token sampling settings for set_sampling (temperature == 0, top_p == 0 or top_k == 1 is greedy). */
+typedef struct {
+    float temperature, top_p;
+    int32_t top_k;
+    uint64_t seed;
+} torsion_sampling;
 
 /* Take a snapshot of the sequence prefix [0, pos) into `slot`. */
 typedef struct {
@@ -165,8 +172,9 @@ typedef struct {
  * layers) of `layer_hits` and `expert_uses` (NULL = no detail) and `n_experts` to the experts per layer
  * of `expert_uses`. The engine always sets both to its real counts and fills min(capacity, count) layers
  * of the arrays that are not NULL; expert_uses only if `n_experts` was its real count.
- * A prefill may read its prompt a second time if experts took too long to come. The counts of uses (hits, layer_hits,
- * cpu_uses, expert_uses) are then those of the second time alone; all others are of what was really done. */
+ * A pass of any call (prefill, forward, round) may run a second time if experts took too long to come. The counts of
+ * uses (hits, layer_hits, cpu_uses, expert_uses) are then those of the second time alone; all others are of what was
+ * really done. */
 typedef struct {
     /* By the tier the expert was found in (TORSION_TIER_*), wherever it was then computed. hits counts uses, one per
      * column and chosen expert. bytes_in[RAM] was copied to VRAM, bytes_in[FILE] was read from the files. */
@@ -177,7 +185,8 @@ typedef struct {
     double cpu_ms;     /* time the CPU spent computing experts, file reads excluded */
     uint64_t cpu_uses; /* uses computed on the CPU, a part of the sum of hits */
     uint64_t promoted; /* experts copied to VRAM in the background, for later tokens */
-    /* The experts such passes (those that compute on the CPU) read from the files, counted when their read starts. A
+    /* The experts that passes of few columns, as decoding runs them, read from the files, counted when their read
+     * starts. Passes that read prompts predict nothing and are left out, or they would hide how good predictions are. A
      * read that fails while its layer waits for it is repeated, which is not counted again. An expert under way when
      * its layer is served was found in the files, as hits counts it, although its read had begun. */
     uint64_t lookahead_runs; /* layers in which the GPU predicted the experts of later ones */
@@ -210,8 +219,10 @@ typedef struct torsion_engine_desc {
      * tunables: one value per entry of `tunables` above, or NULL for the defaults.
      * placement, io: NULL for engines without experts (qwen35, toy) and for a plain load. vram_bytes
      * reports the VRAM the engine needs besides placement->vram_expert_bytes.
-     * A greedy-only engine reports has_mtp = 0 and n_snapshot_slots = 0; its round, commit, snapshot,
-     * restore and drop_slot return TORSION_ERR_UNSUPPORTED and the host decodes with forward. */
+     * An engine that makes no drafts itself reports has_mtp = 0. It may still verify the caller's: then
+     * round takes LOOKUP and refuses the other kinds. If it cannot, round and commit return
+     * TORSION_ERR_UNSUPPORTED. An engine that reports n_snapshot_slots = 0 returns that from snapshot,
+     * restore and drop_slot. Every engine decodes with forward. */
     torsion_status (*vram_bytes)(const char *gguf, int32_t max_seq, const int32_t *tunables,
                                  const torsion_placement *placement, uint64_t *out);
     torsion_status (*create)(const char *gguf, int32_t max_seq, const int32_t *tunables,
@@ -265,6 +276,11 @@ typedef struct torsion_engine_desc {
      * way, and runs with the old tunables or the new ones. Experts may be missing from its caches:
      * what it computes is right, but slower. It can be used, asked again or destroyed. */
     torsion_status (*set_tunables)(torsion_engine *, const int32_t *tunables);
+    /* Sets how prefill, forward and round choose each output token from a column's logits; NULL
+     * restores greedy decoding (the default after create). temperature == 0, top_p == 0 or
+     * top_k == 1 is greedy. Rejects NaN, negative temperature, top_p outside [0, 1] or negative
+     * top_k with TORSION_ERR_INVALID without changing the active setting. */
+    torsion_status (*set_sampling)(torsion_engine *, const torsion_sampling *);
 } torsion_engine_desc;
 
 /* Engines built into the static library: the CPU toy engine. */

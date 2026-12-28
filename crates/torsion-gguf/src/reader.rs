@@ -19,6 +19,14 @@ pub const MAX_KV_COUNT: u64 = 65_536;
 pub const MAX_TENSOR_COUNT: u64 = 1_048_576;
 pub const MAX_ARRAY_ELEMENTS_TOTAL: u64 = 8_388_608;
 
+/// Default sampling parameters declared in a GGUF header (`general.sampling.*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i32>,
+}
+
 /// A parsed GGUF header (metadata and tensor infos, no tensor data).
 #[derive(Debug, Clone)]
 pub struct GgufFile {
@@ -278,5 +286,71 @@ impl GgufFile {
     pub fn arch_u64(&self, suffix: &str) -> Option<u64> {
         let key = format!("{}.{}", self.architecture()?, suffix);
         self.get(&key)?.as_u64()
+    }
+
+    /// Reads optional sampling defaults from `general.sampling.{temp,top_p,top_k}`.
+    /// Out-of-range or non-finite values are ignored.
+    pub fn sampling_defaults(&self) -> SamplingDefaults {
+        let temperature = self
+            .get("general.sampling.temp")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.min(f64::from(f32::MAX)) as f32);
+        let top_p = self
+            .get("general.sampling.top_p")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .map(|v| v as f32);
+        let top_k = self
+            .get("general.sampling.top_k")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v >= 0);
+        SamplingDefaults {
+            temperature,
+            top_p,
+            top_k,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampling_defaults_reads_valid_keys_and_ignores_invalid() {
+        let mut md = BTreeMap::new();
+        md.insert("general.sampling.temp".into(), Value::F32(0.7));
+        md.insert("general.sampling.top_p".into(), Value::F32(0.95));
+        md.insert("general.sampling.top_k".into(), Value::I32(20));
+        let f = GgufFile {
+            version: 3,
+            metadata: md,
+            tensors: Vec::new(),
+            alignment: 32,
+            data_offset: 32,
+        };
+        assert_eq!(
+            f.sampling_defaults(),
+            SamplingDefaults {
+                temperature: Some(0.7),
+                top_p: Some(0.95),
+                top_k: Some(20),
+            }
+        );
+
+        let mut bad = BTreeMap::new();
+        bad.insert("general.sampling.temp".into(), Value::F32(-0.5));
+        bad.insert("general.sampling.top_p".into(), Value::F32(1.5));
+        bad.insert("general.sampling.top_k".into(), Value::I32(-3));
+        let f_bad = GgufFile {
+            version: 3,
+            metadata: bad,
+            tensors: Vec::new(),
+            alignment: 32,
+            data_offset: 32,
+        };
+        assert_eq!(f_bad.sampling_defaults(), SamplingDefaults::default());
     }
 }

@@ -3,6 +3,7 @@
 // The GGUF headers of a Qwen4 35B-A3B file and what they say about the model: configuration, where each tensor lies, and
 // the sizes that follow. Part of the translation unit qwen4exp_cuda.cu, like the other headers of this folder.
 
+#include "qwen4exp_kv.cuh"
 #include "qwen4exp_ops.cuh"
 
 #include "error.h"
@@ -257,20 +258,32 @@ struct Layer {
     Mat idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;       // QSA indexer
     Mat router, sh_gate_inp, sh_gate, sh_up, sh_down;         // MoE dense part
     ExpertMat e_gate, e_up, e_down;
-    float* conv_state = nullptr;
-    float* gdn_state = nullptr;
+    float* conv_state = nullptr;  // [3][kConvC]
+    float* gdn_state = nullptr;   // [kHv][kDk][kDk], right behind it
+    float* saved = nullptr;  // [kMaxCols][kGdnSaved], what the last pass adds to them (qwen4exp_state.cuh)
     __half* kc = nullptr;
     __half* vc = nullptr;
-    __half* idx_k_raw = nullptr;   // [max_seq][kIdxHd]
+    int8_t* kq = nullptr;          // kv8 / k8v4: [max_seq][kHkv][kHd]
+    __half* ks = nullptr;          // kv8 / k8v4: [max_seq][kHkv]
+    int8_t* vq = nullptr;          // kv8: [max_seq][kHkv][kHd]
+    __half* vs = nullptr;          // kv8: [max_seq][kHkv]
+    uint32_t* vq4 = nullptr;       // k8v4: [max_seq][kHkv][kV4WordsPerHead]
+    __half2* vs4 = nullptr;        // k8v4: [max_seq][kHkv][kV4GroupsPerHead]
+    uint8_t* kv_blocks = nullptr;  // tiered KV: [kv_n_slots * kv_block_bytes(kv_mode)] in VRAM
+    __half* idx_k_raw = nullptr;   // ring [kIdxRawRing][kIdxHd]
     __half* idx_k_pool = nullptr;  // [max_seq / kIdxPool][kIdxHd]
+
+    KvView kv_view() const { return {kc, vc, kq, ks, vq, vs, vq4, vs4}; }
+    KvMut kv_mut() const { return {kc, vc, kq, ks, vq, vs, vq4, vs4}; }
 };
 
 struct Config {
     int vocab = 0;
-    int n_layers = 0;
+    int n_layers = 0;  // of the trunk
+    bool draft_layer = false;  // the file has the MTP layer, which is layer n_layers
     float eps = 1e-6f;
     float theta_scale = 0.f;
-    std::vector<bool> linear;
+    std::vector<bool> linear;  // by layer, the draft layer included
     int ple_layer = 1;
     torsion::PleHashParams ple;
 };
@@ -332,6 +345,8 @@ ak_status read_config(const Header& h, Config* c) {
     if (c->n_layers < 1 || c->n_layers > 256) {
         return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: %d trunk layers", c->n_layers);
     }
+    // Asked as the planner asks (ModelLayout::from_gguf): both must count the same layers.
+    c->draft_layer = nextn > 0 && h.tensors.count("blk." + std::to_string(c->n_layers) + ".ffn_gate_exps.weight") > 0;
     c->eps = static_cast<float>(eps);
     // rope.cu: theta_scale = powf(freq_base, -2.0f / n_dims), on the host.
     c->theta_scale = std::pow(static_cast<float>(theta), -2.0f / static_cast<float>(kNRot));
@@ -347,10 +362,11 @@ ak_status read_config(const Header& h, Config* c) {
         }
         for (int l = 0; l < c->n_layers; ++l) c->linear[l] = (l + 1) % static_cast<int>(iv) != 0;
     }
-    for (int l = 0; l < c->n_layers; ++l) {
+    if (c->draft_layer) c->linear.push_back(false);
+    for (int l = 0; l < static_cast<int>(c->linear.size()); ++l) {
         if (!c->linear[l]) {
             const auto cr = h.arr.find("qwen4exp.attention.compress_ratios");
-            if (cr == h.arr.end() || static_cast<int>(cr->second.size()) < c->n_layers ||
+            if (cr == h.arr.end() || cr->second.size() < c->linear.size() ||
                 cr->second[l] != static_cast<double>(kIdxPool)) {
                 return torsion_fail(TORSION_ERR_UNSUPPORTED,
                                     "qwen4exp: attention.compress_ratios[%d] must be %d on attention layers", l,
@@ -486,9 +502,16 @@ ak_status check_inside(const Header& h) {
     return AK_OK;
 }
 
+// What the draft layer has besides those of an attention layer (facts §3.10): its input and its own output mixer.
+struct DraftMats {
+    Mat enorm, hnorm, eh_proj;
+    Mat head_norm, head_down, head_up;
+};
+
 struct Model {
     Config cfg;
-    std::vector<Layer> layers;
+    std::vector<Layer> layers;  // the trunk's cfg.n_layers, then the draft layer if there is one
+    DraftMats draft;
     Mat ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
     Mat out_hc_norm, out_hc_down, out_hc_up, output;
     uint64_t embd_offset = 0;
@@ -500,12 +523,16 @@ struct Model {
     int ple_code = akd::kQtIQ4_NL;
     uint64_t ple_row_bytes = 136;  // upper bound (Q8_0) until shard 2 is parsed
     uint64_t ple_n_rows = 0;
+
+    // Layers with routed experts. Their numbers go on from the trunk to the draft layer.
+    int expert_layers() const { return static_cast<int>(layers.size()); }
+    const Layer* draft_layer() const { return cfg.draft_layer ? &layers.back() : nullptr; }
 };
 
 ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
     TRY(read_config(h, &m->cfg));
-    m->layers.resize(m->cfg.n_layers);
-    for (int l = 0; l < m->cfg.n_layers; ++l) {
+    m->layers.resize(m->cfg.linear.size());
+    for (int l = 0; l < m->expert_layers(); ++l) {
         Layer& L = m->layers[l];
         L.linear = m->cfg.linear[l];
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -555,6 +582,16 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
         if (L.linear && L.conv_w.code != akd::kQtF32) {
             return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %sssm_conv1d.weight must be F32", p.c_str());
         }
+    }
+    if (m->cfg.draft_layer) {  // §3.10
+        const std::string p = "blk." + std::to_string(m->cfg.n_layers) + ".nextn.";
+        DraftMats& d = m->draft;
+        TRY(add_mat(h, p + "enorm.weight", kD, 1, true, &d.enorm, wp));
+        TRY(add_mat(h, p + "hnorm.weight", kDH, 1, true, &d.hnorm, wp));
+        TRY(add_mat(h, p + "eh_proj.weight", 2 * kD, kD, false, &d.eh_proj, wp));
+        TRY(add_mat(h, p + "hc_head_norm.weight", kDH, 1, true, &d.head_norm, wp));
+        TRY(add_mat(h, p + "hc_head_down.weight", kDH, kLow, false, &d.head_down, wp));
+        TRY(add_mat(h, p + "hc_head_up.weight", kLow, kDH, false, &d.head_up, wp));
     }
     // §3.6: PLE dense tensors at ple_layer (layer 1) and the n-gram table in shard 2.
     {
@@ -623,6 +660,20 @@ uint64_t expert_set_bytes(const Model& m) {  // the largest gate + up + down of 
     uint64_t b = 0;
     for (const Layer& L : m.layers) b = std::max(b, layer_expert_bytes(L));
     return b;
+}
+
+// What a slot of the VRAM cache holds: the largest expert of the trunk. The draft layer's are larger in some files (by
+// 30 % in Q6_K), and slots for them would leave the trunk with that many fewer: such experts stay out of the cache.
+uint64_t slot_bytes(const Model& m) {
+    uint64_t b = 0;
+    for (int l = 0; l < m.cfg.n_layers; ++l) b = std::max(b, layer_expert_bytes(m.layers[l]));
+    return b;
+}
+
+// Bytes of a draft expert that is too large for a slot, 0 if there are none.
+uint64_t uncached_expert_bytes(const Model& m) {
+    const uint64_t b = m.cfg.draft_layer ? layer_expert_bytes(m.layers.back()) : 0;
+    return b > slot_bytes(m) ? b : 0;
 }
 
 uint64_t total_expert_bytes(const Model& m) {

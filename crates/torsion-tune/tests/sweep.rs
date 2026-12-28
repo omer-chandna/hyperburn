@@ -10,7 +10,9 @@ use torsion_sys::engine::{
     Engine, EngineError, ExpertStats, ModelInfo, NativeEngine, Prefill, RoundIn, RoundOut, Snap,
     Status, Tunable, TunableKind, builtin_engines,
 };
-use torsion_tune::sweep::{Candidate, Clock, LiveRig, Outcome, Sweep, Verdict, candidates};
+use torsion_tune::sweep::{
+    Candidate, Clock, LiveRig, Outcome, Sweep, Verdict, candidates, candidates_for,
+};
 
 #[derive(Clone, Default)]
 struct FakeClock(Rc<Cell<f64>>);
@@ -34,8 +36,10 @@ type Cost = Rc<dyn Fn(&[i32], usize) -> f64>;
 #[derive(Clone)]
 struct Behaviour {
     ms: Cost,
+    prefill_ms: Option<Cost>,
     /// Values with which logits come out different, and at which position only (`None`: at each).
     wrong: Option<(usize, i32)>,
+    wrong_prefill: Option<(usize, i32)>,
     wrong_at: Option<usize>,
     /// Values with which it cannot be created.
     refuses: Option<(usize, i32)>,
@@ -100,12 +104,23 @@ impl Engine for Toy {
     ) -> Result<Prefill, EngineError> {
         if start == 0 {
             self.runs.set(self.runs.get() + 1);
-            // Reading a prompt takes longer than any decode: it must not count.
-            self.clock.advance_ms(500.0);
+            // Reading a prompt takes longer than any decode: it must not count toward decode time.
+            let p_ms = self
+                .does
+                .prefill_ms
+                .as_ref()
+                .map_or(500.0, |f| f(&self.values, self.runs.get()));
+            self.clock.advance_ms(p_ms);
         } else {
             self.step(start);
         }
         let mut p = self.inner.prefill(tokens, start, snaps, want_logits)?;
+        if start == 0
+            && has(&self.values, self.does.wrong_prefill)
+            && let Some(l) = &mut p.logits
+        {
+            l[0] = f32::from_bits(l[0].to_bits() ^ 1);
+        }
         if start > 0
             && has(&self.values, self.does.wrong)
             && self.does.wrong_at.is_none_or(|at| at == start)
@@ -163,6 +178,12 @@ impl Engine for Toy {
         self.values = values.to_vec();
         Ok(())
     }
+    fn set_sampling(
+        &mut self,
+        sampling: Option<torsion_sys::engine::Sampling>,
+    ) -> Result<(), EngineError> {
+        self.inner.set_sampling(sampling)
+    }
 }
 
 /// `cpu_threads` 0..16 and `lookahead` 0..4, default 0 and 1.
@@ -180,7 +201,9 @@ fn tunables() -> Vec<Tunable> {
 fn does(ms: impl Fn(&[i32], usize) -> f64 + 'static) -> Behaviour {
     Behaviour {
         ms: Rc::new(ms),
+        prefill_ms: None,
         wrong: None,
+        wrong_prefill: None,
         refuses: None,
         wrong_at: None,
         breaks: None,
@@ -209,6 +232,7 @@ fn sweep(set: &[(&str, i32)]) -> Sweep {
             })
             .collect(),
         prompts: vec![vec![1, 2, 3], vec![4, 5, 6, 7]],
+        prompt_probe: None,
         n_gen: 20,
         confirm_rounds: 2,
         until: Duration::from_secs(1000),
@@ -594,4 +618,174 @@ fn candidates_are_what_the_engine_has_and_the_machine_can() {
         ..tunables()[0].clone()
     };
     assert_eq!(candidates(&[other], 8, false), []);
+
+    // SMT logical cores > physical cores add SMT thread candidates, and prompt tunables are included.
+    let mut full = tunables();
+    let t = |name: &str, min, max, default| Tunable {
+        name: name.into(),
+        kind: TunableKind::Int,
+        min,
+        max,
+        default,
+    };
+    full.push(t("lookahead_extra", 0, 8, 0));
+    full.push(t("pf_block", 64, 8192, 1024));
+    full.push(t("pf_split", 0, 2, 1));
+    let smt = candidates_for(&full, 6, 12, false);
+    let smt_threads: Vec<i32> = smt
+        .iter()
+        .filter(|c| c.name == "cpu_threads")
+        .map(|c| c.value)
+        .collect();
+    assert_eq!(smt_threads, [6, 5, 3, 2, 10, 12]);
+    assert!(smt.iter().any(|c| c.name == "pf_block" && c.value == 512));
+    assert!(smt.iter().any(|c| c.name == "pf_block" && c.value == 256));
+    assert!(smt.iter().any(|c| c.name == "pf_block" && c.value == 2048));
+    assert!(smt.iter().any(|c| c.name == "pf_split" && c.value == 0));
+    assert!(
+        smt.iter()
+            .any(|c| c.name == "lookahead_extra" && c.value == 2)
+    );
+    // With all_in_vram, only GPU-side pf_block remains.
+    let vram_only = candidates_for(&full, 6, 12, true);
+    assert!(vram_only.iter().all(|c| c.name == "pf_block"));
+    assert_eq!(vram_only.len(), 3);
+}
+
+#[test]
+fn prompt_candidates_are_timed_and_confirmed_on_prompt_probe() {
+    let mut ts = tunables();
+    ts.push(Tunable {
+        name: "pf_block".into(),
+        kind: TunableKind::Int,
+        min: 64,
+        max: 8192,
+        default: 512,
+    });
+    let mut s = Sweep {
+        tunables: ts,
+        defaults: vec![0, 1, 512],
+        candidates: vec![
+            Candidate {
+                name: "pf_block".into(),
+                value: 256,
+            },
+            Candidate {
+                name: "pf_block".into(),
+                value: 1024,
+            },
+        ],
+        prompts: vec![vec![1, 2, 3]],
+        prompt_probe: Some(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        n_gen: 10,
+        confirm_rounds: 2,
+        until: Duration::from_secs(1000),
+    };
+    // Faster prompt candidate (`pf_block = 1024`) wins and is confirmed into `out.tunables`,
+    // even when changing it requires recreating the engine (`create_ms` must not pollute prefill time).
+    let mut fast = does(|_, _| 10.0);
+    fast.live = Live::Same;
+    fast.create_ms = 5000.0;
+    fast.prefill_ms = Some(Rc::new(|v, _| if v[2] == 1024 { 400.0 } else { 500.0 }));
+    let r = run(&s, fast);
+    assert_eq!(r.out.rows.len(), 2);
+    assert_eq!(r.out.rows[1].verdict, Verdict::Faster);
+    assert_eq!(
+        r.out.prompt_confirmation.as_ref().unwrap().verdict,
+        Verdict::Faster
+    );
+    assert_eq!(r.out.tunables, picked(&[("pf_block", 1024)]));
+
+    // A faster prompt candidate that alters prefill logits is rejected.
+    let mut bad = does(|_, _| 10.0);
+    bad.prefill_ms = Some(Rc::new(|v, _| if v[2] == 1024 { 400.0 } else { 500.0 }));
+    bad.wrong_prefill = Some((2, 1024));
+    let r_bad = run(&s, bad);
+    assert!(matches!(r_bad.out.rows[1].verdict, Verdict::Rejected(_)));
+    assert!(r_bad.out.tunables.is_empty());
+
+    // When prompt_probe is None, prompt candidates are skipped cleanly.
+    s.prompt_probe = None;
+    let r2 = run(&s, does(|_, _| 10.0));
+    assert!(r2.out.rows.is_empty());
+}
+
+#[test]
+fn prompt_probe_respects_deadline_and_merges_with_decode_winners() {
+    let mut ts = tunables();
+    ts.push(Tunable {
+        name: "pf_block".into(),
+        kind: TunableKind::Int,
+        min: 64,
+        max: 8192,
+        default: 1024,
+    });
+    // 1. Both a decode winner (`cpu_threads = 6`) and a prompt winner (`pf_block = 256`) merge into
+    //    `out.tunables`, and the prompt phase sees `cpu_threads = 6` in its baseline.
+    let s = Sweep {
+        tunables: ts.clone(),
+        defaults: vec![0, 1, 1024],
+        candidates: vec![
+            Candidate {
+                name: "cpu_threads".into(),
+                value: 6,
+            },
+            Candidate {
+                name: "pf_block".into(),
+                value: 256,
+            },
+            Candidate {
+                name: "pf_block".into(),
+                value: 512,
+            },
+        ],
+        prompts: vec![vec![1, 2, 3]],
+        prompt_probe: Some(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        n_gen: 10,
+        confirm_rounds: 2,
+        until: Duration::from_secs(1000),
+    };
+    let mut both = does(|v, _| if v[0] == 6 { 8.0 } else { 10.0 });
+    both.prefill_ms = Some(Rc::new(|v, _| {
+        if v[0] == 6 && v[2] == 256 {
+            350.0
+        } else {
+            500.0
+        }
+    }));
+    let r = run(&s, both);
+    assert_eq!(
+        r.out.tunables,
+        picked(&[("cpu_threads", 6), ("pf_block", 256)])
+    );
+
+    // 2. Tight deadline with expensive engine recreation: prompt phase never exceeds `until`.
+    let mut tight = s;
+    tight.candidates = vec![
+        Candidate {
+            name: "pf_block".into(),
+            value: 256,
+        },
+        Candidate {
+            name: "pf_block".into(),
+            value: 512,
+        },
+        Candidate {
+            name: "pf_block".into(),
+            value: 2048,
+        },
+    ];
+    let mut d = does(|_, _| 10.0);
+    d.live = Live::Same;
+    d.create_ms = 5000.0;
+    d.prefill_ms = Some(Rc::new(|v, _| if v[2] == 256 { 400.0 } else { 500.0 }));
+    for until_s in [15, 25, 35, 45] {
+        tight.until = Duration::from_secs(until_s);
+        let rt = run(&tight, d.clone());
+        assert!(
+            rt.clock.now() <= tight.until,
+            "until={until_s}s exceeded: {:?}",
+            rt.clock.now()
+        );
+    }
 }

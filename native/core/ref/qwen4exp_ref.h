@@ -3,7 +3,8 @@
 // Scalar CPU reference of the qwen4exp ops between the matrix products (facts §3,
 // docs/specs/2026-12-18-qwen4exp-facts.md), in f32: the hyper-connection mix and combine (§3.2, §3.3, §3.5), the
 // Gated DeltaNet conv, delta rule and gated norm (§3.7), the attention q/k norm + partial RoPE and dense attention
-// (§3.8), and the MoE router, SwiGLU and expert sum (§3.9). The matrix products themselves are quant_ref.h's.
+// (§3.8), and the MoE router, SwiGLU and expert sum (§3.9). And, composed of these, the whole draft layer (§3.10). The
+// matrix products themselves are quant_ref.h's.
 //
 // Each function follows the GPU kernel's arithmetic (native/engines/qwen4exp/qwen4exp_ops.cuh), which writes every
 // op in the form llama.cpp's ggml-cuda builds it: which products are fused (FMA), which are rounded, the order of the
@@ -16,6 +17,7 @@
 // Not part of the plugin build; native/tools/qwen4exp_check compiles it in.
 
 #include <cstdint>
+#include <vector>
 
 namespace akd::ref::q4x {
 
@@ -35,6 +37,7 @@ constexpr int kHkv = 2;             // KV heads (GQA ratio 8)
 constexpr int kNRot = 64;           // RoPE dims
 constexpr int kNExp = 256;          // routed experts
 constexpr int kNUsed = 8;           // experts per token
+constexpr int kFf = 512;            // inner size of the routed experts and of the shared one
 constexpr float kMoeClamp = 6.103515625e-5f;  // facts §3.9
 constexpr int kPleHeads = 16;       // (ngram_size - 1) * heads_per_ngram
 constexpr int kPleHeadDim = 128;    // embedding_length_per_layer_input
@@ -134,5 +137,31 @@ void idx_topk(const float* scores, int n_vis, int* sel);
 // §3.8 QSA sparse attention at rank r over 512 selected blocks (2048 cells) + open-block tail ((r + 1) % 4 cells).
 void attn_sparse(const float* q, const float* kc, const float* vc, const float* qg, const int* sel, int rank, float* y,
                  const Math& m);
+
+// §3.10, one column: what enters the draft layer's projection, x [kHc][2 * kD]. For each stream s the embedding,
+// RMSNorm(emb [kD]) * enorm, and behind it stream s of RMSNorm(h) * hnorm, h [kDH] normalized as one vector.
+void mtp_in(const float* emb, const float* h, const float* enorm, const float* hnorm, float* x, float eps);
+
+// The weights of the draft layer. Names are those of the GGUF without "blk.N." and ".weight".
+struct DraftWeights {
+    virtual ~DraftWeights() = default;
+    // y = the matrix * x, computed as the engine does for its type. expert: which one, of the routed experts' matrices.
+    virtual void mul(const char* name, const float* x, float* y, int expert = 0) const = 0;
+    virtual const float* vec(const char* name) const = 0;
+};
+
+// The caches of the draft layer for the positions so far, rounded to fp16: k and v [n][kHkv * kHd], and the indexer's
+// keys raw [n][kIdxHd] and pooled [n / kIdxPool][kIdxHd].
+struct DraftCache {
+    std::vector<float> k, v, idx_raw, idx_pooled;
+    int positions() const { return static_cast<int>(k.size()) / (kHkv * kHd); }
+};
+
+// §3.10, the whole draft layer on one column, whose position is the next one of the cache: the token's embedding
+// emb [kD] and h [kDH], the residual one position before. Fills the cache and, unless they are null, computes h_next
+// [kDH], the layer's own residual, and logits, over the rows of the matrix "output". Attention is dense: up to kIdxTopK
+// positions, below which the indexer selects every block.
+void draft_layer(const DraftWeights& w, DraftCache& cache, const float* emb, const float* h, float eps,
+                 float theta_scale, float* h_next, float* logits, const Math& m);
 
 }  // namespace akd::ref::q4x

@@ -58,7 +58,7 @@ pub fn available_ram() -> u64 {
 
 /// The native ABI version this host was built against; must equal
 /// `TORSION_ABI_VERSION` in `native/include/torsion/engine.h`.
-pub const EXPECTED_ABI_VERSION: u32 = 4;
+pub const EXPECTED_ABI_VERSION: u32 = 5;
 
 /// Ok when `found` is the ABI version this host expects.
 pub fn check_abi(found: u32) -> Result<(), String> {
@@ -99,12 +99,12 @@ mod tests {
         assert_eq!(check_abi(EXPECTED_ABI_VERSION), Ok(()));
         assert_eq!(
             check_abi(7).unwrap_err(),
-            "native library ABI 7, expected 4"
+            "native library ABI 7, expected 5"
         );
         // A v2 library (no placement, no host io) must be refused, not run with a mismatched create.
         assert_eq!(
             check_abi(2).unwrap_err(),
-            "native library ABI 2, expected 4"
+            "native library ABI 2, expected 5"
         );
     }
 

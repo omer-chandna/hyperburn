@@ -58,10 +58,14 @@ enum Call {
     DropSlot(usize),
 }
 
+type Round = fn(&mut NativeEngine, &RoundIn) -> Result<RoundOut, EngineError>;
+
 struct Recorder {
     e: NativeEngine,
     info: ModelInfo,
     calls: Vec<Call>,
+    /// How rounds are run, for an engine that differs from the toy there.
+    round: Round,
 }
 
 impl Recorder {
@@ -71,7 +75,31 @@ impl Recorder {
             e,
             info,
             calls: Vec::new(),
+            round: |e, r| e.round(r),
         }
+    }
+
+    /// The toy as an engine whose policy learns what columns cost.
+    fn with_experts() -> Self {
+        let mut e = Self::new(toy());
+        e.info.routed_experts = true;
+        e
+    }
+
+    /// The toy without a draft head, but with rounds for the caller's drafts, which take no time.
+    fn without_head() -> Self {
+        let mut e = Self::new(toy());
+        e.info.has_mtp = false;
+        e.round = |e, r| {
+            assert_eq!(r.kind, RoundKind::Lookup);
+            let out = e.round(r)?;
+            Ok(RoundOut {
+                first_ms: 0.0,
+                verify_ms: 0.0,
+                ..out
+            })
+        };
+        e
     }
 
     fn rounds(&self) -> Vec<Call> {
@@ -126,7 +154,7 @@ impl Engine for Recorder {
     }
 
     fn round(&mut self, r: &RoundIn) -> Result<RoundOut, EngineError> {
-        let out = self.e.round(r)?;
+        let out = (self.round)(&mut self.e, r)?;
         self.calls.push(Call::Round {
             kind: r.kind,
             k: r.k,
@@ -159,6 +187,13 @@ impl Engine for Recorder {
 
     fn profile(&mut self) -> Result<Vec<(f32, i32)>, EngineError> {
         self.e.profile()
+    }
+
+    fn set_sampling(
+        &mut self,
+        sampling: Option<torsion_sys::engine::Sampling>,
+    ) -> Result<(), EngineError> {
+        self.e.set_sampling(sampling)
     }
 }
 
@@ -202,6 +237,7 @@ fn request(prompt: &[i32], max_new: usize) -> GenRequest<'_> {
         max_new,
         stop: &[],
         reuse: None,
+        sampling: None,
     }
 }
 
@@ -406,6 +442,7 @@ fn stops_on_stop_token() {
         max_new: 300,
         stop: &stop,
         reuse: None,
+        sampling: None,
     };
     let out = generate(&mut e, &req, &mut |t| {
         streamed.extend_from_slice(t);
@@ -433,6 +470,7 @@ fn stops_on_stop_token() {
         max_new: 300,
         stop: &stop,
         reuse: None,
+        sampling: None,
     };
     let mut calls = 0;
     let out = generate(&mut e, &req, &mut |_| {
@@ -554,6 +592,7 @@ fn refuses_requests_that_cannot_run() {
                 start,
                 snaps: Vec::new(),
             }),
+            sampling: None,
         };
         let err = generate(&mut e, &req, &mut |_| ControlFlow::Continue(()));
         assert!(
@@ -577,12 +616,119 @@ fn refuses_requests_that_cannot_run() {
             start: 10,
             snaps: Vec::new(),
         }),
+        sampling: None,
     };
     let err = generate(&mut toy(), &req, &mut |_| ControlFlow::Continue(()));
     assert!(
         matches!(&err, Err(RuntimeError::Engine(e)) if e.status == Status::Invalid),
         "restoring an empty slot: {err:?}"
     );
+}
+
+/// Prompts for lookups that are right, partly right, and none.
+fn mixed_prompts() -> [Vec<i32>; 3] {
+    [
+        noise(1, 40),
+        with_copy(&noise(2, 30), 320, &[], 7),
+        with_copy(&noise(3, 30), 320, &[25, 60, 61, 120, 200, 250], 8),
+    ]
+}
+
+/// With the policy that learns costs, and with or without a draft head, the output is greedy's, up to the last position
+/// of the context. The rounds before it are shorter, and it ends for its length.
+#[test]
+fn learned_policy_equals_greedy_up_to_the_contexts_end() {
+    for (i, p) in mixed_prompts().iter().enumerate() {
+        let room = MAX_SEQ - p.len();
+        let want = greedy(p, room);
+        for mut e in [Recorder::with_experts(), Recorder::without_head()] {
+            for max_new in [1, 2, 17, 300, room] {
+                e.calls.clear();
+                let out = run(&mut e, &request(p, max_new));
+                assert_eq!(out.tokens, want[..max_new], "prompt {i}, {max_new} tokens");
+                assert_eq!(out.finish, Finish::Length);
+                let s = out.stats;
+                assert_eq!(s.rounds, e.rounds().len());
+                let forwards = e.calls.iter();
+                let forwards = forwards.filter(|c| matches!(c, Call::Forward { .. }));
+                let steps = forwards.count();
+                assert_eq!(steps + s.rounds + s.accepted, max_new - 1, "{s:?}");
+                if e.info.has_mtp {
+                    assert_eq!(steps, 0);
+                    check_rounds(&e.calls, max_new);
+                } else if i > 0 && max_new >= 300 {
+                    assert!(s.lookup_accepted > 100, "{s:?}");
+                }
+            }
+        }
+    }
+}
+
+/// An engine without a draft head may refuse all rounds. It is asked once in a request, and goes on by steps.
+#[test]
+fn an_engine_that_refuses_rounds_steps_on() {
+    for p in &mixed_prompts()[1..] {
+        let mut e = Recorder::new(toy_greedy());
+        let out = run(&mut e, &request(p, 200));
+        assert_eq!(out.tokens, greedy(p, 200));
+        assert_eq!(out.stats, Default::default());
+    }
+}
+
+/// Of the draft head's drafts there may be fewer than planned, down to none. The caller's own are all used.
+#[test]
+fn rounds_with_fewer_drafts_go_on() {
+    for (i, p) in mixed_prompts().iter().enumerate() {
+        let mut e = Recorder::with_experts();
+        e.round = |e, r| {
+            // As if every draft from the second on could not be made, and now and then none.
+            let most = if r.g % 5 == 0 { 0 } else { 1 };
+            if r.kind == RoundKind::Mtp {
+                let k_mtp = r.k_mtp.min(most);
+                return e.round(&RoundIn { k_mtp, ..r.clone() });
+            }
+            e.round(r)
+        };
+        let out = run(&mut e, &request(p, 300));
+        assert_eq!(out.tokens, greedy(p, 300), "prompt {i}");
+        check_rounds(&e.calls, 300);
+    }
+    let mut e = Recorder::without_head();
+    e.round = |e, r| {
+        e.round(&RoundIn {
+            k: 0,
+            lookup: Vec::new(),
+            ..r.clone()
+        })
+    };
+    let p = &mixed_prompts()[1];
+    let err = generate(&mut e, &request(p, 300), &mut |_| ControlFlow::Continue(()));
+    assert!(matches!(err, Err(RuntimeError::Contract(_))), "{err:?}");
+}
+
+/// What a request has learned about the engine's times is there for the next one, also after the prefixes are forgotten.
+#[test]
+fn the_cache_keeps_what_rounds_cost() {
+    let mut e = Recorder::with_experts();
+    let mut cache = PrefixCache::new(e.info().n_snapshot_slots);
+    let p = noise(1, 40);
+    let mut first_round = |clear: bool| {
+        e.calls.clear();
+        if clear {
+            cache.clear();
+        }
+        let mut go = |_: &[i32]| ControlFlow::Continue(());
+        cache
+            .generate(&mut e, &request(&p, 40), &[], &mut go)
+            .unwrap();
+        match e.rounds()[0] {
+            Call::Round { k_mtp, .. } => k_mtp,
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(first_round(false), 0, "nothing is known yet");
+    assert!(first_round(false) > 0);
+    assert!(first_round(true) > 0);
 }
 
 fn toy_greedy() -> NativeEngine {
@@ -627,6 +773,7 @@ fn greedy_engine_stops_streams_and_cancels_like_speculation() {
         max_new: 12,
         stop: &stop,
         reuse: None,
+        sampling: None,
     };
     let mut streamed = Vec::new();
     let out = generate(&mut toy_greedy(), &req, &mut |t| {
@@ -698,6 +845,7 @@ fn reuse_restore_equals_fresh() {
             start: 0,
             snaps: vec![Snap { pos: cut, slot: 3 }],
         }),
+        sampling: None,
     };
     let first = run(&mut e, &req);
     assert_eq!(first.tokens, greedy(&p1, 40));
@@ -722,6 +870,7 @@ fn reuse_restore_equals_fresh() {
             start: cut,
             snaps: Vec::new(),
         }),
+        sampling: None,
     };
     let second = run(&mut e, &req);
     assert_eq!(e.calls[0], Call::Restore(3));
@@ -769,4 +918,80 @@ fn greedy_reference_is_one_forward_column_at_a_time() {
         t.push(x);
     }
     assert!(greedy_reference(&mut e, &p, 0).expect("n 0").is_empty());
+}
+
+#[test]
+fn sampling_with_drafts_equals_plain_for_a_seed() {
+    use torsion_runtime::PrefixCache;
+    use torsion_sys::engine::Sampling;
+    let p = with_copy(&noise(97, 30), 60, &[5, 25], 98);
+    let n = 64;
+    let s = Sampling {
+        temperature: 1.1,
+        top_p: 0.9,
+        top_k: 12,
+        seed: 0xdead_beef_cafe_1234,
+    };
+
+    // Plain 1-column forward reference under the same sampling seed.
+    let mut plain = toy();
+    plain.set_sampling(Some(s)).unwrap();
+    let mut want = Vec::with_capacity(n);
+    want.push(plain.prefill(&p, 0, &[], false).unwrap().first);
+    let mut pos = p.len();
+    while want.len() < n {
+        let last = *want.last().unwrap();
+        want.push(plain.forward(&[last], pos).unwrap()[0]);
+        pos += 1;
+    }
+
+    // Speculative generate with MTP + lookup drafts must match token for token.
+    let mut spec = Recorder::new(toy());
+    let req = GenRequest {
+        prompt: &p,
+        max_new: n,
+        stop: &[],
+        reuse: None,
+        sampling: Some(s),
+    };
+    let got = run(&mut spec, &req);
+    assert_eq!(got.tokens, want);
+    assert!(got.stats.drafted > 0, "expected drafts in sampled run");
+
+    // Different seed produces different tokens, and sampling differs from greedy.
+    let greedy_toks = greedy(&p, n);
+    assert_ne!(got.tokens, greedy_toks);
+    let other = run(
+        &mut toy(),
+        &GenRequest {
+            sampling: Some(Sampling {
+                seed: s.seed + 1,
+                ..s
+            }),
+            ..req
+        },
+    );
+    assert_ne!(other.tokens, got.tokens);
+
+    // Invalid sampling through PrefixCache is refused before touching the cache.
+    let mut cache = PrefixCache::new(4);
+    let mut e = toy();
+    cache
+        .generate(&mut e, &request(&p, 8), &[16], &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    let before = cache.slot_lens();
+    let bad = GenRequest {
+        sampling: Some(Sampling {
+            temperature: -1.0,
+            ..s
+        }),
+        ..request(&p, 8)
+    };
+    let err = cache
+        .generate(&mut e, &bad, &[16], &mut |_| ControlFlow::Continue(()))
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Invalid(_)), "{err:?}");
+    assert_eq!(cache.slot_lens(), before);
 }

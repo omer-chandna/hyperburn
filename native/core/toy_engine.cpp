@@ -19,6 +19,7 @@
 
 #include "error.h"
 #include "host_reads.h"
+#include "sample_math.h"
 
 namespace {
 
@@ -69,6 +70,8 @@ struct torsion_engine {
     std::array<bool, kSlots> used{};
     std::array<float, kProfileKinds> prof_ms{};
     std::array<int32_t, kProfileKinds> prof_n{};
+    bool sampling_on = false;
+    torsion_sampling sampling{};
 };
 
 namespace {
@@ -79,6 +82,24 @@ int32_t tok(const std::vector<int32_t> &t, int64_t i) { return i >= 0 ? t[static
 int32_t next_token(const std::vector<int32_t> &t) {
     const int64_t p = static_cast<int64_t>(t.size());
     return static_cast<int32_t>((31 * tok(t, p - 1) + 7 * tok(t, p - 2) + tok(t, p - 3) + p) % kVocab);
+}
+
+// Synthetic logits over kVocab whose unique maximum is next_token(t), so greedy argmax stays exact
+// while non-zero temperature samples across the vocabulary.
+void toy_logits(const std::vector<int32_t> &t, float out[kVocab]) {
+    const int32_t best = next_token(t);
+    for (int32_t i = 0; i < kVocab; ++i) {
+        const int32_t rank = (i - best + kVocab) % kVocab;
+        out[i] = rank == 0 ? 4.0f : 2.5f - 0.12f * static_cast<float>(rank);
+    }
+}
+
+int32_t pick_token(const torsion_engine *e, const std::vector<int32_t> &t) {
+    if (!e->sampling_on) return next_token(t);
+    float logits[kVocab];
+    toy_logits(t, logits);
+    const int32_t pos = static_cast<int32_t>(t.size()) - 1;
+    return torsion::sample::sample_cpu(logits, kVocab, pos, e->sampling);
 }
 
 // What the MTP head predicts for position t.size().
@@ -246,12 +267,11 @@ torsion_status toy_prefill(torsion_engine *e, const int32_t *tokens, int32_t n, 
             e->slots[snaps[i].slot].assign(tokens, tokens + snaps[i].pos);
             e->used[snaps[i].slot] = true;
         }
-        const int32_t next = next_token(e->hist);
+        const int32_t next = pick_token(e, e->hist);
         read_ahead(e, next);
         *first = next;
         if (last_logits != nullptr) {
-            std::memset(last_logits, 0, sizeof(float) * kVocab);
-            last_logits[next] = 1.0f;
+            toy_logits(e->hist, last_logits);
         }
         return TORSION_OK;
     });
@@ -275,7 +295,7 @@ torsion_status toy_forward(torsion_engine *e, const int32_t *tokens, int32_t n, 
         for (int32_t i = 0; i < n; ++i) {
             e->hist.push_back(tokens[i]);
             e->kv.push_back(tokens[i]);
-            argmax[i] = next_token(e->hist);
+            argmax[i] = pick_token(e, e->hist);
         }
         read_ahead(e, argmax[n - 1]);
         e->restored = false;
@@ -344,10 +364,10 @@ torsion_status toy_round(torsion_engine *e, const torsion_round_in *in, torsion_
         std::memset(out->draft, 0, sizeof out->draft);
         out->draft[0] = in->g;
         for (int32_t i = 0; i < k; ++i) out->draft[i + 1] = drafts[i];
-        // Verify: column i holds draft[i]; target[i] is the argmax after it.
+        // Verify: column i holds draft[i]; target[i] is the chosen token after it.
         for (int32_t i = 0; i <= k; ++i) {
             if (i > 0) h.push_back(out->draft[i]);
-            out->target[i] = next_token(h);
+            out->target[i] = pick_token(e, h);
         }
         out->first_ms = 3.0f;  // the MTP fill pass runs on every round
         const int32_t chain = (!from_lookup && in->k_mtp > 1) ? in->k_mtp - 1 : 0;
@@ -460,6 +480,20 @@ torsion_status toy_expert_stats(torsion_engine *e, torsion_expert_stats *st) {
     return TORSION_OK;
 }
 
+torsion_status toy_set_sampling(torsion_engine *e, const torsion_sampling *s) {
+    if (e == nullptr) return torsion_fail(TORSION_ERR_INVALID, "set_sampling: NULL engine");
+    const char *msg = nullptr;
+    if (!torsion::sample::validate(s, &msg)) return torsion_fail(TORSION_ERR_INVALID, "%s", msg);
+    if (torsion::sample::is_greedy(s)) {
+        e->sampling_on = false;
+        e->sampling = {};
+    } else {
+        e->sampling_on = true;
+        e->sampling = *s;
+    }
+    return TORSION_OK;
+}
+
 const char *const kArchitectures[] = {"toy"};
 const char *const kGreedyArchitectures[] = {"toy-greedy"};
 const torsion_tunable kGreedyTunables[] = {{"cpu_threads", 0, 0, 16, 0, nullptr}};
@@ -472,7 +506,8 @@ const torsion_engine_desc &torsion_toy_engine_desc() {
         0,               nullptr,     0,              toy_vram_bytes,
         toy_create,      toy_destroy, toy_prefill,    toy_forward,
         toy_round,       toy_commit,  toy_snapshot,   toy_restore,
-        toy_drop_slot,   toy_profile, toy_expert_stats,
+        toy_drop_slot,   toy_profile, toy_expert_stats, nullptr,
+        toy_set_sampling,
     };
     return desc;
 }
@@ -485,7 +520,8 @@ const torsion_engine_desc &torsion_toy_greedy_engine_desc() {
         0,               kGreedyTunables, 1,          toy_vram_bytes,
         toy_greedy_create, toy_destroy, toy_prefill,  toy_forward,
         toy_round,       toy_commit,  toy_snapshot,   toy_restore,
-        toy_drop_slot,   toy_profile, toy_expert_stats,
+        toy_drop_slot,   toy_profile, toy_expert_stats, nullptr,
+        toy_set_sampling,
     };
     return desc;
 }

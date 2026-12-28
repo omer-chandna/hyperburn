@@ -1,10 +1,16 @@
 // The worker pool of expert_pool.h, and its C entry points of torsion/cpu.h.
 //
-// A batch is cut into pieces of a few rows, numbered: first the gate and up products of all jobs, then the down products
-// of all jobs. Threads claim pieces in this order by counting `unclaimed_` down, and count the finished ones in
-// `finished_`. There is no barrier in between: whoever finishes the last gate or up piece of a job computes its
-// activation and marks the job `activated`; a down piece waits for that mark. The wait ends, because a down piece is
-// claimed only after every gate and up piece has been, and the threads that hold those wait for nothing.
+// Jobs with the same expert form a group, so that its weights are read and decoded once for up to kMaxGemvCols columns.
+// An expert with more columns gives several groups. They follow each other, and so find its weights in the L3 cache, if
+// its jobs do.
+//
+// A batch is cut into pieces, numbered: first the columns to prepare, then a few rows each of the gate and up products
+// of all groups, then of their down products. Threads claim pieces in this order by counting `unclaimed_` down, and
+// count the finished ones in `finished_`. There is no barrier in between: a gate or up piece waits until its columns
+// are `ready`. Whoever finishes the last such piece of a group computes the activations of its jobs one by one, and a
+// down piece that comes early helps and then waits for the rest. These waits end, because a thread waits only for
+// pieces of earlier kinds, which have all been claimed before its own, and for activations under way, which wait for
+// nothing.
 //
 // `unclaimed_` is also what publishes a batch, and there is no other sign of a new one:
 //   - run fills in the batch, then stores the number of pieces (release). A claim (acquire) that gets a piece reads that
@@ -173,22 +179,80 @@ private:
 // ---- Pieces
 
 constexpr int kDim = 2048, kFfn = 512;
-// Rows of a piece, about 2 us of work each: small, because at the end of a batch threads wait for the last one.
+// Rows of a piece, about 2 us of work for one column: small, as at the end of a batch threads wait for the last one.
 constexpr int kProductRows = 32, kDownRows = 128;
-constexpr int kProductPieces = 2 * (kFfn / kProductRows), kDownPieces = kDim / kDownRows;  // per job
+constexpr int kProductPieces = 2 * (kFfn / kProductRows), kDownPieces = kDim / kDownRows;  // per group
 
 struct alignas(64) Column {
-    ActBlock acts[kDim / 256];
+    const int8_t* xq;
+    const float* xd;
+    std::atomic<bool> ready;  // acts is
+    ActBlock acts[kDim / 512];
 };
 
 struct alignas(64) JobScratch {
     float gate[kFfn], up[kFfn];
     int8_t q[kFfn];
     float d[kFfn / 32];
-    ActBlock down_acts[kFfn / 256];
-    const ActBlock* acts;            // of the job's column
-    std::atomic<int> products_left;  // gate and up pieces not finished
-    std::atomic<bool> activated;     // q, d and down_acts are ready
+    ActBlock down_acts[kFfn / 512];
+};
+
+// Jobs with the same expert.
+struct alignas(64) Group {
+    int size;
+    int jobs[kMaxGemvCols];
+    int columns[kMaxGemvCols];  // of the jobs
+    // Every thread writes these.
+    alignas(64) std::atomic<int> products_left;  // gate and up pieces not finished
+    std::atomic<int> to_activate;                // jobs whose activation nobody has begun; may fall below 0
+    std::atomic<int> not_activated;              // jobs whose q, d and down_acts are not ready
+};
+
+// A hash table from pointers to small numbers.
+class Numbers {
+public:
+    explicit Numbers(int capacity) : slots_(new int[size_for(capacity)]) {}
+    // Empties the table and makes it ready for n numbers, at most `capacity`.
+    void clear(int n) {
+        size_ = size_for(n);
+        std::fill(slots_.get(), slots_.get() + size_, kNone);
+    }
+    // The place of the number that was entered with this key and for which `same` holds, or of kNone if there is none.
+    template <class Same>
+    int& find(const void* key, Same same) {
+        const uint64_t hash = (reinterpret_cast<uintptr_t>(key) * 0x9e3779b97f4a7c15ull) >> 32;
+        for (size_t i = hash;; ++i) {
+            int& slot = slots_[i & (size_ - 1)];
+            if (slot == kNone || same(slot)) return slot;
+        }
+    }
+    static constexpr int kNone = -1;
+
+private:
+    // A power of two that leaves at least half of the slots free.
+    static size_t size_for(int n) {
+        size_t size = 32;
+        while (size < 2 * static_cast<size_t>(n)) size *= 2;
+        return size;
+    }
+    std::unique_ptr<int[]> slots_;
+    size_t size_ = 0;
+};
+
+// What a batch of up to `capacity` jobs needs.
+struct Buffers {
+    explicit Buffers(int n)
+        : capacity(n),
+          scratch(new JobScratch[n]),
+          columns(new Column[n]),
+          groups(new Group[n]),
+          column_of(n),
+          group_of(n) {}
+    int capacity;
+    std::unique_ptr<JobScratch[]> scratch;  // per job
+    std::unique_ptr<Column[]> columns;
+    std::unique_ptr<Group[]> groups;
+    Numbers column_of, group_of;
 };
 
 }  // namespace
@@ -212,17 +276,17 @@ private:
     void leave_callers_core();
     void prepare(const ExpertJob* jobs, int n);
     bool work_on_a_piece();
+    void column_piece(int64_t piece);
     void product_piece(int64_t piece);
+    void activate(Group& group);
     void down_piece(int64_t piece);
 
     const Isa isa_ = best_isa();
 
     // The batch. Written by run alone, while no piece is claimed.
     const ExpertJob* jobs_ = nullptr;
-    int64_t product_pieces_ = 0, pieces_ = 0;
-    std::unique_ptr<JobScratch[]> scratch_;
-    std::unique_ptr<Column[]> columns_;
-    int capacity_ = 0;  // of both, in jobs
+    int64_t column_pieces_ = 0, product_pieces_ = 0, pieces_ = 0;  // the last: of all kinds
+    std::unique_ptr<Buffers> buffers_;
 
     // On cache lines of their own: every thread writes the first two all the time, and the workers poll state_.
     alignas(64) std::atomic<int64_t> unclaimed_{0};  // below 0 when several threads asked for the last piece
@@ -342,35 +406,46 @@ void ExpertPool::Impl::run(const ExpertJob* jobs, int n) {
 }
 
 void ExpertPool::Impl::prepare(const ExpertJob* jobs, int n) {
-    if (n > capacity_) {
-        const int capacity = std::max(n, 16);
-        std::unique_ptr<JobScratch[]> scratch(new JobScratch[capacity]);
-        std::unique_ptr<Column[]> columns(new Column[capacity]);
-        scratch_ = std::move(scratch);
-        columns_ = std::move(columns);
-        capacity_ = capacity;
+    if (!buffers_ || n > buffers_->capacity) buffers_.reset(new Buffers(std::max(n, 16)));
+    Buffers& buf = *buffers_;
+    buf.column_of.clear(n);
+    buf.group_of.clear(n);
+    int columns = 0, groups = 0;
+    for (int i = 0; i < n; ++i) {
+        const ExpertJob& job = jobs[i];
+        int& column = buf.column_of.find(
+            job.xq, [&](int c) { return buf.columns[c].xq == job.xq && buf.columns[c].xd == job.xd; });
+        if (column == Numbers::kNone) {
+            column = columns++;
+            Column& c = buf.columns[column];
+            c.xq = job.xq;
+            c.xd = job.xd;
+            c.ready.store(false, std::memory_order_relaxed);
+        }
+        // The last group of the job's expert.
+        int& group = buf.group_of.find(job.w[0], [&](int g) {
+            const ExpertJob& other = jobs[buf.groups[g].jobs[0]];
+            return std::equal(job.w, job.w + 3, other.w) && std::equal(job.code, job.code + 3, other.code);
+        });
+        if (group == Numbers::kNone || buf.groups[group].size == kMaxGemvCols) {
+            group = groups++;
+            buf.groups[group].size = 0;
+        }
+        Group& g = buf.groups[group];
+        g.jobs[g.size] = i;
+        g.columns[g.size++] = column;
+    }
+    for (int i = 0; i < groups; ++i) {
+        Group& g = buf.groups[i];
+        g.products_left.store(kProductPieces, std::memory_order_relaxed);
+        g.to_activate.store(g.size, std::memory_order_relaxed);
+        g.not_activated.store(g.size, std::memory_order_relaxed);
     }
     jobs_ = jobs;
-    product_pieces_ = int64_t{n} * kProductPieces;
-    pieces_ = product_pieces_ + int64_t{n} * kDownPieces;
+    column_pieces_ = columns;
+    product_pieces_ = int64_t{groups} * kProductPieces;
+    pieces_ = column_pieces_ + product_pieces_ + int64_t{groups} * kDownPieces;
     finished_.store(0, std::memory_order_relaxed);
-
-    int columns = 0;
-    for (int i = 0; i < n; ++i) {
-        JobScratch& s = scratch_[i];
-        s.products_left.store(kProductPieces, std::memory_order_relaxed);
-        s.activated.store(false, std::memory_order_relaxed);
-        // The jobs of one column usually follow each other.
-        int j = i - 1;
-        while (j >= 0 && (jobs[j].xq != jobs[i].xq || jobs[j].xd != jobs[i].xd)) --j;
-        if (j >= 0) {
-            s.acts = scratch_[j].acts;
-            continue;
-        }
-        ActBlock* acts = columns_[columns++].acts;
-        prepare_acts(jobs[i].xq, jobs[i].xd, kDim, acts);
-        s.acts = acts;
-    }
 }
 
 // Claims a piece and computes it; false if there is none.
@@ -380,38 +455,81 @@ bool ExpertPool::Impl::work_on_a_piece() {
     const int64_t left = unclaimed_.fetch_sub(1, std::memory_order_acquire);
     if (left <= 0) return false;
     const int64_t piece = pieces_ - left;
-    if (piece < product_pieces_) {
-        product_piece(piece);
+    if (piece < column_pieces_) {
+        column_piece(piece);
+    } else if (piece < column_pieces_ + product_pieces_) {
+        product_piece(piece - column_pieces_);
     } else {
-        down_piece(piece - product_pieces_);
+        down_piece(piece - column_pieces_ - product_pieces_);
     }
     // The last access: with all pieces finished, run returns and the batch is gone.
     finished_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
+void ExpertPool::Impl::column_piece(int64_t piece) {
+    Column& c = buffers_->columns[piece];
+    prepare_acts(c.xq, c.xd, kDim, c.acts);
+    c.ready.store(true, std::memory_order_release);
+}
+
 void ExpertPool::Impl::product_piece(int64_t piece) {
-    const ExpertJob& job = jobs_[piece / kProductPieces];
-    JobScratch& s = scratch_[piece / kProductPieces];
+    Group& group = buffers_->groups[piece / kProductPieces];
     const int at = static_cast<int>(piece % kProductPieces);
     const int matrix = at / (kProductPieces / 2);  // gate, then up
     const int row = at % (kProductPieces / 2) * kProductRows;
-    gemv(isa_, job.code[matrix], job.w[matrix], s.acts, job.xq, job.xd, matrix == 0 ? s.gate : s.up, row,
-         row + kProductRows, kDim);
+    const ActBlock* acts[kMaxGemvCols];
+    const int8_t* xq[kMaxGemvCols];
+    const float* xd[kMaxGemvCols];
+    float* y[kMaxGemvCols];
+    Spin spin;
+    for (int i = 0; i < group.size; ++i) {
+        const Column& c = buffers_->columns[group.columns[i]];
+        while (!c.ready.load(std::memory_order_acquire)) spin.wait();
+        JobScratch& s = buffers_->scratch[group.jobs[i]];
+        acts[i] = c.acts;
+        xq[i] = c.xq;
+        xd[i] = c.xd;
+        y[i] = matrix == 0 ? s.gate : s.up;
+    }
+    const ExpertJob& job = jobs_[group.jobs[0]];
+    gemv_cols(isa_, job.code[matrix], job.w[matrix], acts, xq, xd, y, group.size, row, row + kProductRows, kDim);
     // Release what this piece wrote; acquire, in the last one, what the others did.
-    if (s.products_left.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-    expert_swiglu_quant(isa_, s.gate, s.up, s.q, s.d, kFfn);
-    prepare_acts(s.q, s.d, kFfn, s.down_acts);
-    s.activated.store(true, std::memory_order_release);
+    if (group.products_left.fetch_sub(1, std::memory_order_acq_rel) == 1) activate(group);
+}
+
+// Computes activations until all of the group's have been begun. Its products must be finished.
+void ExpertPool::Impl::activate(Group& group) {
+    while (group.to_activate.load(std::memory_order_relaxed) > 0) {
+        const int left = group.to_activate.fetch_sub(1, std::memory_order_relaxed);
+        if (left <= 0) return;
+        JobScratch& s = buffers_->scratch[group.jobs[group.size - left]];
+        expert_swiglu_quant(isa_, s.gate, s.up, s.q, s.d, kFfn);
+        prepare_acts(s.q, s.d, kFfn, s.down_acts);
+        group.not_activated.fetch_sub(1, std::memory_order_release);
+    }
 }
 
 void ExpertPool::Impl::down_piece(int64_t piece) {
-    const ExpertJob& job = jobs_[piece / kDownPieces];
-    const JobScratch& s = scratch_[piece / kDownPieces];
+    Group& group = buffers_->groups[piece / kDownPieces];
     Spin spin;
-    while (!s.activated.load(std::memory_order_acquire)) spin.wait();
+    while (group.products_left.load(std::memory_order_acquire) != 0) spin.wait();
+    activate(group);
+    while (group.not_activated.load(std::memory_order_acquire) != 0) spin.wait();
+    const ActBlock* acts[kMaxGemvCols];
+    const int8_t* xq[kMaxGemvCols];
+    const float* xd[kMaxGemvCols];
+    float* y[kMaxGemvCols];
+    for (int i = 0; i < group.size; ++i) {
+        const JobScratch& s = buffers_->scratch[group.jobs[i]];
+        acts[i] = s.down_acts;
+        xq[i] = s.q;
+        xd[i] = s.d;
+        y[i] = jobs_[group.jobs[i]].out;
+    }
+    const ExpertJob& job = jobs_[group.jobs[0]];
     const int row = static_cast<int>(piece % kDownPieces) * kDownRows;
-    gemv(isa_, job.code[2], job.w[2], s.down_acts, s.q, s.d, job.out, row, row + kDownRows, kFfn);
+    gemv_cols(isa_, job.code[2], job.w[2], acts, xq, xd, y, group.size, row, row + kDownRows, kFfn);
 }
 
 // A new thread starts so on Windows, but on Linux with the settings of its creator.

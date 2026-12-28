@@ -25,7 +25,7 @@ pub struct Args {
     /// 32768].
     #[arg(long, value_parser = parse_ctx)]
     ctx: Option<usize>,
-    /// KV cache precision: fp16, or kv8 for half the memory [default: config `serve.kv`, else fp16].
+    /// KV cache precision: fp16, kv8, or k8v4 [default: config `serve.kv`, else fp16].
     #[arg(long, value_parser = clap::value_parser!(KvMode))]
     kv: Option<KvMode>,
     /// RAM for the experts' RAM tier, in GB (models with routed experts), pinned and ordinary memory

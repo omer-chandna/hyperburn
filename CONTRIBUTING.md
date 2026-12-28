@@ -39,6 +39,20 @@ Enable it with the `cuda` cargo feature (`cargo build --features cuda`); it need
 The plugin is copied next to the `torsion` binary in `target/<profile>/`. CI has a compile-only CUDA
 job (no GPU).
 
+## Release archives
+
+`.github/workflows/release.yml` builds Windows x64 (`.zip`) and Linux x64 (`.tar.gz`) release
+archives containing the `torsion` binary, the CUDA plugin (`torsion_cuda.dll` / `libtorsion_cuda.so`,
+compiled for `TORSION_CUDA_ARCHS="80-real;86-real;89-real;90-real;120-real;120-virtual"`), `LICENSE`,
+and `README.md`, alongside `SHA256SUMS.txt`. Each build extracts the archive into a clean directory
+and smoke-tests `torsion --version` and `torsion recommend`.
+
+- **Dry run (on demand):** trigger the `Release` workflow manually (`workflow_dispatch`) to build,
+  smoke-test, and upload the archives and `SHA256SUMS.txt` as workflow artifacts without publishing a
+  GitHub Release.
+- **Publish (tag push):** pushing a `v*` tag (e.g. `v1.0.0`) runs the same builds and publishes the
+  archives and `SHA256SUMS.txt` as a GitHub Release. Tagging and publishing stay with the maintainer.
+
 ## GPU and model tests
 
 Tests that need an NVIDIA GPU, a real model or llama.cpp are `#[ignore]`d, so `cargo test` skips
@@ -81,13 +95,21 @@ nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -o check_mmq6u native/tools/qgemm
 nvcc -O3 -std=c++17 -arch=sm_89 -I native/cuda -I native/core/ref -o check_qgemv native/tools/qgemv_bitcheck/check_qgemv.cu native/core/ref/quant_ref.cpp && ./check_qgemv
 ```
 
-`native/tools/qwen4exp_check/check_ops.cu` checks every `qwen4exp` device op (`qwen4exp_ops.cuh`: hyper-connection mix/combine, GDN conv/delta/gated norm, gated attention, QSA indexer pool/q_prep/score/topk/sparse attention, MoE router/SwiGLU/reduce, PLE dequant/gate/dilated conv, `Q5_K`/`Q6_K` token embeddings, and argmax) against the scalar CPU reference in `native/core/ref/qwen4exp_ref.cpp`. It also checks the routed experts' activation (`native/core/expert_act.h`) against its CPU version in `native/cpu/expert_act.cpp`, the grouped expert kernels against the per-expert ones, the lookahead kernel (`qwen4exp_lookahead.cuh`) against the same prediction computed on the CPU, and the fused decode kernels (`qwen4exp_fused.cuh`, and `k_router_post` and `k_hand_finish` in `qwen4exp_hybrid.cuh`) against the kernels they replace. Build it with `--use_fast_math` (matching `qwen4exp_cuda.cu`):
+`native/tools/qwen4exp_check/check_ops.cu` checks every `qwen4exp` device op (`qwen4exp_ops.cuh`: hyper-connection mix/combine, GDN conv/delta/gated norm, gated attention, QSA indexer pool/q_prep/score/topk/sparse attention, MoE router/SwiGLU/reduce, PLE dequant/gate/dilated conv, `Q5_K`/`Q6_K` token embeddings, and argmax) against the scalar CPU reference in `native/core/ref/qwen4exp_ref.cpp`. It also checks the routed experts' activation (`native/core/expert_act.h`) against its CPU version in `native/cpu/expert_act.cpp`, the grouped expert kernels and the tiled ones of wide passes against one GEMV per use, the lookahead kernel (`qwen4exp_lookahead.cuh`) against the same prediction computed on the CPU, the fused decode kernels (`qwen4exp_fused.cuh`, and `k_router_post` and `k_hand_finish` in `qwen4exp_hybrid.cuh`) and the kernels for many columns (`qwen4exp_columns.cuh`) against the kernels they replace, the tiled matrix products (`native/cuda/qgemm_ll.cuh`) against the GEMVs of `qgemv.cuh`, the trunk's Q8_0 32-value-sum and INT8 tensor-core products (`qwen4exp_tc.cuh`, `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`, sm_80+) against `akd::ref::qgemv_q8_0_s32_dot`, passes whose columns are taken back in part (the kernels of the recurrent state) against the same columns without the others, and the draft layer's own kernels (`qwen4exp_mtp.cuh`). Build it with `--use_fast_math` (matching `qwen4exp_cuda.cu`):
 
 ```
 nvcc -O3 -std=c++17 --use_fast_math -arch=sm_89 -I native -I native/include -I native/core -I native/cuda -I native/core/ref -I native/engines/qwen4exp -o check_ops native/tools/qwen4exp_check/check_ops.cu native/core/ref/qwen4exp_ref.cpp native/core/ref/quant_ref.cpp native/cpu/expert_act.cpp && ./check_ops
 ```
 
 (`-arch` is your GPU's compute capability, at least `sm_80`; on Windows run from a shell with the MSVC environment loaded. With GCC or Clang as the host compiler add `-Xcompiler -ffp-contract=off` to the `check_ops` command: the CPU's bits are defined without contraction. The sources turn it off themselves for MSVC.)
+
+`native/tools/qwen4exp_check/check_draft.cu` runs the whole engine on a real model and compares its draft layer, from the caches that a prompt fills to a chain of three drafts, with the scalar reference's `draft_layer`. Run it after touching the draft layer or anything it shares with the trunk:
+
+```
+nvcc -O3 -std=c++17 --use_fast_math -arch=sm_89 -I native/include -I native/cuda -I native/core -I native -I native/core/ref -I native/engines/qwen4exp -o check_draft native/tools/qwen4exp_check/check_draft.cu native/core/ref/qwen4exp_ref.cpp native/core/ref/quant_ref.cpp native/core/error.cpp native/core/host_ram.cpp native/cpu/dispatch.cpp native/cpu/expert_act.cpp native/cpu/expert_pool.cpp native/cpu/expert_scalar.cpp native/cpu/stand_in.cpp && ./check_draft <shard 1> <shard 2>
+```
+
+The order of the `-I` options matters: the engine's `error.h` is the one in `native/cuda`. The CPU kernels are the scalar ones here, which give the same bits as the others. With GCC or Clang add the option named above here too.
 
 Prompt-reading speed: `cargo run --release --features cuda -p torsion-sys --example prompt_timing -- [--reps N] [--set name=value]...` prints Torsion's prefill times as JSON, and `python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin>` compares them with `llama-bench` in interleaved rounds.
 

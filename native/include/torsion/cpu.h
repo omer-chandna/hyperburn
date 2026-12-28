@@ -27,6 +27,12 @@ int32_t torsion_cpu_best_isa(void);
 torsion_status torsion_cpu_gemv(int32_t isa, int32_t code, const uint8_t *w, const int8_t *xq, const float *xd,
                                 float *y, int32_t row0, int32_t row1, int32_t k);
 
+/* torsion_cpu_gemv for nc columns at once, 1 to 16: column c is xq[c], xd[c] and its results go to y[c][row0 .. row1).
+ * The scalar reference (isa -1) has no such form: TORSION_ERR_INVALID, as for an nc out of range. */
+torsion_status torsion_cpu_gemv_cols(int32_t isa, int32_t code, const uint8_t *w, const int8_t *const *xq,
+                                     const float *const *xd, float *const *y, int32_t nc, int32_t row0, int32_t row1,
+                                     int32_t k);
+
 /* The routed experts' SiLU, x / (1 + exp(-x)), as native/core/expert_act.h defines it for the CPU and the GPU. */
 float torsion_cpu_expert_silu(float x);
 
@@ -61,7 +67,8 @@ int32_t torsion_cpu_pool_threads(const torsion_cpu_pool *pool);
 /* Wakes the threads and keeps them spinning until torsion_cpu_pool_end. */
 torsion_status torsion_cpu_pool_begin(torsion_cpu_pool *pool);
 torsion_status torsion_cpu_pool_end(torsion_cpu_pool *pool);
-/* Computes n jobs and returns when all outputs are written. Works outside begin and end too, more slowly. */
+/* Computes n jobs and returns when all outputs are written. Jobs with the same weights share the work of decoding them.
+ * Works outside begin and end too, more slowly. */
 torsion_status torsion_cpu_pool_run(torsion_cpu_pool *pool, const torsion_cpu_expert_job *jobs, int32_t n);
 
 /* A torsion::cpu::StandIn (native/cpu/stand_in.h), whose comments say who may call what and when. */

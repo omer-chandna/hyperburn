@@ -10,13 +10,20 @@
 //     reduction (the grouped RMSNorm, the GDN delta rule and gated norm, attention prep and attention); each line
 //     prints the largest error found.
 // The kernels that do the work of others (the grouped experts, qwen4exp_fused.cuh, and k_router_post and k_hand_finish
-// in qwen4exp_hybrid.cuh) are compared with those, bitwise.
+// in qwen4exp_hybrid.cuh) are compared with those, bitwise; so are the tiles of qgemm_ll.cuh with the GEMVs of
+// qgemv.cuh.
 // Exit code 1 on any failure. Build with --use_fast_math (the header refuses otherwise) and run from the repository
 // root: see CONTRIBUTING.md ("Kernel bit-equality checks").
+#include "qgemm_ll.cuh"
+#include "qwen4exp_columns.cuh"
 #include "qwen4exp_fused.cuh"
 #include "qwen4exp_hybrid.cuh"
+#include "qwen4exp_kv.cuh"
 #include "qwen4exp_lookahead.cuh"
+#include "qwen4exp_mtp.cuh"
 #include "qwen4exp_ops.cuh"
+#include "qwen4exp_tc.cuh"
+#include "sample.cuh"
 #include "qwen4exp_ref.h"
 #include "quant_ref.h"
 
@@ -24,6 +31,8 @@
 #include "torsion/cpu.h"
 
 #include <algorithm>
+#include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -245,32 +254,37 @@ static void check_pow() {
     CK(cudaFree(db));
 }
 
-// ---- 2. Embedding rows (Q5_K, ggml's dequantize_row_q5_K) into the four streams.
+// ---- 2. Embedding rows (Q5_K or Q6_K, ggml's dequantize_row_q{5,6}_K) into the four streams.
 
-static void check_embed(std::mt19937& rng) {
+template <int code>
+static void check_embed(const std::string& type, std::mt19937& rng) {
     const int T = 3;
-    const size_t rb = akd::qt_bytes(akd::kQtQ5_K, R::kD);
+    const size_t rb = akd::qt_bytes(code, R::kD), bb = akd::qt_block_bytes(code);
     std::vector<uint8_t> rows(rb * T);
     std::uniform_int_distribution<int> byte(0, 255);
     for (auto& b : rows) b = static_cast<uint8_t>(byte(rng));
-    for (size_t blk = 0; blk < rows.size() / 176; ++blk) {  // finite fp16 d and dmin
+    for (size_t blk = 0; blk < rows.size() / bb; ++blk) {  // finite fp16 d and dmin
         const __half d = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -10 - byte(rng) % 8));
+        if (code == akd::kQtQ6_K) {  // has no dmin
+            std::memcpy(&rows[blk * bb + 208], &d, 2);
+            continue;
+        }
         const __half dm = __float2half(std::ldexp(1.f + byte(rng) / 256.f, -12 - byte(rng) % 8));
-        std::memcpy(&rows[blk * 176], &d, 2);
-        std::memcpy(&rows[blk * 176 + 2], &dm, 2);
+        std::memcpy(&rows[blk * bb], &d, 2);
+        std::memcpy(&rows[blk * bb + 2], &dm, 2);
     }
     uint8_t* dr = to_dev(rows);
     float* dR = dev_n<float>(static_cast<size_t>(T) * R::kDH);
-    q4x::k_embed<akd::kQtQ5_K><<<T, 256>>>(dr, rb, dR);
+    q4x::k_embed<code><<<T, 256>>>(dr, rb, dR);
     CK(cudaGetLastError());
     const std::vector<float> got = to_host(dR, static_cast<size_t>(T) * R::kDH);
     std::vector<float> want(static_cast<size_t>(T) * R::kDH);
     for (int c = 0; c < T; ++c) {
         std::vector<float> row(R::kD);
-        akd::ref::dequant_row(akd::kQtQ5_K, rows.data() + c * rb, row.data(), R::kD);
+        akd::ref::dequant_row(code, rows.data() + c * rb, row.data(), R::kD);
         for (int s = 0; s < R::kHc; ++s) std::copy(row.begin(), row.end(), want.begin() + c * R::kDH + s * R::kD);
     }
-    expect_bits("embed Q5_K rows x 4 streams", got.data(), want.data(), got.size());
+    expect_bits("embed " + type + " rows x 4 streams", got.data(), want.data(), got.size());
     CK(cudaFree(dr));
     CK(cudaFree(dR));
 }
@@ -397,7 +411,7 @@ static void check_gdn(std::mt19937& rng) {
     std::vector<float> conv_gpu;
     {
         float *din = to_dev(qkvz), *ds = to_dev(state0), *dw = to_dev(w), *dout = dev_n<float>(static_cast<size_t>(T) * R::kConvC);
-        q4x::k_gdn_conv<<<R::kConvC / 128, 128>>>(din, ld, ds, dw, dout, T);
+        q4x::k_gdn_conv<<<R::kConvC / 128, 128>>>(din, ld, nullptr, ds, dw, dout, T, nullptr, 0, false);
         CK(cudaGetLastError());
         conv_gpu = to_host(dout, static_cast<size_t>(T) * R::kConvC);
         const std::vector<float> st = to_host(ds, state0.size());
@@ -425,7 +439,8 @@ static void check_gdn(std::mt19937& rng) {
         float* dout = dev_n<float>(static_cast<size_t>(T) * R::kDInner);
         q4x::k_gdn<<<dim3(R::kHv, R::kDk / q4x::kGdnRows), 256>>>(dc, dba, ddt, da, dS, dout, T,
                                                                   eps / static_cast<float>(R::kDk),
-                                                                  1.0f / std::sqrt(static_cast<float>(R::kDk)));
+                                                                  1.0f / std::sqrt(static_cast<float>(R::kDk)), 0,
+                                                                  false);
         CK(cudaGetLastError());
         const std::vector<float> out = to_host(dout, static_cast<size_t>(T) * R::kDInner);
         const std::vector<float> S = to_host(dS, S0.size());
@@ -682,8 +697,40 @@ static std::vector<uint8_t> random_quant(int code, int rows, int K, std::mt19937
     return buf;
 }
 
-// The grouped expert kernels against the per-expert ones, bitwise: T columns of 8 random experts out of 16 (columns
-// share experts), all of format `code`, a third of the pairs null. A null pair's outputs must keep what they held.
+// k_gemv_ll of one column.
+template <int code>
+static void one_gemv(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int rows, int K) {
+    const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+    q4x::k_gemv_ll<code, 1><<<(rows + per_block - 1) / per_block, 128>>>(W, xq, xd, y, rows, rows, K, 1);
+}
+
+// k_expert_tiles in tiles of up to C columns: uses u = 0 .. are of experts[u], in ascending order, and use at[u].
+template <int code, int R, int C, int part>
+static void expert_tiles(const std::vector<int>& experts, const std::vector<int>& at, const uint8_t* pool,
+                         size_t stride, size_t off0, size_t off1, const int8_t* xq, const float* xd, float* y0,
+                         float* y1, int rows) {
+    std::vector<q4x::ExpertTile> tiles;
+    for (int u = 0; u < static_cast<int>(experts.size()); ++u) {
+        if (u == 0 || experts[u] != experts[u - 1] || tiles.back().n == C) {
+            tiles.push_back({pool + experts[u] * stride, u, 0});
+        }
+        ++tiles.back().n;
+    }
+    q4x::ExpertTile* dtiles = to_dev(tiles);
+    int* duses = to_dev(at);
+    const int per_block = akd::qgemm_ll_rows_per_block(q4x::expert_tile_K(part));
+    const dim3 grid(tiles.size(), (part == q4x::kGateUp ? 2 : 1) * ((rows + per_block - 1) / per_block));
+    q4x::k_expert_tiles<code, R, C, part><<<grid, akd::qgemm_ll_threads(R)>>>(dtiles, duses, off0, off1, xq, xd, y0, y1,
+                                                                             rows);
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+    CK(cudaFree(dtiles));
+    CK(cudaFree(duses));
+}
+
+// The grouped expert kernels and the tiles of wide passes against k_gemv_ll and k_swiglu_expert, bitwise: T columns of
+// 8 random experts out of 16 (columns share experts), all of format `code`, a third of the pairs null. A null pair's
+// outputs must keep what they held.
 template <int code>
 static void check_expert_group(const char* name, std::mt19937& rng) {
     const int n_pool = 16;
@@ -701,8 +748,7 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
     uint8_t* dpool = to_dev(pool);
     std::vector<const uint8_t*> bases;
     for (int x = 0; x < n_pool; ++x) bases.push_back(dpool + x * stride);
-    const uint8_t** dbases = to_dev(bases);
-    for (const int T : {1, 2, 7, 16}) {
+    for (const int T : {1, 2, 7, 16, 40}) {
         const int P = T * R::kNUsed;
         const std::vector<float> cur = randn(static_cast<size_t>(T) * R::kD, rng);
         float *dcur = to_dev(cur), *dcd = dev_n<float>(cur.size() / 32);
@@ -724,46 +770,79 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
             }
         }
 
-        // Per expert, as moe_block runs a prompt chunk. The intermediate columns are kept per pair as well.
+        // Pair by pair.
         const size_t nf = static_cast<size_t>(P) * q4x::kFf, ny = static_cast<size_t>(P) * R::kD;
-        std::vector<uint32_t> want_g(nf, 0xffffffffu), want_u(nf, 0xffffffffu), want_sd(nf / 32, 0xffffffffu);
-        std::vector<int8_t> want_sq(nf, -1);
-        float *dxgd = dev_n<float>(T * R::kD / 32), *deg = dev_n<float>(T * q4x::kFf),
-              *deu = dev_n<float>(T * q4x::kFf), *desd = dev_n<float>(T * q4x::kFf / 32),
-              *dedn = dev_n<float>(T * R::kD), *dwant = dev_n<float>(ny);
-        int8_t *dxgq = dev_n<int8_t>(T * R::kD), *desq = dev_n<int8_t>(T * q4x::kFf);
-        const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+        float *dwg = dev_n<float>(nf), *dwu = dev_n<float>(nf), *dwsd = dev_n<float>(nf / 32),
+              *dwant = dev_n<float>(ny);
+        int8_t* dwsq = dev_n<int8_t>(nf);
+        for (int p = 0; p < P; ++p) {
+            if (!ptrs[p]) continue;
+            const size_t c = static_cast<size_t>(p / R::kNUsed) * R::kD, f = static_cast<size_t>(p) * q4x::kFf;
+            one_gemv<code>(ptrs[p], dcq + c, dcd + c / 32, dwg + f, q4x::kFf, R::kD);
+            one_gemv<code>(ptrs[p] + ou, dcq + c, dcd + c / 32, dwu + f, q4x::kFf, R::kD);
+            q4x::k_swiglu_expert<<<q4x::kFf / 256, 256>>>(dwg + f, dwu + f, dwsq + f, dwsd + f / 32, q4x::kFf);
+            one_gemv<code>(ptrs[p] + od, dwsq + f, dwsd + f / 32, dwant + static_cast<size_t>(p) * R::kD, R::kD,
+                           q4x::kFf);
+        }
+        CK(cudaGetLastError());
+        const std::string what = std::string("expert group ") + name + " T " + std::to_string(T);
+        const auto same = [&](const std::string& of, const auto* got, const auto* want, size_t n) {
+            using Bits = std::conditional_t<sizeof(*got) == 4, uint32_t, int8_t>;
+            expect_bits(of, to_host(reinterpret_cast<const Bits*>(got), n).data(),
+                        to_host(reinterpret_cast<const Bits*>(want), n).data(), n);
+        };
+
+        // In tiles: the uses sorted by expert.
+        std::vector<int> at, of_expert;
         for (int x = 0; x < n_pool; ++x) {
-            std::vector<int> cols, slots;
             for (int p = 0; p < P; ++p) {
                 if (expert[p] != x) continue;
-                cols.push_back(p / R::kNUsed);
-                slots.push_back(p);
+                at.push_back(p);
+                of_expert.push_back(x);
             }
-            const int n = static_cast<int>(cols.size());
-            if (n == 0) continue;
-            int *dcols = to_dev(cols), *dslots = to_dev(slots);
-            const dim3 ff_grid(q4x::kFf / per_block, (n + 3) / 4), d_grid(R::kD / per_block, (n + 3) / 4);
-            q4x::k_gather_q8<<<n, 256>>>(dcq, dcd, dcols, dxgq, dxgd, R::kD);
-            q4x::k_gemv_ll_ind<code, 4><<<ff_grid, 128>>>(dbases, x, 0, dxgq, dxgd, deg, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_gemv_ll_ind<code, 4><<<ff_grid, 128>>>(dbases, x, ou, dxgq, dxgd, deu, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
-            q4x::k_gemv_ll_ind<code, 4><<<d_grid, 128>>>(dbases, x, od, desq, desd, dedn, R::kD, R::kD, q4x::kFf, n);
-            q4x::k_scatter<<<n, 256>>>(dedn, dslots, dwant);
-            CK(cudaGetLastError());
-            const std::vector<float> g = to_host(deg, n * q4x::kFf), u = to_host(deu, n * q4x::kFf);
-            const std::vector<int8_t> sq = to_host(desq, n * q4x::kFf);
-            const std::vector<float> sd = to_host(desd, n * q4x::kFf / 32);
-            for (int i = 0; i < n; ++i) {
-                const size_t from = static_cast<size_t>(i) * q4x::kFf, to = static_cast<size_t>(slots[i]) * q4x::kFf;
-                std::memcpy(&want_g[to], &g[from], q4x::kFf * sizeof(float));
-                std::memcpy(&want_u[to], &u[from], q4x::kFf * sizeof(float));
-                std::memcpy(&want_sq[to], &sq[from], q4x::kFf);
-                std::memcpy(&want_sd[to / 32], &sd[from / 32], q4x::kFf / 32 * sizeof(float));
-            }
-            CK(cudaFree(dcols));
-            CK(cudaFree(dslots));
         }
+        const auto check_tiles = [&](auto r, auto cols) {
+            constexpr int TR = decltype(r)::value, TC = decltype(cols)::value;
+            const int n = static_cast<int>(at.size());
+            const size_t mf = static_cast<size_t>(n) * q4x::kFf;
+            float *g = dev_n<float>(mf), *u = dev_n<float>(mf), *g1 = dev_n<float>(mf), *sd = dev_n<float>(mf / 32),
+                  *y = dev_n<float>(ny), *y1 = dev_n<float>(ny);
+            int8_t* sq = dev_n<int8_t>(mf);
+            expert_tiles<code, TR, TC, q4x::kGateUp>(of_expert, at, dpool, stride, 0, ou, dcq, dcd, g, u, q4x::kFf);
+            expert_tiles<code, TR, TC, q4x::kOneIn>(of_expert, at, dpool, stride, ou, 0, dcq, dcd, g1, nullptr,
+                                                    q4x::kFf);
+            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(g, u, sq, sd, q4x::kFf);
+            expert_tiles<code, TR, TC, q4x::kDown>(of_expert, at, dpool, stride, od, 0, sq, sd, y, nullptr, R::kD);
+            const std::string tile = what + " tile " + std::to_string(TR) + "x" + std::to_string(TC);
+            same(tile + " up alone", g1, u, mf);
+            same(tile + " ybuf", y, dwant, ny);
+
+            // As if the CPU had computed them: place i of its outputs is use at[n - 1 - i].
+            void* pinned = nullptr;
+            CK(cudaHostAlloc(&pinned, static_cast<size_t>(n) * R::kD * sizeof(float), cudaHostAllocDefault));
+            const std::vector<float> out = to_host(y, ny);
+            std::vector<int2> from(n);
+            for (int i = 0; i < n; ++i) {
+                from[i] = {i, at[n - 1 - i]};
+                std::memcpy(static_cast<float*>(pinned) + static_cast<size_t>(i) * R::kD,
+                            &out[static_cast<size_t>(from[i].y) * R::kD], R::kD * sizeof(float));
+            }
+            int2* dfrom = dev_n<int2>(n);
+            CK(cudaMemcpy(dfrom, from.data(), n * sizeof(int2), cudaMemcpyHostToDevice));
+            q4x::k_cpu_outputs<<<dim3(R::kD / 256, n), 256>>>(static_cast<const float*>(pinned), dfrom, y1);
+            CK(cudaGetLastError());
+            same(tile + " from the host", y1, dwant, ny);
+            CK(cudaFreeHost(pinned));
+            for (void* p : {static_cast<void*>(g), static_cast<void*>(u), static_cast<void*>(g1),
+                            static_cast<void*>(sd), static_cast<void*>(y), static_cast<void*>(y1),
+                            static_cast<void*>(sq), static_cast<void*>(dfrom)}) {
+                CK(cudaFree(p));
+            }
+        };
+        using std::integral_constant;
+        check_tiles(integral_constant<int, 8>{}, integral_constant<int, 4>{});
+        check_tiles(integral_constant<int, 8>{}, integral_constant<int, 8>{});
+        check_tiles(integral_constant<int, 8>{}, integral_constant<int, 16>{});
 
         // Grouped.
         const uint8_t** dptrs = to_dev(ptrs);
@@ -778,24 +857,20 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
         q4x::k_expert_gemv_group<code, 1><<<q4x::expert_group_grid(code, 1, R::kD, P), q4x::kExpertGroupThreads>>>(
             dptrs, od, 0, 1, dgsq, dgsd, dgot, nullptr, R::kD, q4x::kFf);
         CK(cudaGetLastError());
-        const std::string what = std::string("expert group ") + name + " T " + std::to_string(T);
-        const auto bits = [](const float* d) { return reinterpret_cast<const uint32_t*>(d); };
-        expect_bits(what + " gate", to_host(bits(dgg), nf).data(), want_g.data(), nf);
-        expect_bits(what + " up", to_host(bits(dgu), nf).data(), want_u.data(), nf);
-        expect_bits(what + " gate alone", to_host(bits(dg1), nf).data(), want_g.data(), nf);
-        expect_bits(what + " activation values", to_host(dgsq, nf).data(), want_sq.data(), nf);
-        expect_bits(what + " activation scales", to_host(bits(dgsd), nf / 32).data(), want_sd.data(), nf / 32);
-        expect_bits(what + " ybuf", to_host(bits(dgot), ny).data(), to_host(bits(dwant), ny).data(), ny);
+        same(what + " gate", dgg, dwg, nf);
+        same(what + " up", dgu, dwu, nf);
+        same(what + " gate alone", dg1, dwg, nf);
+        same(what + " activation values", dgsq, dwsq, nf);
+        same(what + " activation scales", dgsd, dwsd, nf / 32);
+        same(what + " ybuf", dgot, dwant, ny);
         for (void* p : {static_cast<void*>(dcur), static_cast<void*>(dcd), static_cast<void*>(dcq),
-                        static_cast<void*>(dxgd), static_cast<void*>(deg), static_cast<void*>(deu),
-                        static_cast<void*>(desd), static_cast<void*>(dedn), static_cast<void*>(dwant),
-                        static_cast<void*>(dxgq), static_cast<void*>(desq), static_cast<void*>(dptrs),
+                        static_cast<void*>(dwg), static_cast<void*>(dwu), static_cast<void*>(dwsd),
+                        static_cast<void*>(dwsq), static_cast<void*>(dwant), static_cast<void*>(dptrs),
                         static_cast<void*>(dgg), static_cast<void*>(dgu), static_cast<void*>(dg1),
                         static_cast<void*>(dgsd), static_cast<void*>(dgot), static_cast<void*>(dgsq)}) {
             CK(cudaFree(p));
         }
     }
-    CK(cudaFree(dbases));
     CK(cudaFree(dpool));
 }
 
@@ -831,42 +906,163 @@ static void expect_same(const std::string& what, const int8_t* got, const int8_t
     expect_bits(what, to_host(got, n).data(), to_host(want, n).data(), n);
 }
 
-// k_gemv_ll of a trunk matrix on one column.
-static void trunk_gemv(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int rows, int K) {
-    q4x::k_gemv_ll<q4x::kTrunkCode, 1><<<(rows + q4x::kTrunkRows - 1) / q4x::kTrunkRows, 128>>>(W, xq, xd, y, rows,
-                                                                                               rows, K, 1);
-}
-
 static void check_fused_hc(std::mt19937& rng) {
     using namespace q4x;
-    Pool m;
-    const float* y = m.to(randn(kInjRows, rng, 6.f));
-    const float* xn = m.to(randn(kDH, rng));
-    const uint8_t* up = m.to(random_quant(kTrunkCode, kDH, kLow, rng));
-    struct Out {
-        float *cur, *cd, *inj;
-        int8_t* cq;
-    };
-    auto out = [&] { return Out{m.n<float>(kD), m.n<float>(kD / 32), m.n<float>(kHc), m.n<int8_t>(kD)}; };
-    for (const bool head : {false, true}) {
-        const Out a = out(), b = out();
-        int8_t* loq = m.n<int8_t>(kLow);
-        float *lod = m.n<float>(kLow / 32), *g = m.n<float>(kDH);
-        k_hc_lo<<<1, 256>>>(y, kInjRows, loq, lod, head ? nullptr : a.inj);
-        trunk_gemv(up, loq, lod, g, kDH, kLow);
-        if (head) {
-            k_hc_pre<false><<<kD / 256, 256>>>(xn, g, a.cur, a.cq, a.cd);
-            k_hc_up_pre<false><<<kD / 32, kHcUpThreads>>>(y, up, xn, b.cur, b.cq, b.cd, nullptr);
-        } else {
-            k_hc_pre<true><<<kD / 256, 256>>>(xn, g, a.cur, a.cq, a.cd);
-            k_hc_up_pre<true><<<kD / 32, kHcUpThreads>>>(y, up, xn, b.cur, b.cq, b.cd, b.inj);
+    for (int T = 1; T <= kFusedMaxCols; ++T) {
+        Pool m;
+        const float* xn = m.to(randn(static_cast<size_t>(T) * kDH, rng));
+        const uint8_t* up = m.to(random_quant(kTrunkCode, kDH, kLow, rng));
+        struct Out {
+            float *cur, *cd, *inj;
+            int8_t* cq;
+        };
+        auto out = [&] {
+            return Out{m.n<float>(static_cast<size_t>(T) * kD), m.n<float>(static_cast<size_t>(T) * kD / 32),
+                       m.n<float>(static_cast<size_t>(T) * kHc), m.n<int8_t>(static_cast<size_t>(T) * kD)};
+        };
+        for (const bool head : {false, true}) {
+            const int di_rows = head ? kLow : kInjRows;
+            const float* y = m.to(randn(static_cast<size_t>(T) * di_rows, rng, 6.f));
+            const Out a = out(), b = out();
+            int8_t* loq = m.n<int8_t>(static_cast<size_t>(T) * kLow);
+            float *lod = m.n<float>(static_cast<size_t>(T) * kLow / 32), *g = m.n<float>(static_cast<size_t>(T) * kDH);
+            k_hc_lo<<<T, 256>>>(y, di_rows, loq, lod, head ? nullptr : a.inj);
+            k_gemv_s32<1><<<dim3((kDH + kTrunkRows - 1) / kTrunkRows, T), 128>>>(up, loq, lod, g, kDH, kDH, kLow, T);
+            if (head) {
+                k_hc_pre<false><<<dim3(kD / 256, T), 256>>>(xn, g, a.cur, a.cq, a.cd);
+                k_hc_up_pre<false><<<dim3(kD / 32, T), kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr);
+            } else {
+                k_hc_pre<true><<<dim3(kD / 256, T), 256>>>(xn, g, a.cur, a.cq, a.cd);
+                k_hc_up_pre<true><<<dim3(kD / 32, T), kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, b.inj);
+            }
+            CK(cudaGetLastError());
+            const std::string what =
+                (head ? "fused hc_up_pre (output head) T " : "fused hc_up_pre (trunk) T ") + std::to_string(T);
+            expect_same(what, b.cur, a.cur, static_cast<size_t>(T) * kD);
+            expect_same(what + " q8_1 values", b.cq, a.cq, static_cast<size_t>(T) * kD);
+            expect_same(what + " q8_1 scales", b.cd, a.cd, static_cast<size_t>(T) * kD / 32);
+            expect_same(what + " inject", b.inj, a.inj, static_cast<size_t>(T) * kHc);
         }
+    }
+}
+
+// The numbers of columns that the kernels of wide passes are compared at.
+constexpr int kColumns[] = {1, 2, 7, 16, 1000, 1024};
+
+// k_hc_add_norm and k_hc_mix against k_hc_post, k_hc_norm, k_gemv_ll and k_hc_pre, bitwise; nothing may be written past
+// the last column.
+template <int code>
+static void check_mix(const char* name, std::mt19937& rng) {
+    using namespace q4x;
+    const float eps = 1e-6f;
+    for (const int T : kColumns) {
+        Pool m;
+        const size_t cols = T + 1, n = cols * kDH;
+        std::vector<float> residual = randn(n, rng, 2.f);
+        for (size_t i = 0; i < n; ++i) residual[i] = std::ldexp(residual[i], static_cast<int>(i / kD % 7) - 3);
+        const float* o = m.to(randn(static_cast<size_t>(T) * kD, rng));
+        const float* inj = m.to(randn(static_cast<size_t>(T) * kHc, rng, 2.f));
+        const float* gamma = m.to(randn(kDH, rng, 0.2f, 1.f));
+        const uint8_t* up = m.to(random_quant(code, kDH, kLow, rng));
+        // A whole tile of columns is read.
+        const size_t lo_n = static_cast<size_t>(std::max(T, kHcMixCols)) * kLow;
+        int8_t* loq = m.n<int8_t>(lo_n);
+        float* lod = m.n<float>(lo_n / 32);
+        const float* lo = m.to(randn(static_cast<size_t>(T) * kLow, rng));
+        k_quant<<<T, 256>>>(lo, loq, lod, static_cast<size_t>(T) * kLow);
+        const std::string at = std::string(" ") + name + " T " + std::to_string(T);
+        const auto norm = [&](auto add) {
+            constexpr bool kAdd = decltype(add)::value;
+            float *Ra = m.to(residual), *Rb = m.to(residual), *xn = m.n<float>(n), *da = m.n<float>(n / 32),
+                  *db = m.n<float>(n / 32), *inv = m.n<float>(cols * kHc);
+            int8_t *qa = m.n<int8_t>(n), *qb = m.n<int8_t>(n);
+            if (kAdd) k_hc_post<<<dim3(kDH / 256, T), 256>>>(Ra, o, inj);
+            k_hc_norm<<<dim3(kHc, T), 256>>>(Ra, gamma, xn, qa, da, eps);
+            k_hc_add_norm<kAdd><<<dim3(kHc, T), 256>>>(Rb, o, inj, gamma, inv, qb, db, eps);
+            CK(cudaGetLastError());
+            const std::string what = (kAdd ? "hc_add_norm" : "hc_add_norm (norm alone)") + at;
+            expect_same(what + " residual", Rb, Ra, n);
+            expect_same(what + " q8_1 values", qb, qa, n);
+            expect_same(what + " q8_1 scales", db, da, n / 32);
+            struct Normed {
+                float *R, *xn, *inv;
+            };
+            return Normed{Rb, xn, inv};
+        };
+        (void)norm(std::false_type{});
+        const auto normed = norm(std::true_type{});
+        float *g = m.n<float>(n), *ca = m.n<float>(cols * kD), *cb = m.n<float>(cols * kD),
+              *da = m.n<float>(cols * kD / 32), *db = m.n<float>(cols * kD / 32);
+        int8_t *qa = m.n<int8_t>(cols * kD), *qb = m.n<int8_t>(cols * kD);
+        const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+        k_gemv_ll<code, 1><<<dim3((kDH + per_block - 1) / per_block, T), 128>>>(up, loq, lod, g, kDH, kDH, kLow, T);
+        k_hc_pre<true><<<dim3(kD / 256, T), 256>>>(normed.xn, g, ca, qa, da);
+        k_hc_mix<code><<<hc_mix_grid(T), kHcMixThreads>>>(normed.R, normed.inv, gamma, up, loq, lod, cb, qb, db, T);
         CK(cudaGetLastError());
-        const std::string what = head ? "fused hc_up_pre (output head)" : "fused hc_up_pre (trunk)";
-        expect_same(what, b.cur, a.cur, kD);
-        expect_same(what + " q8_1 values", b.cq, a.cq, kD);
-        expect_same(what + " q8_1 scales", b.cd, a.cd, kD / 32);
-        expect_same(what + " inject", b.inj, a.inj, kHc);
+        expect_same("hc_mix" + at, cb, ca, cols * kD);
+        expect_same("hc_mix q8_1 values" + at, qb, qa, cols * kD);
+        expect_same("hc_mix q8_1 scales" + at, db, da, cols * kD / 32);
+    }
+}
+
+// k_attn_columns against k_attn, bitwise: on the first ranks, which have fewer keys than a warp takes at a time, up to
+// the last dense rank (2050), and sparse from the next one on, against k_attn on a cache of only the cells chosen.
+static void check_attn_columns(std::mt19937& rng) {
+    using namespace q4x;
+    Pool m;
+    const int first_sparse = kIdxTopK + kIdxPool - 1, cells = first_sparse + 1024;
+    const size_t n_cache = static_cast<size_t>(cells) * kHkv * kHd;
+    const auto half = [&] {
+        const std::vector<float> f = randn(n_cache, rng);
+        std::vector<__half> h(n_cache);
+        for (size_t i = 0; i < n_cache; ++i) h[i] = __float2half(f[i]);
+        return h;
+    };
+    const std::vector<__half> hk = half(), hv = half();
+    const __half *kc = m.to(hk), *vc = m.to(hv);
+    const size_t cell = static_cast<size_t>(kHkv) * kHd, block = kIdxPool * cell;
+    std::vector<__half> chosen((kIdxTopK + kIdxPool) * cell);
+    __half *kc1 = m.n<__half>(chosen.size()), *vc1 = m.n<__half>(chosen.size());
+    for (const int T : kColumns) {
+        Pool t;
+        const size_t n = static_cast<size_t>(T + 1) * kHq * kHd;
+        const float *q = t.to(randn(static_cast<size_t>(T) * kHq * kHd, rng));
+        const float *qg = t.to(randn(static_cast<size_t>(T) * kHq * 2 * kHd, rng));
+        for (const int pos0 : {0, 500, first_sparse - T}) {
+            float *want = t.n<float>(n), *got = t.n<float>(n);
+            k_attn<<<dim3(kHq / kAttnNr, T), 256>>>(q, kc, vc, qg, want, pos0);
+            k_attn_columns<false><<<dim3(kHkv, T), 256>>>(q, kc, vc, qg, nullptr, got, pos0);
+            CK(cudaGetLastError());
+            expect_same("attn_columns dense, ranks " + std::to_string(pos0) + ".." + std::to_string(pos0 + T - 1), got,
+                        want, n);
+        }
+        std::vector<int> sel(static_cast<size_t>(T) * kIdxTopBlocks);
+        for (int c = 0; c < T; ++c) {  // blocks that the column sees, ascending
+            std::vector<int> all((first_sparse + c + 1) / kIdxPool);
+            for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int>(i);
+            std::shuffle(all.begin(), all.end(), rng);
+            std::sort(all.begin(), all.begin() + kIdxTopBlocks);
+            std::copy(all.begin(), all.begin() + kIdxTopBlocks, sel.begin() + static_cast<size_t>(c) * kIdxTopBlocks);
+        }
+        const int* dsel = t.to(sel);
+        float *want = t.n<float>(n), *got = t.n<float>(n);
+        for (int c = 0; c < T; ++c) {
+            const int seen = first_sparse + c + 1, tail = seen % kIdxPool;
+            for (const auto& [from, to] : {std::make_pair(&hk, kc1), std::make_pair(&hv, vc1)}) {
+                for (int i = 0; i < kIdxTopBlocks; ++i) {
+                    const size_t b = sel[static_cast<size_t>(c) * kIdxTopBlocks + i];
+                    std::copy_n(from->begin() + b * block, block, chosen.begin() + i * block);
+                }
+                std::copy_n(from->begin() + (seen - tail) * cell, tail * cell, chosen.begin() + kIdxTopK * cell);
+                CK(cudaMemcpy(to, chosen.data(), chosen.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            }
+            const size_t at = static_cast<size_t>(c) * kHq * kHd;
+            k_attn<<<dim3(kHq / kAttnNr, 1), 256>>>(q + at, kc1, vc1, qg + 2 * at, want + at, kIdxTopK + tail - 1);
+            CK(cudaDeviceSynchronize());  // before the next column's cells
+        }
+        k_attn_columns<true><<<dim3(kHkv, T), 256>>>(q, kc, vc, qg, dsel, got, first_sparse);
+        CK(cudaGetLastError());
+        expect_same("attn_columns sparse, ranks 2051.." + std::to_string(first_sparse + T - 1), got, want, n);
     }
 }
 
@@ -874,54 +1070,121 @@ static void check_fused_hc(std::mt19937& rng) {
 // answered (or, given_up, with a pass that was given up).
 static void check_fused_handoff(std::mt19937& rng) {
     using namespace q4x;
-    Pool m;
-    Handoff* h[2];
-    for (Handoff*& x : h) {
-        CK(cudaHostAlloc(reinterpret_cast<void**>(&x), sizeof(Handoff), cudaHostAllocDefault));
-        std::memset(static_cast<void*>(x), 0, sizeof(Handoff));
-    }
-    const float* logits = m.to(randn(kNExp, rng, 3.f));
-    const float* cur = m.to(randn(kD, rng));
-    int8_t* cq = m.n<int8_t>(kD);
-    float* cd = m.n<float>(kD / 32);
-    k_quant<<<kD / 256, 256>>>(cur, cq, cd, kD);
-    int* ids[2] = {m.n<int>(kNUsed), m.n<int>(kNUsed)};
-    float* w[2] = {m.n<float>(kNUsed), m.n<float>(kNUsed)};
-    k_router<<<1, 32>>>(logits, ids[0], w[0]);
-    k_hand_post<<<1, 256>>>(ids[0], cq, cd, h[0], 1, 7);
-    k_router_post<<<1, 256>>>(logits, ids[1], w[1], cq, cd, h[1], 7);
-    CK(cudaDeviceSynchronize());
-    expect_bits("fused router_post: ids", to_host(ids[1], kNUsed).data(), to_host(ids[0], kNUsed).data(), kNUsed);
-    expect_same("fused router_post: weights", w[1], w[0], kNUsed);
-    expect_bits("fused router_post: posted ids", h[1]->ids, h[0]->ids, kMaxPairs);
-    expect_bits("fused router_post: posted q8_1 values", h[1]->xq, h[0]->xq, kMaxCols * kD);
-    expect_bits("fused router_post: posted q8_1 scales", h[1]->xd, h[0]->xd, kMaxCols * kD / 32);
-    expect_bits("fused router_post: posted", &h[1]->posted.value, &h[0]->posted.value, 1);
-
-    const float *y0 = m.to(randn(kNUsed * kD, rng)), *sh = m.to(randn(kD, rng)), *sg = m.to(randn(1, rng)),
-                *inj = m.to(randn(kHc, rng, 2.f));
-    const std::vector<float> out = randn(kNUsed * kD, rng), R0 = randn(kDH, rng, 3.f);
-    std::vector<const uint8_t*> ptrs(kNUsed);  // only null or not matters here
-    for (int k = 0; k < kNUsed; ++k) ptrs[k] = k % 3 != 1 ? reinterpret_cast<const uint8_t*>(y0) : nullptr;
-    const uint8_t** dptrs = m.to(ptrs);
-    for (const bool given_up : {false, true}) {
-        const unsigned long long layer = given_up ? 9 : 8, pass = given_up ? 9 : 8;
-        float *R[2], *ybuf = m.to(to_host(y0, kNUsed * kD)), *blk = m.n<float>(kD);
-        unsigned long long* idle = m.to(std::vector<unsigned long long>(2, 0));
-        for (int i = 0; i < 2; ++i) {
-            R[i] = m.to(R0);
-            std::copy(out.begin(), out.end(), h[i]->out);
-            (given_up ? h[i]->aborted : h[i]->outputs).value = given_up ? pass : layer;
+    for (int T = 1; T <= kFusedMaxCols; ++T) {
+        Pool m;
+        const int pairs = T * kNUsed;
+        const std::string tag = " T " + std::to_string(T);
+        Handoff* h[2];
+        for (Handoff*& x : h) {
+            CK(cudaHostAlloc(reinterpret_cast<void**>(&x), sizeof(Handoff), cudaHostAllocDefault));
+            std::memset(static_cast<void*>(x), 0, sizeof(Handoff));
         }
-        k_hand_wait<<<1, 1>>>(h[0], layer, pass, idle);
-        k_hand_fetch<<<dim3(kD / 256, kNUsed), 256>>>(h[0], dptrs, ybuf);
-        k_moe_reduce<<<kD / 256, 256>>>(ybuf, w[0], sh, sg, blk);
-        k_hc_post<<<kDH / 256, 256>>>(R[0], blk, inj);
-        k_hand_finish<<<kD / 256, 256>>>(h[1], dptrs, y0, w[0], sh, sg, inj, R[1], layer, pass, idle);
+        const float* logits = m.to(randn(static_cast<size_t>(T) * kNExp, rng, 3.f));
+        const float* cur = m.to(randn(static_cast<size_t>(T) * kD, rng));
+        int8_t* cq = m.n<int8_t>(static_cast<size_t>(T) * kD);
+        float* cd = m.n<float>(static_cast<size_t>(T) * kD / 32);
+        k_quant<<<static_cast<size_t>(T) * kD / 256, 256>>>(cur, cq, cd, static_cast<size_t>(T) * kD);
+        int* ids[2] = {m.n<int>(pairs), m.n<int>(pairs)};
+        float* w[2] = {m.n<float>(pairs), m.n<float>(pairs)};
+        k_router<<<T, 32>>>(logits, ids[0], w[0]);
+        k_hand_post<<<1, 256>>>(ids[0], cq, cd, h[0], T, 7);
+        k_router_post<<<1, 256>>>(logits, ids[1], w[1], cq, cd, h[1], T, 7);
         CK(cudaDeviceSynchronize());
-        expect_same(given_up ? "fused hand_finish: R, pass given up" : "fused hand_finish: R", R[1], R[0], kDH);
+        expect_bits("fused router_post: ids" + tag, to_host(ids[1], pairs).data(), to_host(ids[0], pairs).data(),
+                    pairs);
+        expect_same("fused router_post: weights" + tag, w[1], w[0], pairs);
+        expect_bits("fused router_post: posted ids" + tag, h[1]->ids, h[0]->ids, kMaxPairs);
+        expect_bits("fused router_post: posted q8_1 values" + tag, h[1]->xq, h[0]->xq, kMaxCols * kD);
+        expect_bits("fused router_post: posted q8_1 scales" + tag, h[1]->xd, h[0]->xd, kMaxCols * kD / 32);
+        expect_bits("fused router_post: posted" + tag, &h[1]->posted.value, &h[0]->posted.value, 1);
+
+        const float *y0 = m.to(randn(static_cast<size_t>(pairs) * kD, rng)),
+                    *sh = m.to(randn(static_cast<size_t>(T) * kD, rng)), *sg = m.to(randn(T, rng)),
+                    *inj = m.to(randn(static_cast<size_t>(T) * kHc, rng, 2.f));
+        const std::vector<float> out = randn(static_cast<size_t>(pairs) * kD, rng),
+                                 R0 = randn(static_cast<size_t>(T) * kDH, rng, 3.f);
+        std::vector<const uint8_t*> ptrs(pairs);  // only null or not matters here
+        for (int k = 0; k < pairs; ++k) ptrs[k] = k % 3 != 1 ? reinterpret_cast<const uint8_t*>(y0) : nullptr;
+        const uint8_t** dptrs = m.to(ptrs);
+        for (const bool given_up : {false, true}) {
+            const unsigned long long layer = given_up ? 9 : 8, pass = given_up ? 9 : 8;
+            float *R[2], *ybuf = m.to(to_host(y0, static_cast<size_t>(pairs) * kD)),
+                         *blk = m.n<float>(static_cast<size_t>(T) * kD);
+            unsigned long long* idle = m.to(std::vector<unsigned long long>(2, 0));
+            for (int i = 0; i < 2; ++i) {
+                R[i] = m.to(R0);
+                std::copy(out.begin(), out.end(), h[i]->out);
+                (given_up ? h[i]->aborted : h[i]->outputs).value = given_up ? pass : layer;
+            }
+            k_hand_wait<<<1, 1>>>(h[0], layer, pass, idle);
+            k_hand_fetch<<<dim3(kD / 256, pairs), 256>>>(h[0], dptrs, ybuf);
+            k_moe_reduce<<<dim3(kD / 256, T), 256>>>(ybuf, w[0], sh, sg, blk);
+            k_hc_post<<<dim3(kDH / 256, T), 256>>>(R[0], blk, inj);
+            k_hand_finish<<<dim3(kD / 256, T), 256>>>(h[1], dptrs, y0, w[0], sh, sg, inj, R[1], layer, pass, idle);
+            CK(cudaDeviceSynchronize());
+            expect_same((given_up ? "fused hand_finish: R, pass given up" : "fused hand_finish: R") + tag, R[1], R[0],
+                        static_cast<size_t>(T) * kDH);
+        }
+        for (Handoff* x : h) CK(cudaFreeHost(x));
     }
-    for (Handoff* x : h) CK(cudaFreeHost(x));
+}
+
+// How a wait counts its time: steps as they are, except those no wait can have between two looks. Then a real wait for
+// a host that never answers.
+static void check_wait_clock() {
+    using namespace q4x;
+    const auto report = [](const char* what, bool ok, const std::string& text) {
+        std::printf("%-52s %s%s\n", what, text.c_str(), ok ? "" : "  FAILED");
+        if (!ok) ++g_bad;
+    };
+    const auto expect = [&](const char* what, const WaitClock& c, uint64_t waited, int64_t longest, uint64_t jumps) {
+        const bool ok = c.waited == waited && c.longest == longest && c.jumps == jumps;
+        report(what, ok, "waited " + std::to_string(c.waited) + " ns, longest step " + std::to_string(c.longest) +
+                         ", " + std::to_string(c.jumps) + " jumps");
+    };
+    constexpr uint64_t kStart = 1ull << 60, kStep = 5000, kTwoSeconds = 2000000000;
+    // 1000 looks, with a jump before the 501st.
+    const auto wait = [&](int64_t jump) {
+        uint64_t now = kStart;
+        WaitClock c(now);
+        for (int i = 0; i < 1000; ++i) c.look(now += i == 500 ? static_cast<uint64_t>(jump) : kStep);
+        return c;
+    };
+    const int64_t forwards = kTwoSeconds, backwards = -forwards;
+    expect("wait clock: steady looks", wait(kStep), 1000 * kStep, kStep, 0);
+    expect("wait clock: a jump of 2 s", wait(forwards), 999 * kStep + kLongestLookNs, forwards, 1);
+    expect("wait clock: a jump of 2 s backwards", wait(backwards), 999 * kStep + kLongestLookNs, backwards, 1);
+    expect("wait clock: 1 us backwards", wait(-1000), 999 * kStep + 1000, kStep, 1);
+    expect("wait clock: 9 ms between two looks", wait(9000000), 999 * kStep + 9000000, 9000000, 0);
+    {
+        uint64_t now = kStart;
+        WaitClock c(now);
+        while (c.waited <= kHandWaitNs && now - kStart < kTwoSeconds) c.look(now += kStep);
+        expect("wait clock: a second is a second", c, kHandWaitNs + kStep, kStep, 0);
+        report("wait clock: and ends the wait", now - kStart == kHandWaitNs + kStep,
+               std::to_string(now - kStart) + " ns");
+    }
+
+    Pool m;
+    Handoff* h = nullptr;
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&h), sizeof(Handoff), cudaHostAllocDefault));
+    std::memset(static_cast<void*>(h), 0, sizeof(Handoff));
+    h->jumps = 3;  // of earlier waits
+    unsigned long long* idle = m.to(std::vector<unsigned long long>(2, 0));
+    const auto t0 = std::chrono::steady_clock::now();
+    k_hand_wait<<<1, 1>>>(h, 7, 5, idle);
+    CK(cudaDeviceSynchronize());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double counted = static_cast<double>(h->idle_ns[1]) * 1e-6;
+    char text[200];
+    std::snprintf(text, sizeof(text), "%.0f ms, counted %.0f, %llu looks, at most %.3f ms apart, %llu jumps", ms,
+                  counted, h->aborted.looks, static_cast<double>(h->aborted.longest_ns) * 1e-6, h->aborted.jumps);
+    // What it says of the jumps is what they add up to in the end.
+    const bool ended = h->aborted.value == 5 && h->aborted.by == 7 && h->aborted.looks > 10000 &&
+                       h->aborted.jumps == h->jumps && h->jumps >= 3;
+    report("a wait for nothing ends after 1 s", ended && ms > 990 && ms < 1500 && counted > 1000 && counted < 1100,
+           text);
+    CK(cudaFreeHost(h));
 }
 
 // k_predict: the experts with the highest logits, likeliest first, for every target layer and however many are asked
@@ -967,15 +1230,16 @@ static void check_prediction(std::mt19937& rng) {
     CK(cudaFreeHost(p));
 }
 
-// The shared expert with 8 routed ones of format `code`, some of them null.
-template <int code>
-static void check_fused_experts(const char* name, std::mt19937& rng) {
+// The shared expert with NC * 8 routed ones of format `code`, some of them null.
+template <int code, int NC>
+static void check_fused_experts_nc(const char* name, std::mt19937& rng) {
     using namespace q4x;
     Pool m;
-    const float* cur = m.to(randn(kD, rng));
-    int8_t* cq = m.n<int8_t>(kD);
-    float* cd = m.n<float>(kD / 32);
-    k_quant<<<kD / 256, 256>>>(cur, cq, cd, kD);
+    const int pairs = NC * kNUsed;
+    const float* cur = m.to(randn(static_cast<size_t>(NC) * kD, rng));
+    int8_t* cq = m.n<int8_t>(static_cast<size_t>(NC) * kD);
+    float* cd = m.n<float>(static_cast<size_t>(NC) * kD / 32);
+    k_quant<<<static_cast<size_t>(NC) * kD / 256, 256>>>(cur, cq, cd, static_cast<size_t>(NC) * kD);
     const std::vector<float> inp = randn(kD, rng, 0.05f);
     std::vector<uint8_t> inp_bytes(inp.size() * sizeof(float));
     std::memcpy(inp_bytes.data(), inp.data(), inp_bytes.size());
@@ -984,8 +1248,8 @@ static void check_fused_experts(const char* name, std::mt19937& rng) {
     const uint8_t* W_up = m.to(random_quant(kTrunkCode, kFf, kD, rng));
     const uint8_t* W_down = m.to(random_quant(kTrunkCode, kD, kFf, rng));
     const size_t up_at = (akd::qt_bytes(code, kD) * kFf + 255) / 256 * 256, down_at = 2 * up_at;
-    std::vector<const uint8_t*> ptrs(kNUsed);
-    for (int k = 0; k < kNUsed; ++k) {
+    std::vector<const uint8_t*> ptrs(pairs);
+    for (int k = 0; k < pairs; ++k) {
         std::vector<uint8_t> w(down_at + akd::qt_bytes(code, kFf) * kD);
         const std::vector<uint8_t> g = random_quant(code, kFf, kD, rng), u = random_quant(code, kFf, kD, rng);
         const std::vector<uint8_t> d = random_quant(code, kD, kFf, rng);
@@ -1000,41 +1264,57 @@ static void check_fused_experts(const char* name, std::mt19937& rng) {
         int8_t *swq, *esq;
     } o[2];
     for (Out& x : o) {
-        x = {m.n<float>(1),            m.n<float>(kFf),          m.n<float>(kFf),
-             m.n<float>(kFf / 32),     m.n<float>(kD),           m.n<float>(kNUsed * kFf),
-             m.n<float>(kNUsed * kFf), m.n<float>(kNUsed * kFf / 32), m.n<float>(kNUsed * kD),
-             m.n<int8_t>(kFf),         m.n<int8_t>(kNUsed * kFf)};
+        x = {m.n<float>(NC),
+             m.n<float>(static_cast<size_t>(NC) * kFf),
+             m.n<float>(static_cast<size_t>(NC) * kFf),
+             m.n<float>(static_cast<size_t>(NC) * kFf / 32),
+             m.n<float>(static_cast<size_t>(NC) * kD),
+             m.n<float>(static_cast<size_t>(pairs) * kFf),
+             m.n<float>(static_cast<size_t>(pairs) * kFf),
+             m.n<float>(static_cast<size_t>(pairs) * kFf / 32),
+             m.n<float>(static_cast<size_t>(pairs) * kD),
+             m.n<int8_t>(static_cast<size_t>(NC) * kFf),
+             m.n<int8_t>(static_cast<size_t>(pairs) * kFf)};
     }
     const Out &a = o[0], &b = o[1];
-    k_fgemv<akd::kQtF32, 1><<<1, 128>>>(W_inp, cur, a.sg, 1, 1, kD, 1);
-    trunk_gemv(W_gate, cq, cd, a.gs, kFf, kD);
-    trunk_gemv(W_up, cq, cd, a.us, kFf, kD);
-    k_swiglu<<<kFf / 256, 256>>>(a.gs, a.us, a.swq, a.swd, kFf);
-    trunk_gemv(W_down, a.swq, a.swd, a.sh, kD, kFf);
-    k_expert_gemv_group<code, 2><<<expert_group_grid(code, 2, kFf, kNUsed), kExpertGroupThreads>>>(
+    k_fgemv<akd::kQtF32, 1><<<dim3(1, NC), 128>>>(W_inp, cur, a.sg, 1, 1, kD, NC);
+    k_gemv_s32<1><<<dim3(kFf / kTrunkRows, NC), 128>>>(W_gate, cq, cd, a.gs, kFf, kFf, kD, NC);
+    k_gemv_s32<1><<<dim3(kFf / kTrunkRows, NC), 128>>>(W_up, cq, cd, a.us, kFf, kFf, kD, NC);
+    k_swiglu<<<dim3(kFf / 256, NC), 256>>>(a.gs, a.us, a.swq, a.swd, kFf);
+    k_gemv_s32<1><<<dim3(kD / kTrunkRows, NC), 128>>>(W_down, a.swq, a.swd, a.sh, kD, kD, kFf, NC);
+    k_expert_gemv_group<code, 2><<<expert_group_grid(code, 2, kFf, pairs), kExpertGroupThreads>>>(
         dptrs, 0, up_at, kNUsed, cq, cd, a.eg, a.eu, kFf, kD);
-    k_swiglu_expert_group<<<dim3(kFf / 256, kNUsed), 256>>>(dptrs, a.eg, a.eu, a.esq, a.esd);
-    k_expert_gemv_group<code, 1><<<expert_group_grid(code, 1, kD, kNUsed), kExpertGroupThreads>>>(
+    k_swiglu_expert_group<<<dim3(kFf / 256, pairs), 256>>>(dptrs, a.eg, a.eu, a.esq, a.esd);
+    k_expert_gemv_group<code, 1><<<expert_group_grid(code, 1, kD, pairs), kExpertGroupThreads>>>(
         dptrs, down_at, 0, 1, a.esq, a.esd, a.y, nullptr, kD, kFf);
 
-    k_experts_in<code><<<kSharedInBlocks + routed_blocks(code, 2, kFf), kFusedThreads>>>(
+    k_experts_in<code, NC><<<kSharedInBlocks + NC * routed_blocks(code, 2, kFf), kFusedThreads>>>(
         cur, cq, cd, W_inp, W_gate, W_up, b.sg, b.gs, b.us, dptrs, up_at, b.eg, b.eu);
-    k_experts_act<<<dim3(kFf / 256, kNUsed + 1), 256>>>(b.gs, b.us, b.swq, b.swd, dptrs, b.eg, b.eu, b.esq, b.esd);
-    k_experts_down<code><<<kSharedDownBlocks + routed_blocks(code, 1, kD), kFusedThreads>>>(
+    k_experts_act<<<dim3(kFf / 256, pairs + NC), 256>>>(b.gs, b.us, b.swq, b.swd, dptrs, b.eg, b.eu, b.esq, b.esd,
+                                                        pairs);
+    k_experts_down<code, NC><<<kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads>>>(
         W_down, b.swq, b.swd, b.sh, dptrs, down_at, b.esq, b.esd, b.y);
     CK(cudaGetLastError());
-    const std::string what = std::string("fused experts ") + name;
-    expect_same(what + " shared gate logit", b.sg, a.sg, 1);
-    expect_same(what + " shared gate", b.gs, a.gs, kFf);
-    expect_same(what + " shared up", b.us, a.us, kFf);
-    expect_same(what + " shared activation values", b.swq, a.swq, kFf);
-    expect_same(what + " shared activation scales", b.swd, a.swd, kFf / 32);
-    expect_same(what + " shared output", b.sh, a.sh, kD);
-    expect_same(what + " gate", b.eg, a.eg, kNUsed * kFf);
-    expect_same(what + " up", b.eu, a.eu, kNUsed * kFf);
-    expect_same(what + " activation values", b.esq, a.esq, kNUsed * kFf);
-    expect_same(what + " activation scales", b.esd, a.esd, kNUsed * kFf / 32);
-    expect_same(what + " outputs", b.y, a.y, kNUsed * kD);
+    const std::string what = std::string("fused experts ") + name + " T " + std::to_string(NC);
+    expect_same(what + " shared gate logit", b.sg, a.sg, NC);
+    expect_same(what + " shared gate", b.gs, a.gs, static_cast<size_t>(NC) * kFf);
+    expect_same(what + " shared up", b.us, a.us, static_cast<size_t>(NC) * kFf);
+    expect_same(what + " shared activation values", b.swq, a.swq, static_cast<size_t>(NC) * kFf);
+    expect_same(what + " shared activation scales", b.swd, a.swd, static_cast<size_t>(NC) * kFf / 32);
+    expect_same(what + " shared output", b.sh, a.sh, static_cast<size_t>(NC) * kD);
+    expect_same(what + " gate", b.eg, a.eg, static_cast<size_t>(pairs) * kFf);
+    expect_same(what + " up", b.eu, a.eu, static_cast<size_t>(pairs) * kFf);
+    expect_same(what + " activation values", b.esq, a.esq, static_cast<size_t>(pairs) * kFf);
+    expect_same(what + " activation scales", b.esd, a.esd, static_cast<size_t>(pairs) * kFf / 32);
+    expect_same(what + " outputs", b.y, a.y, static_cast<size_t>(pairs) * kD);
+}
+
+template <int code>
+static void check_fused_experts(const char* name, std::mt19937& rng) {
+    check_fused_experts_nc<code, 1>(name, rng);
+    check_fused_experts_nc<code, 2>(name, rng);
+    check_fused_experts_nc<code, 3>(name, rng);
+    check_fused_experts_nc<code, 4>(name, rng);
 }
 
 static void check_moe(std::mt19937& rng) {
@@ -1115,8 +1395,8 @@ static void check_moe(std::mt19937& rng) {
             CK(cudaFree(p));
         }
     }
-    // End-to-end MoE layer (router F32 GEMV + k_router + grouped k_gather_q8 + k_gemv_ll_ind through GPU
-    // indirection table + k_swiglu_expert + k_scatter + shared expert + k_moe_reduce) vs scalar CPU reference, bitwise.
+    // End-to-end MoE layer (router F32 GEMV + k_router + k_expert_tiles + k_swiglu_expert + shared expert +
+    // k_moe_reduce) vs scalar CPU reference, bitwise.
     {
         const int M = 3;
         const std::vector<float> cur = randn(static_cast<size_t>(M) * R::kD, rng, 1.f);
@@ -1163,44 +1443,20 @@ static void check_moe(std::mt19937& rng) {
                                                                         M);
         q4x::k_swiglu<<<dim3(q4x::kFf / 256, M), 256>>>(dgs, dus, dswq, dswd, q4x::kFf);
         q4x::k_gemv_ll<akd::kQtQ8_0, 4><<<dim3(R::kD / 4, 1), 128>>>(dshd, dswq, dswd, dsh, R::kD, R::kD, q4x::kFf, M);
-        // Routed experts via GPU indirection table.
-        std::vector<int> used;
-        std::vector<int> h_idx(2 * M * R::kNUsed);
-        std::vector<int> count(R::kNExp, 0), start(R::kNExp + 1, 0), fill(R::kNExp, 0);
-        for (int ex : ids) ++count[ex];
-        for (int x = 0; x < R::kNExp; ++x) start[x + 1] = start[x] + count[x];
-        for (int i = 0; i < M * R::kNUsed; ++i) {
-            const int ex = ids[i];
-            const int at = start[ex] + fill[ex]++;
-            h_idx[at] = i / R::kNUsed;
-            h_idx[M * R::kNUsed + at] = i;
-        }
-        std::vector<const uint8_t*> h_ptrs;
-        for (int x = 0; x < R::kNExp; ++x) {
-            if (count[x]) {
-                used.push_back(x);
-                h_ptrs.push_back(dpool + (x % n_pool) * slot_sz);
-            }
-        }
-        int* didx = to_dev(h_idx);
-        const uint8_t** dptrs = to_dev(h_ptrs);
-        float *dybuf = dev_n<float>(M * R::kNUsed * R::kD), *dxgd = dev_n<float>(M * R::kD / 32),
-              *deg = dev_n<float>(M * q4x::kFf), *deu = dev_n<float>(M * q4x::kFf),
-              *desd = dev_n<float>(M * q4x::kFf / 32), *dedn = dev_n<float>(M * R::kD), *dout = dev_n<float>(M * R::kD);
-        int8_t *dxgq = dev_n<int8_t>(M * R::kD), *desq = dev_n<int8_t>(M * q4x::kFf);
-        for (size_t j = 0; j < used.size(); ++j) {
-            const int x = used[j];
-            const int n = count[x];
-            q4x::k_gather_q8<<<n, 256>>>(dcq, dcd, didx + start[x], dxgq, dxgd, R::kD);
-            q4x::k_gemv_ll_ind<akd::kQtIQ4_XS, 4><<<dim3(q4x::kFf / 8, 1), 128>>>(
-                dptrs, static_cast<int>(j), 0, dxgq, dxgd, deg, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_gemv_ll_ind<akd::kQtIQ4_XS, 4><<<dim3(q4x::kFf / 8, 1), 128>>>(
-                dptrs, static_cast<int>(j), sg_sz, dxgq, dxgd, deu, q4x::kFf, q4x::kFf, R::kD, n);
-            q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, n), 256>>>(deg, deu, desq, desd, q4x::kFf);
-            q4x::k_gemv_ll_ind<akd::kQtQ5_K, 4><<<dim3(R::kD / 8, 1), 128>>>(
-                dptrs, static_cast<int>(j), 2 * sg_sz, desq, desd, dedn, R::kD, R::kD, q4x::kFf, n);
-            q4x::k_scatter<<<n, 256>>>(dedn, didx + M * R::kNUsed + start[x], dybuf);
-        }
+        // Routed experts in tiles: the uses sorted by expert.
+        const int P = M * R::kNUsed;
+        std::vector<int> at(P), of_expert(P);
+        for (int i = 0; i < P; ++i) at[i] = i;
+        std::stable_sort(at.begin(), at.end(), [&](int a, int b) { return ids[a] % n_pool < ids[b] % n_pool; });
+        for (int i = 0; i < P; ++i) of_expert[i] = ids[at[i]] % n_pool;
+        float *dybuf = dev_n<float>(P * R::kD), *deg = dev_n<float>(P * q4x::kFf), *deu = dev_n<float>(P * q4x::kFf),
+              *desd = dev_n<float>(P * q4x::kFf / 32), *dout = dev_n<float>(M * R::kD);
+        int8_t* desq = dev_n<int8_t>(P * q4x::kFf);
+        expert_tiles<akd::kQtIQ4_XS, 8, 8, q4x::kGateUp>(of_expert, at, dpool, slot_sz, 0, sg_sz, dcq, dcd, deg, deu,
+                                                         q4x::kFf);
+        q4x::k_swiglu_expert<<<dim3(q4x::kFf / 256, P), 256>>>(deg, deu, desq, desd, q4x::kFf);
+        expert_tiles<akd::kQtQ5_K, 8, 8, q4x::kDown>(of_expert, at, dpool, slot_sz, 2 * sg_sz, 0, desq, desd, dybuf,
+                                                     nullptr, R::kD);
         q4x::k_moe_reduce<<<dim3(R::kD / 256, M), 256>>>(dybuf, dwts, dsh, dsg, dout);
         CK(cudaGetLastError());
         const std::vector<float> got = to_host(dout, M * R::kD);
@@ -1264,10 +1520,8 @@ static void check_moe(std::mt19937& rng) {
                         static_cast<void*>(dgs), static_cast<void*>(dus), static_cast<void*>(dswd),
                         static_cast<void*>(dsh), static_cast<void*>(dswq), static_cast<void*>(dshg),
                         static_cast<void*>(dshu), static_cast<void*>(dshd), static_cast<void*>(dpool),
-                        static_cast<void*>(didx), static_cast<void*>(dptrs), static_cast<void*>(dybuf),
-                        static_cast<void*>(dxgd), static_cast<void*>(deg), static_cast<void*>(deu),
-                        static_cast<void*>(desd), static_cast<void*>(dedn), static_cast<void*>(dout),
-                        static_cast<void*>(dxgq), static_cast<void*>(desq)}) {
+                        static_cast<void*>(dybuf), static_cast<void*>(deg), static_cast<void*>(deu),
+                        static_cast<void*>(desd), static_cast<void*>(dout), static_cast<void*>(desq)}) {
             CK(cudaFree(p));
         }
     }
@@ -1361,7 +1615,7 @@ static void check_ple(std::mt19937& rng) {
         }
         float *dnv = to_dev(nv_gpu), *dgv = to_dev(gv_gpu), *dst = to_dev(st0), *dR = to_dev(R0);
         __half* dw = to_dev(wh);
-        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst, dw, dR, T);
+        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst, dw, dR, T, nullptr, 0, false);
         CK(cudaGetLastError());
         const std::vector<float> got_R = to_host(dR, R0.size());
         const std::vector<float> got_st = to_host(dst, st0.size());
@@ -1375,9 +1629,9 @@ static void check_ple(std::mt19937& rng) {
         expect_bits("ple conv state (9 tokens)", got_st.data(), want_st.data(), got_st.size());
         // Split T = 4 + 7: must equal single-shot T = 11 bit for bit.
         float *dst2 = to_dev(st0), *dR2 = to_dev(R0);
-        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst2, dw, dR2, 4);
+        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv, dgv, dst2, dw, dR2, 4, nullptr, 0, false);
         q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(dnv + 4 * R::kDH, dgv + 4 * R::kDH, dst2, dw, dR2 + 4 * R::kDH,
-                                                   T - 4);
+                                                   T - 4, nullptr, 0, false);
         CK(cudaGetLastError());
         const std::vector<float> got_R2 = to_host(dR2, R0.size());
         const std::vector<float> got_st2 = to_host(dst2, st0.size());
@@ -1513,7 +1767,7 @@ static void check_qsa(std::mt19937& rng) {
                 int* dsel = dev_n<int>(R::kIdxTopBlocks);
                 q4x::k_idx_score<<<dim3((n_vis + 7) / 8, 1), 256>>>(diq, dpool1, dsc, n_vis, rank, inv_sqrt_hd);
                 q4x::k_idx_topk<<<1, q4x::kIdxTopBlocks>>>(dsc, n_vis, dsel, rank);
-                q4x::k_attn_sparse<<<dim3(R::kHq / q4x::kAttnNr, 1), 256>>>(dq, dkc, dvc, dqg, dsel, dy, rank);
+                q4x::k_attn_columns<true><<<dim3(R::kHkv, 1), 256>>>(dq, dkc, dvc, dqg, dsel, dy, rank);
                 CK(cudaGetLastError());
 
                 // Check scoring & top-k against CPU ref.
@@ -1560,6 +1814,1220 @@ static void check_qsa(std::mt19937& rng) {
     }
 }
 
+// ---- The tiles of qgemm_ll.cuh against the GEMVs of qgemv.cuh, bitwise.
+
+constexpr int kGemmMaxCols = 2048;
+constexpr int kGemmMaxK = 8192;
+
+// rows x K weights whose bytes are extremes, the same ones in all of a block: the largest sums of products a format can
+// give, and with them the largest integers the kernels turn into floats.
+static std::vector<uint8_t> extreme_quant(int code, int rows, int K, std::mt19937& rng) {
+    std::vector<uint8_t> buf = random_quant(code, rows, K, rng);
+    const size_t bb = akd::qt_block_bytes(code);
+    const uint8_t bytes[] = {0x00, 0xff, 0x80, 0x7f};
+    // Block layouts: qtypes.h. [s0, s1) are the scales; before s0 and at Q6_K's end are the float ones.
+    const size_t s0 = code == akd::kQtQ6_K ? 192 : (code == akd::kQtQ4_K || code == akd::kQtQ5_K) ? 4 : 2;
+    const size_t s1 = code == akd::kQtQ6_K ? 208 : code == akd::kQtQ8_0 ? 2 : code == akd::kQtIQ4_XS ? 8 : 16;
+    const size_t q0 = code == akd::kQtQ6_K ? 0 : s1, q1 = code == akd::kQtQ6_K ? s0 : bb;
+    for (size_t at = 0; at < buf.size(); at += bb) {
+        std::memset(&buf[at + s0], bytes[rng() % 4], s1 - s0);
+        std::memset(&buf[at + q0], bytes[rng() % 4], q1 - q0);
+    }
+    return buf;
+}
+
+// rows x K random float weights.
+static std::vector<uint8_t> random_float_weights(int code, int rows, int K, std::mt19937& rng) {
+    const std::vector<float> v = randn(static_cast<size_t>(rows) * K, rng, 0.1f);
+    std::vector<uint8_t> buf(v.size() * akd::qt_block_bytes(code));
+    for (size_t i = 0; i < v.size(); ++i) {
+        const char* f = reinterpret_cast<const char*>(&v[i]);
+        if (code == akd::kQtF32) std::memcpy(&buf[4 * i], f, 4);
+        if (code == akd::kQtBF16) std::memcpy(&buf[2 * i], f + 2, 2);
+    }
+    return buf;
+}
+
+static __global__ void k_count_diff(const uint32_t* a, const uint32_t* b, size_t n, unsigned* count) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        if (a[i] != b[i]) atomicAdd(count, 1u);
+    }
+}
+
+// Activations of kGemmMaxCols columns of kGemmMaxK values, read as columns of any K, and the outputs.
+struct GemmBufs {
+    int8_t* xq;
+    float *xd, *x, *y, *want;
+    unsigned* count;
+};
+
+// Many numbers of columns and rows, with tiles of R x C. Compares the whole of y, so that nothing may be written past
+// the last row or column either.
+template <int code, int R, int C, int K>
+static void check_gemm_tile(const std::string& what, const uint8_t* W, int max_rows, const GemmBufs& b) {
+    constexpr bool is_float = code == akd::kQtF32 || code == akd::kQtBF16;
+    unsigned bad = 0;
+    size_t values = 0;
+    for (const int rows : {1, 7, 16, max_rows}) {
+        for (const int ncols : {1, 2, 3, 7, 8, 9, 16, 31, 1000, 1024, kGemmMaxCols}) {
+            if (!akd::qgemm_ll_fits(R, C, rows, ncols)) continue;
+            const int stride = rows + 3;
+            const size_t n = static_cast<size_t>(ncols + 1) * stride;
+            const dim3 grid = akd::qgemm_ll_grid(C, rows, K, ncols);
+            const int threads = akd::qgemm_ll_threads(R);
+            const auto compare = [&] {
+                k_count_diff<<<256, 256>>>(reinterpret_cast<const uint32_t*>(b.y),
+                                           reinterpret_cast<const uint32_t*>(b.want), n, b.count);
+                values += n;
+            };
+            CK(cudaMemset(b.want, 0xff, n * sizeof(float)));
+            CK(cudaMemset(b.y, 0xff, n * sizeof(float)));
+            if constexpr (is_float) {
+                q4x::k_fgemv<code, 8><<<dim3((rows + 3) / 4, (ncols + 7) / 8), 128>>>(W, b.x, b.want, stride, rows, K,
+                                                                                     ncols);
+                akd::k_fgemm<code, R, C, K><<<grid, threads>>>(W, b.x, b.y, stride, rows, ncols);
+                compare();
+            } else {
+                const int per_block = 4 * akd::qgemv_ll_rows_per_warp(code);
+                q4x::k_gemv_ll<code, 8><<<dim3((rows + per_block - 1) / per_block, (ncols + 7) / 8), 128>>>(
+                    W, b.xq, b.xd, b.want, stride, rows, K, ncols);
+                akd::k_qgemm_ll<code, R, C, K><<<grid, threads>>>(W, b.xq, b.xd, b.y, stride, rows, ncols);
+                compare();
+            }
+            CK(cudaGetLastError());
+        }
+    }
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(&bad, b.count, sizeof(bad), cudaMemcpyDeviceToHost));
+    CK(cudaMemset(b.count, 0, sizeof(bad)));
+    const std::string line = what + " K " + std::to_string(K) + " tile " + std::to_string(R) + "x" + std::to_string(C);
+    std::printf("%-52s %8zu values, bitwise: %u mismatches\n", line.c_str(), values, bad);
+    g_bad += bad;
+}
+
+// WR x WC: the wide tiles.
+template <int code, int K, int WC = (K <= 512 ? 16 : 8), int WR = 128 / WC>
+static void check_gemm_K(const std::string& what, const GemmBufs& random, const GemmBufs& extreme, std::mt19937& rng) {
+    constexpr bool is_float = code == akd::kQtF32 || code == akd::kQtBF16;
+    // Rows that leave a block and a tile of it unfinished.
+    const int max_rows = akd::qgemm_ll_rows_per_block(K) + 21;
+    const auto check = [&](const std::string& of, const std::vector<uint8_t>& weights, const GemmBufs& b) {
+        uint8_t* W = to_dev(weights);
+        check_gemm_tile<code, 2, 4, K>(of, W, max_rows, b);
+        check_gemm_tile<code, 8, 4, K>(of, W, max_rows, b);
+        check_gemm_tile<code, WR, WC, K>(of, W, max_rows, b);
+        CK(cudaFree(W));
+    };
+    if constexpr (is_float) {
+        check(what, random_float_weights(code, max_rows, K, rng), random);
+    } else {
+        check(what, random_quant(code, max_rows, K, rng), random);
+        check(what + " extremes", extreme_quant(code, max_rows, K, rng), extreme);
+    }
+}
+
+template <int code>
+static void check_gemm(const char* name, const GemmBufs& random, const GemmBufs& extreme, std::mt19937& rng) {
+    const std::string what = std::string("gemm ") + name;
+    check_gemm_K<code, 256>(what, random, extreme, rng);
+    check_gemm_K<code, 512>(what, random, extreme, rng);
+    check_gemm_K<code, 2048>(what, random, extreme, rng);
+    check_gemm_K<code, 4096>(what, random, extreme, rng);
+    check_gemm_K<code, 8192>(what, random, extreme, rng);
+}
+
+static void check_gemms(std::mt19937& rng) {
+    const size_t n = static_cast<size_t>(kGemmMaxCols) * kGemmMaxK;
+    std::vector<int8_t> q(n), qe(n);
+    std::vector<float> d(n / 32), de(n / 32);
+    std::uniform_int_distribution<int> value(-127, 127);
+    const auto scale = [&] {
+        return std::ldexp(1.f + static_cast<float>(rng() % 1024) / 1024.f, -8 + static_cast<int>(rng() % 6));
+    };
+    // Scales are fp16 values: zero, subnormal ones and the largest.
+    const float edges[] = {0.f, std::ldexp(1.f, -24), std::ldexp(3.f, -24), std::ldexp(1023.f, -24), 65504.f};
+    for (size_t i = 0; i < n; i += 32) {
+        // A block of zeros has the scale 0. Extremes: blocks of one sign, and blocks of both.
+        const bool zero = rng() % 16 == 0;
+        const int kind = static_cast<int>(rng() % 4);
+        for (size_t j = i; j < i + 32; ++j) {
+            q[j] = static_cast<int8_t>(zero ? 0 : value(rng));
+            qe[j] = kind == 0 ? 127 : kind == 1 ? -127 : rng() % 2 ? 127 : -127;
+        }
+        d[i / 32] = zero ? 0.f : scale();
+        de[i / 32] = rng() % 2 ? edges[rng() % 5] : scale();
+    }
+    const size_t ny = static_cast<size_t>(kGemmMaxCols + 1) * 256;
+    unsigned* count = to_dev(std::vector<unsigned>{0});
+    float *y = dev_n<float>(ny), *want = dev_n<float>(ny);
+    const GemmBufs random = {to_dev(q), to_dev(d), to_dev(randn(n, rng)), y, want, count};
+    const GemmBufs extreme = {to_dev(qe), to_dev(de), nullptr, y, want, count};
+    check_gemm<akd::kQtQ8_0>("Q8_0", random, extreme, rng);
+    check_gemm<akd::kQtQ4_K>("Q4_K", random, extreme, rng);
+    check_gemm<akd::kQtQ5_K>("Q5_K", random, extreme, rng);
+    check_gemm<akd::kQtQ6_K>("Q6_K", random, extreme, rng);
+    check_gemm<akd::kQtIQ4_XS>("IQ4_XS", random, extreme, rng);
+    check_gemm<akd::kQtF32>("F32", random, extreme, rng);
+    check_gemm<akd::kQtBF16>("BF16", random, extreme, rng);
+    for (void* p : {static_cast<void*>(y), static_cast<void*>(want), static_cast<void*>(count),
+                    static_cast<void*>(random.xq), static_cast<void*>(random.xd), static_cast<void*>(random.x),
+                    static_cast<void*>(extreme.xq), static_cast<void*>(extreme.xd)}) {
+        CK(cudaFree(p));
+    }
+}
+
+// ---- Rounds: the kernels of the recurrent state, when a pass saves its columns and the next one replays those that
+//      were accepted, against the same columns run into the state directly, bitwise.
+
+static void check_rounds(std::mt19937& rng) {
+    constexpr int kCols = q4x::kMaxCols, kDInner = R::kDInner, kQkvz = q4x::kQkvz;
+    constexpr size_t kBa = 2 * R::kHv, kRule = static_cast<size_t>(R::kHv) * R::kDk * R::kDk;
+    constexpr size_t kHist = static_cast<size_t>(R::kPleHist) * R::kDH;
+    const float eps_n = 1e-6f / R::kDk, scale = 1.0f / std::sqrt(static_cast<float>(R::kDk));
+    unsigned bad = 0;
+    unsigned* count = to_dev(std::vector<unsigned>{0});
+    // Columns [0, kCols) are those of the first pass, the others those of the second.
+    const float *in = to_dev(randn(2ull * kCols * kQkvz, rng, 2.f)), *ba_in = to_dev(randn(2 * kCols * kBa, rng, 2.f));
+    const float *nv = to_dev(randn(2ull * kCols * R::kDH, rng)), *gv = to_dev(randn(2ull * kCols * R::kDH, rng));
+    const float *R0 = to_dev(randn(2ull * kCols * R::kDH, rng, 2.f));
+    const float *w = to_dev(randn(static_cast<size_t>(R::kConvC) * 4, rng, 0.5f)), *dt = to_dev(randn(R::kHv, rng));
+    const float* a = to_dev(randn(R::kHv, rng, 0.5f, -3.f));
+    std::vector<__half> half(static_cast<size_t>(R::kDH) * 4);
+    for (__half& x : half) x = __float2half(randn(1, rng, 0.5f)[0]);
+    const __half* pw = to_dev(half);
+    const float *conv0 = to_dev(randn(3 * R::kConvC, rng, 2.f)), *rule0 = to_dev(randn(kRule, rng, 0.05f));
+    const float* hist0 = to_dev(randn(kHist, rng, 1.5f));
+    // One set of states and outputs for the columns run directly, one for those of rounds.
+    struct Side {
+        float *in, *ba, *conv, *o, *nv, *gv, *R, *conv_state, *rule, *hist;
+    };
+    const auto side = [&] {
+        return Side{dev_n<float>(2ull * kCols * kQkvz), dev_n<float>(2 * kCols * kBa),
+                    dev_n<float>(2ull * kCols * R::kConvC), dev_n<float>(2ull * kCols * kDInner),
+                    dev_n<float>(2ull * kCols * R::kDH), dev_n<float>(2ull * kCols * R::kDH),
+                    dev_n<float>(2ull * kCols * R::kDH), dev_n<float>(3 * R::kConvC), dev_n<float>(kRule),
+                    dev_n<float>(kHist)};
+    };
+    const Side want = side(), got = side();
+    float* saved = dev_n<float>(static_cast<size_t>(kCols) * q4x::kGdnSaved);
+    float* ple_saved = dev_n<float>(static_cast<size_t>(kCols) * R::kDH);
+    const auto copy = [&](float* to, const float* from, size_t n) {
+        if (n) CK(cudaMemcpy(to, from, n * sizeof(float), cudaMemcpyDeviceToDevice));
+    };
+    const auto same = [&](const float* x, const float* y, size_t n) {
+        k_count_diff<<<256, 256>>>(reinterpret_cast<const uint32_t*>(x), reinterpret_cast<const uint32_t*>(y), n,
+                                   count);
+    };
+    const auto begin = [&](const Side& s) {
+        copy(s.conv_state, conv0, 3 * R::kConvC);
+        copy(s.rule, rule0, kRule);
+        copy(s.hist, hist0, kHist);
+    };
+    // Columns [first, first + n) of the inputs become columns [at, at + n) of a pass. Beta and alpha lie `due` later.
+    const auto feed = [&](const Side& s, int first, int n, int at, int due) {
+        copy(s.in + static_cast<size_t>(at) * kQkvz, in + static_cast<size_t>(first) * kQkvz, n * size_t{kQkvz});
+        copy(s.ba + (due + at) * kBa, ba_in + first * kBa, n * kBa);
+        copy(s.nv + static_cast<size_t>(at) * R::kDH, nv + static_cast<size_t>(first) * R::kDH, n * size_t{R::kDH});
+        copy(s.gv + static_cast<size_t>(at) * R::kDH, gv + static_cast<size_t>(first) * R::kDH, n * size_t{R::kDH});
+        copy(s.R + static_cast<size_t>(at) * R::kDH, R0 + static_cast<size_t>(first) * R::kDH, n * size_t{R::kDH});
+    };
+    const auto run = [&](const Side& s, int T, int due, bool save) {
+        const int channels = save ? q4x::kGdnSaved : R::kConvC;
+        q4x::k_gdn_conv<<<(channels + 127) / 128, 128>>>(s.in, kQkvz, s.ba, s.conv_state, w, s.conv, T, saved, due,
+                                                         save);
+        q4x::k_gdn<<<dim3(R::kHv, R::kDk / q4x::kGdnRows), 256>>>(s.conv, s.ba, dt, a, s.rule, s.o, T, eps_n, scale,
+                                                                  due, save);
+        q4x::k_ple_conv_add<<<R::kDH / 128, 128>>>(s.nv, s.gv, s.hist, pw, s.R, T, ple_saved, due, save);
+        CK(cudaGetLastError());
+    };
+    const auto same_states = [&] {
+        same(got.conv_state, want.conv_state, 3 * R::kConvC);
+        same(got.rule, want.rule, kRule);
+        same(got.hist, want.hist, kHist);
+    };
+    for (const int T : {1, 2, 3, 12, kCols}) {
+        for (const int next : {1, 7, kCols}) {
+            for (int n = 1; n <= T; ++n) {
+                begin(got);
+                feed(got, 0, T, 0, 0);
+                run(got, T, 0, true);
+                begin(want);
+                same_states();  // nothing is accepted yet
+                feed(want, 0, n, 0, 0);
+                run(want, n, 0, false);
+                same(got.conv, want.conv, static_cast<size_t>(n) * R::kConvC);
+                same(got.o, want.o, static_cast<size_t>(n) * kDInner);
+                same(got.R, want.R, static_cast<size_t>(n) * R::kDH);
+                // The next pass replays n columns, and saves its own.
+                feed(got, kCols, next, 0, n);
+                run(got, next, n, true);
+                same_states();
+                feed(want, kCols, next, 0, 0);
+                run(want, next, 0, false);
+                same(got.conv + static_cast<size_t>(n) * R::kConvC, want.conv, static_cast<size_t>(next) * R::kConvC);
+                same(got.o, want.o, static_cast<size_t>(next) * kDInner);
+                same(got.R, want.R, static_cast<size_t>(next) * R::kDH);
+                // And a pass without columns replays those.
+                run(got, 0, next, true);
+                same_states();
+            }
+        }
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(&bad, count, sizeof(bad), cudaMemcpyDeviceToHost));
+        CK(cudaMemset(count, 0, sizeof(bad)));
+        std::printf("rounds of %2d columns, 1 to %2d accepted, bitwise: %u mismatches\n", T, T, bad);
+        g_bad += bad;
+    }
+    for (const Side& s : {want, got}) {
+        for (float* p : {s.in, s.ba, s.conv, s.o, s.nv, s.gv, s.R, s.conv_state, s.rule, s.hist}) CK(cudaFree(p));
+    }
+    for (const float* p : {in, ba_in, nv, gv, R0, w, dt, a, conv0, rule0, hist0}) CK(cudaFree(const_cast<float*>(p)));
+    for (void* p : {static_cast<void*>(saved), static_cast<void*>(ple_saved), static_cast<void*>(count),
+                    static_cast<void*>(const_cast<__half*>(pw))}) {
+        CK(cudaFree(p));
+    }
+}
+
+// ---- The draft layer's own kernels (§3.10). The whole layer, on real weights: check_draft.cu.
+template <int code>
+static void check_draft_input(const std::string& type, std::mt19937& rng) {
+    constexpr int T = 3, kIn = R::kHc * 2 * R::kD;
+    const float eps = 1e-6f;
+    const size_t row = akd::qt_bytes(code, R::kD);
+    const std::vector<uint8_t> rows = random_quant(code, T, R::kD, rng);
+    const std::vector<float> enorm = randn(R::kD, rng, 0.2f, 1.f), hnorm = randn(R::kDH, rng, 0.2f, 1.f);
+    // h of the first column comes from elsewhere than that of the others.
+    std::vector<float> h0 = randn(R::kDH, rng, 3.f), h = randn(static_cast<size_t>(T) * R::kDH, rng, 3.f);
+    for (int i = 0; i < R::kD; ++i) h[i] *= 100.f;  // streams of unequal size: one norm for all of them
+    uint8_t* d_rows = to_dev(rows);
+    float *d_h0 = to_dev(h0), *d_h = to_dev(h), *d_en = to_dev(enorm), *d_hn = to_dev(hnorm);
+    int8_t* xq = dev_n<int8_t>(static_cast<size_t>(T) * kIn);
+    float* xd = dev_n<float>(static_cast<size_t>(T) * kIn / 32);
+    q4x::k_mtp_in<code><<<T, 256>>>(d_rows, row, d_h0, d_h, d_en, d_hn, xq, xd, eps);
+    CK(cudaGetLastError());
+    const std::vector<int8_t> q = to_host(xq, static_cast<size_t>(T) * kIn);
+    const std::vector<float> d = to_host(xd, static_cast<size_t>(T) * kIn / 32);
+    std::vector<float> want(q.size());
+    for (int c = 0; c < T; ++c) {
+        std::vector<float> emb(R::kD);
+        akd::ref::dequant_row(code, rows.data() + c * row, emb.data(), R::kD);
+        R::mtp_in(emb.data(), c == 0 ? h0.data() : &h[static_cast<size_t>(c - 1) * R::kDH], enorm.data(), hnorm.data(),
+                  &want[static_cast<size_t>(c) * kIn], eps);
+    }
+    // The two norms differ in their last bits, so a value may round the other way: it is at most half a step off.
+    std::vector<float> step(d.size()), off(q.size()), zero(q.size());
+    for (size_t i = 0; i < q.size(); ++i) step[i / 32] = std::fmax(step[i / 32], std::fabs(want[i]) / 127.f);
+    for (size_t i = 0; i < q.size(); ++i) off[i] = static_cast<float>(q[i]) - want[i] / step[i / 32];
+    for (float& s : step) s = __half2float(__float2half(s));
+    expect_close("draft input " + type + ", scales", d.data(), step.data(), d.size(), 1e-3, 6e-5);
+    expect_close("draft input " + type + ", steps off", off.data(), zero.data(), off.size(), 0.501, 1.0);
+    for (float* p : {d_h0, d_h, d_en, d_hn, xd}) CK(cudaFree(p));
+    CK(cudaFree(d_rows));
+    CK(cudaFree(xq));
+}
+
+// k_attn_keys writes the cache that k_attn_prep writes.
+static void check_draft_keys(std::mt19937& rng) {
+    constexpr int T = 5, kPos = 3;
+    constexpr size_t kKv = R::kHkv * R::kHd;
+    const float theta_scale = std::pow(1e7f, -2.0f / 64.0f);
+    float* qg = to_dev(randn(static_cast<size_t>(T) * R::kHq * 2 * R::kHd, rng, 2.f));
+    float *k = to_dev(randn(T * kKv, rng, 2.f)), *v = to_dev(randn(T * kKv, rng, 1.f));
+    float *qw = to_dev(randn(R::kHd, rng, 0.2f, 1.f)), *kw = to_dev(randn(R::kHd, rng, 0.2f, 1.f));
+    float* q = dev_n<float>(static_cast<size_t>(T) * R::kHq * R::kHd);
+    __half* cache[4];
+    for (auto& c : cache) c = dev_n<__half>((T + kPos + 1) * kKv);
+    q4x::k_attn_prep<<<dim3((R::kHq + R::kHkv + 7) / 8, T), 256>>>(qg, k, v, qw, kw, q, cache[0], cache[1], kPos, 1e-6f,
+                                                                    theta_scale);
+    q4x::k_attn_keys<<<T, 32 * R::kHkv>>>(k, v, kw, cache[2], cache[3], kPos, 1e-6f, theta_scale);
+    CK(cudaGetLastError());
+    std::vector<uint16_t> got[4];
+    for (int i = 0; i < 4; ++i) got[i] = to_host(reinterpret_cast<uint16_t*>(cache[i]), (T + kPos + 1) * kKv);
+    expect_bits("draft fill, keys = attention's", got[2].data(), got[0].data(), got[0].size());
+    expect_bits("draft fill, values = attention's", got[3].data(), got[1].data(), got[1].size());
+    for (float* p : {qg, k, v, qw, kw, q}) CK(cudaFree(p));
+    for (__half* p : cache) CK(cudaFree(p));
+}
+
+// Tensor-core Q8_0 trunk products (qwen4exp_tc.cuh) against akd::ref::qgemv_q8_0_s32_dot, bitwise: every trunk and
+// draft-layer Q8_0 shape, widths 1..1024, random and extreme scales/activations, plus k_hc_mix_tc.
+static void check_tc_q8_0(std::mt19937& rng) {
+    using namespace q4x;
+    const float edges[] = {0.f, std::ldexp(1.f, -24), std::ldexp(3.f, -24), std::ldexp(1023.f, -24), 65504.f};
+    const auto make_acts = [&](int K, int max_cols, bool extreme, std::vector<int8_t>& xq, std::vector<float>& xd) {
+        const size_t n = static_cast<size_t>(max_cols) * K;
+        xq.resize(n);
+        xd.resize(n / 32);
+        for (size_t i = 0; i < n; i += 32) {
+            if (!extreme) {
+                for (size_t j = 0; j < 32; ++j) xq[i + j] = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+                xd[i / 32] = std::ldexp(1.f + static_cast<float>(rng() % 1024) / 1024.f,
+                                        -8 + static_cast<int>(rng() % 6));
+            } else {
+                const bool zero = rng() % 16 == 0;
+                const int kind = static_cast<int>(rng() % 4);
+                for (size_t j = 0; j < 32; ++j) {
+                    int8_t v = kind == 0 ? int8_t{127} : kind == 1 ? int8_t{-128} : ((j & 1) ? int8_t{127} : int8_t{-128});
+                    xq[i + j] = zero ? int8_t{0} : v;
+                }
+                xd[i / 32] = zero ? 0.f : edges[rng() % 5];
+            }
+        }
+    };
+    const auto make_weights = [&](int rows, int K, bool extreme) {
+        std::vector<uint8_t> w = random_quant(akd::kQtQ8_0, rows, K, rng);
+        if (!extreme) return w;
+        const size_t nb = static_cast<size_t>(rows) * (K / 32);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* blk = w.data() + b * 34;
+            const __half h = __float2half(edges[rng() % 5]);
+            std::memcpy(blk, &h, 2);
+            const int kind = static_cast<int>(rng() % 3);
+            for (int j = 0; j < 32; ++j) {
+                blk[2 + j] = static_cast<uint8_t>(kind == 0 ? int8_t{127} : kind == 1 ? int8_t{-128}
+                                                                                      : ((j & 1) ? int8_t{-128} : int8_t{127}));
+            }
+        }
+        return w;
+    };
+
+    struct Shape {
+        int rows, K;
+    };
+    const Shape shapes[] = {
+        {64, 2048},   {256, 8192},  {260, 8192},  {512, 2048}, {2048, 512},
+        {2048, 4096}, {8192, 256},  {8192, 2048}, {12288, 2048},
+    };
+    const int widths[] = {1024, 1000, 17, 16, 12, 8, 7, 6, 4, 3, 2, 1};
+
+    // First verify narrow k_gemv_s32 and both wide tensor-core kernels directly against the CPU scalar reference on all
+    // 5 K values (with non-multiple-of-32/128 rows = 37 and 260), both random and extreme.
+    for (const bool extreme : {false, true}) {
+        for (const int K : {256, 512, 2048, 4096, 8192}) {
+            const int rows = K == 8192 ? 260 : 37;
+            const int ncols = 17;
+            Pool m;
+            const std::vector<uint8_t> hw = make_weights(rows, K, extreme);
+            std::vector<int8_t> hxq;
+            std::vector<float> hxd;
+            make_acts(K, ncols, extreme, hxq, hxd);
+            const size_t rb = static_cast<size_t>(K / 32) * 34;
+            std::vector<float> want(static_cast<size_t>(ncols) * rows);
+            for (int c = 0; c < ncols; ++c) {
+                for (int r = 0; r < rows; ++r) {
+                    want[static_cast<size_t>(c) * rows + r] = akd::ref::qgemv_q8_0_s32_dot(
+                        hw.data() + static_cast<size_t>(r) * rb, hxq.data() + static_cast<size_t>(c) * K,
+                        hxd.data() + static_cast<size_t>(c) * (K / 32), K);
+                }
+            }
+            const uint8_t* dw = m.to(hw);
+            const int8_t* dxq = m.to(hxq);
+            const float* dxd = m.to(hxd);
+            float* dy = m.n<float>(want.size());
+            const std::string tag =
+                std::string(extreme ? "tc Q8_0 extreme " : "tc Q8_0 ") + std::to_string(rows) + "x" + std::to_string(K);
+            for (const int w : {1, 2, 3, 4, 6, 7, 8, 12, 16, 17}) {
+                CK(cudaMemset(dy, 0xff, want.size() * sizeof(float)));
+                if (!launch_q8_0_s32(dw, dxq, dxd, dy, rows, rows, K, w, nullptr)) ++g_bad;
+                CK(cudaGetLastError());
+                expect_bits(tag + " dispatch T=" + std::to_string(w),
+                            reinterpret_cast<const uint32_t*>(to_host(dy, static_cast<size_t>(w) * rows).data()),
+                            reinterpret_cast<const uint32_t*>(want.data()), static_cast<size_t>(w) * rows);
+            }
+            // Verify k_gemv_s32<1> (gemv_nc < 4 fallback) directly on random and extreme inputs too.
+            CK(cudaMemset(dy, 0xff, want.size() * sizeof(float)));
+            k_gemv_s32<1><<<dim3((rows + 3) / 4, ncols), 128>>>(dw, dxq, dxd, dy, rows, rows, K, ncols);
+            CK(cudaGetLastError());
+            expect_bits(tag + " k_gemv_s32<1> T=17",
+                        reinterpret_cast<const uint32_t*>(to_host(dy, want.size()).data()),
+                        reinterpret_cast<const uint32_t*>(want.data()), want.size());
+            // Force both wide tensor-core kernels (1M and 2M) at T=17 to verify tail clamping against scalar ref.
+            CK(cudaMemset(dy, 0xff, want.size() * sizeof(float)));
+            switch (K) {
+                case 256: tc_launch_cfg<256, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 512: tc_launch_cfg<512, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 2048: tc_launch_cfg<2048, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 4096: tc_launch_cfg<4096, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 8192: tc_launch_cfg<8192, 8, 4, 1, 4>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+            }
+            CK(cudaGetLastError());
+            expect_bits(tag + " wide-1m T=17",
+                        reinterpret_cast<const uint32_t*>(to_host(dy, want.size()).data()),
+                        reinterpret_cast<const uint32_t*>(want.data()), want.size());
+            CK(cudaMemset(dy, 0xff, want.size() * sizeof(float)));
+            switch (K) {
+                case 256: tc2m_launch_cfg<256, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 512: tc2m_launch_cfg<512, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 2048: tc2m_launch_cfg<2048, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 4096: tc2m_launch_cfg<4096, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+                case 8192: tc2m_launch_cfg<8192, 8, 4, 1, 2>(dw, dxq, dxd, dy, rows, rows, ncols, nullptr); break;
+            }
+            CK(cudaGetLastError());
+            expect_bits(tag + " wide-2m T=17",
+                        reinterpret_cast<const uint32_t*>(to_host(dy, want.size()).data()),
+                        reinterpret_cast<const uint32_t*>(want.data()), want.size());
+        }
+    }
+
+    // Full trunk & draft-layer shapes across all widths 1..1024: k_gemv_s32<1> (already proved bit-equal to scalar ref)
+    // vs launch_q8_0_s32 on every element, with sentinel column past ncols untouched.
+    unsigned int* diff_count = dev_n<unsigned int>(1);
+    for (const Shape& sh : shapes) {
+        Pool m;
+        const std::vector<uint8_t> hw = make_weights(sh.rows, sh.K, false);
+        std::vector<int8_t> hxq;
+        std::vector<float> hxd;
+        make_acts(sh.K, 1024, false, hxq, hxd);
+        const uint8_t* dw = m.to(hw);
+        const int8_t* dxq = m.to(hxq);
+        const float* dxd = m.to(hxd);
+        const size_t ny = static_cast<size_t>(1025) * sh.rows;
+        float *want = m.n<float>(ny), *got = m.n<float>(ny);
+        k_gemv_s32<1><<<dim3((sh.rows + 3) / 4, 1024), 128>>>(dw, dxq, dxd, want, sh.rows, sh.rows, sh.K, 1024);
+        CK(cudaGetLastError());
+        uint64_t bad = 0;
+        size_t total = 0;
+        for (const int T : widths) {
+            const size_t n = static_cast<size_t>(T) * sh.rows;
+            CK(cudaMemset(got, 0x5a, (n + sh.rows) * sizeof(float)));
+            CK(cudaMemset(want + n, 0x5a, sh.rows * sizeof(float)));
+            if (!launch_q8_0_s32(dw, dxq, dxd, got, sh.rows, sh.rows, sh.K, T, nullptr)) ++g_bad;
+            CK(cudaMemset(diff_count, 0, sizeof(unsigned int)));
+            const size_t check_n = n + sh.rows;
+            k_count_diff<<<static_cast<unsigned>((check_n + 255) / 256), 256>>>(
+                reinterpret_cast<const uint32_t*>(got), reinterpret_cast<const uint32_t*>(want), check_n, diff_count);
+            CK(cudaGetLastError());
+            bad += to_host(diff_count, 1)[0];
+            total += check_n;
+        }
+        const std::string label = "tc Q8_0 shape " + std::to_string(sh.rows) + "x" + std::to_string(sh.K);
+        std::printf("%-52s %zu values, bitwise: %llu mismatches%s\n", label.c_str(), total,
+                    static_cast<unsigned long long>(bad), bad ? "  FAILED" : "");
+        if (bad) ++g_bad;
+    }
+    CK(cudaFree(diff_count));
+
+    // k_hc_mix_tc against k_gemv_s32<1> + k_hc_pre<true>, bitwise across widths 1..1024 (sentinel column untouched).
+    const float eps = 1e-6f;
+    for (const int T : {1, 2, 7, 16, 17, 1000, 1024}) {
+        Pool m;
+        const size_t cols = T + 1, n = cols * kDH;
+        std::vector<float> residual = randn(n, rng, 2.f);
+        const float* o = m.to(randn(static_cast<size_t>(T) * kD, rng));
+        const float* inj = m.to(randn(static_cast<size_t>(T) * kHc, rng, 2.f));
+        const float* gamma = m.to(randn(kDH, rng, 0.2f, 1.f));
+        const uint8_t* up = m.to(random_quant(akd::kQtQ8_0, kDH, kLow, rng));
+        int8_t* loq = m.n<int8_t>(static_cast<size_t>(T) * kLow);
+        float* lod = m.n<float>(static_cast<size_t>(T) * kLow / 32);
+        const float* lo = m.to(randn(static_cast<size_t>(T) * kLow, rng));
+        k_quant<<<T, 256>>>(lo, loq, lod, static_cast<size_t>(T) * kLow);
+        float *Ra = m.to(residual), *Rb = m.to(residual), *xn = m.n<float>(n), *inv = m.n<float>(cols * kHc),
+              *g = m.n<float>(n), *ca = m.n<float>(cols * kD), *cb = m.n<float>(cols * kD),
+              *da = m.n<float>(cols * kD / 32), *db = m.n<float>(cols * kD / 32);
+        int8_t *qa = m.n<int8_t>(cols * kD), *qb = m.n<int8_t>(cols * kD);
+        int8_t* xq_tmp = m.n<int8_t>(n);
+        float* xd_tmp = m.n<float>(n / 32);
+        k_hc_post<<<dim3(kDH / 256, T), 256>>>(Ra, o, inj);
+        k_hc_norm<<<dim3(kHc, T), 256>>>(Ra, gamma, xn, xq_tmp, xd_tmp, eps);
+        k_hc_add_norm<true><<<dim3(kHc, T), 256>>>(Rb, o, inj, gamma, inv, xq_tmp, xd_tmp, eps);
+        k_gemv_s32<1><<<dim3(kDH / 4, T), 128>>>(up, loq, lod, g, kDH, kDH, kLow, T);
+        k_hc_pre<true><<<dim3(kD / 256, T), 256>>>(xn, g, ca, qa, da);
+        k_hc_mix_tc<<<hc_mix_tc_grid(T), kHcMixTcThreads>>>(Rb, inv, gamma, up, loq, lod, cb, qb, db, T);
+        CK(cudaGetLastError());
+        const std::string at = " T " + std::to_string(T);
+        expect_same("hc_mix_tc" + at, cb, ca, cols * kD);
+        expect_same("hc_mix_tc q8_1 values" + at, qb, qa, cols * kD);
+        expect_same("hc_mix_tc q8_1 scales" + at, db, da, cols * kD / 32);
+    }
+}
+
+static double chi_sq_crit_001(int df) {
+    // Upper 0.001 critical value (Wilson-Hilferty approximation, exact to <1% for df >= 1,
+    // with exact table for small df).
+    static const double kSmall[] = {0.0, 10.828, 13.816, 16.266, 18.467, 20.515, 22.458, 24.322,
+                                    26.124, 27.877, 29.588, 31.264, 32.909, 34.528, 36.123, 37.697};
+    if (df >= 1 && df <= 15) return kSmall[df];
+    const double d = static_cast<double>(df);
+    const double z = 3.0902323;
+    const double t = 1.0 - 2.0 / (9.0 * d) + z * std::sqrt(2.0 / (9.0 * d));
+    return d * t * t * t;
+}
+
+static void check_sampling(std::mt19937& rng) {
+    // 1. Exact GPU vs CPU parity across 64 and 248,320 vocab, including ties, -0.0f, and edge values.
+    {
+        const int V = 248320;
+        const int C = 4;
+        std::vector<float> logits(static_cast<size_t>(C) * V);
+        std::normal_distribution<float> nd(0.0f, 2.0f);
+        for (float& v : logits) v = nd(rng);
+        // Inject exact ties and -0.0f / +0.0f at the top of column 1.
+        for (int t = 100; t < 112; ++t) logits[V + t] = 9.5f;
+        logits[2 * V + 5] = -0.0f;
+        logits[2 * V + 6] = +0.0f;
+        // All-equal logits in column 3 (stress tie-breaking across all 248,320 tokens).
+        std::fill(logits.begin() + 3 * V, logits.end(), 1.25f);
+
+        float* d_logits = to_dev(logits);
+        int32_t* d_out = dev_n<int32_t>(C);
+        const torsion_sampling cases[] = {
+            {0.8f, 1.0f, 0, 12345ull},
+            {0.8f, 1.0f, 40, 23456ull},
+            {0.8f, 0.9f, 0, 34567ull},
+            {0.9f, 0.85f, 32, 45678ull},
+            {1e30f, 1.0f, 0, 56789ull},
+            {1e30f, 0.5f, 16, 67890ull},
+            {FLT_MAX, 1.0f, 0, 71234ull},
+            {INFINITY, 1.0f, 0, 78901ull},
+            {1e-6f, 0.9f, 10, 89012ull},
+            {1e-40f, 0.9f, 10, 90123ull},
+        };
+        long mismatches = 0;
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const torsion_sampling& s = cases[ci];
+            const int32_t pos0 = static_cast<int32_t>(1000 + ci * 17);
+            CK(torsion::cuda::launch_sample_columns(d_logits, V, C, pos0, s, d_out, nullptr));
+            const std::vector<int32_t> gpu = to_host(d_out, C);
+            for (int c = 0; c < C; ++c) {
+                const int32_t cpu = torsion::sample::sample_cpu(logits.data() + static_cast<size_t>(c) * V, V,
+                                                                pos0 + c, s);
+                if (gpu[c] != cpu || gpu[c] < 0 || gpu[c] >= V) {
+                    if (mismatches < 4) {
+                        std::printf("  sample parity case %zu col %d: gpu=%d cpu=%d\n", ci, c, gpu[c], cpu);
+                    }
+                    ++mismatches;
+                }
+            }
+        }
+        std::printf("%-52s %8d values, bitwise: %ld mismatches\n", "k_sample_columns vs sample_cpu (248320 vocab)",
+                    static_cast<int>(sizeof(cases) / sizeof(cases[0])) * C, mismatches);
+        g_bad += mismatches;
+        CK(cudaFree(d_logits));
+        CK(cudaFree(d_out));
+    }
+
+    // 2. 20,000-draw chi-squared goodness-of-fit tests on the GPU for top-k, top-p, and both.
+    {
+        constexpr int V = 32;
+        constexpr int N = 20000;
+        std::vector<float> fixed(V);
+        for (int t = 0; t < V; ++t) fixed[t] = 3.0f - 0.35f * static_cast<float>((t * 7 + 3) % V);
+        // Replicate into 100 columns to draw 20,000 samples in 200 launches (varying pos0).
+        constexpr int B = 100;
+        std::vector<float> batch(static_cast<size_t>(B) * V);
+        for (int c = 0; c < B; ++c) std::copy(fixed.begin(), fixed.end(), batch.begin() + static_cast<size_t>(c) * V);
+        float* d_logits = to_dev(batch);
+        int32_t* d_out = dev_n<int32_t>(B);
+
+        const struct {
+            const char* name;
+            torsion_sampling s;
+        } tests[] = {
+            {"sample chi2 top-k (20000 draws)", {0.8f, 1.0f, 8, 0x1111ull}},
+            {"sample chi2 top-p (20000 draws)", {0.8f, 0.75f, 0, 0x2222ull}},
+            {"sample chi2 top-k + top-p (20000 draws)", {0.9f, 0.80f, 12, 0x3333ull}},
+        };
+
+        for (const auto& tc : tests) {
+            // Compute exact analytical probabilities for fixed logits under tc.s.
+            std::vector<int> order(V);
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                return torsion::sample::rank_key(fixed[a], a) > torsion::sample::rank_key(fixed[b], b);
+            });
+            const float max_l = fixed[order[0]];
+            int keep = (tc.s.top_k > 0 && tc.s.top_k < V) ? tc.s.top_k : V;
+            std::vector<double> w(V, 0.0);
+            double sum = 0.0;
+            for (int i = 0; i < keep; ++i) {
+                w[order[i]] = std::exp(static_cast<double>((fixed[order[i]] - max_l) / tc.s.temperature));
+                sum += w[order[i]];
+            }
+            if (tc.s.top_p < 1.0f) {
+                double cum = 0.0;
+                int m = 0;
+                for (int i = 0; i < keep; ++i) {
+                    cum += w[order[i]];
+                    m = i + 1;
+                    if (cum >= static_cast<double>(tc.s.top_p) * sum) break;
+                }
+                for (int i = m; i < keep; ++i) w[order[i]] = 0.0;
+                keep = std::max(1, m);
+            }
+            double kept_sum = 0.0;
+            for (int i = 0; i < keep; ++i) kept_sum += w[order[i]];
+            std::vector<double> prob(V, 0.0);
+            for (int i = 0; i < keep; ++i) prob[order[i]] = w[order[i]] / kept_sum;
+
+            std::vector<int> counts(V, 0);
+            for (int step = 0; step < N / B; ++step) {
+                CK(torsion::cuda::launch_sample_columns(d_logits, V, B, step * B, tc.s, d_out, nullptr));
+                const std::vector<int32_t> h = to_host(d_out, B);
+                for (int32_t tok : h) {
+                    if (tok < 0 || tok >= V) {
+                        ++g_bad;
+                    } else {
+                        ++counts[tok];
+                    }
+                }
+            }
+            long outside = 0;
+            double chi2 = 0.0;
+            int support = 0;
+            for (int t = 0; t < V; ++t) {
+                if (prob[t] == 0.0) {
+                    outside += counts[t];
+                } else {
+                    const double exp_c = prob[t] * N;
+                    const double diff = counts[t] - exp_c;
+                    chi2 += diff * diff / exp_c;
+                    ++support;
+                }
+            }
+            const int df = std::max(1, support - 1);
+            const double crit = chi_sq_crit_001(df);
+            const bool ok = outside == 0 && chi2 <= crit;
+            std::printf("%-52s df=%2d chi2=%6.2f (crit %.2f) out=%ld: %s\n", tc.name, df, chi2, crit, outside,
+                        ok ? "0 failures" : "1 failures");
+            if (!ok) ++g_bad;
+        }
+        CK(cudaFree(d_logits));
+        CK(cudaFree(d_out));
+    }
+}
+
+static void check_kv_modes(std::mt19937& rng) {
+    using namespace q4x;
+    // 1. Round-trip error per format (fp16, kv8, k8v4), k_attn_keys_kv == k_attn_prep_kv, and bit-equality between
+    //    k_attn_kv and k_attn_columns_kv (both dense and sparse).
+    constexpr int T = 40;
+    const float eps = 1e-6f;
+    const float theta_scale = std::pow(1e7f, -2.0f / static_cast<float>(kNRot));
+    const std::vector<float> qg = randn(T * kHq * 2 * kHd, rng);
+    const std::vector<float> kin = randn(T * kHkv * kHd, rng);
+    const std::vector<float> vin = randn(T * kHkv * kHd, rng);
+    const std::vector<float> qw = randn(kHd, rng, 0.3f, 1.0f);
+    const std::vector<float> kw = randn(kHd, rng, 0.3f, 1.0f);
+
+    float *dqg = to_dev(qg), *dkin = to_dev(kin), *dvin = to_dev(vin), *dqw = to_dev(qw), *dkw = to_dev(kw);
+    float *dqf = dev_n<float>(T * kHq * kHd), *dy_fp16 = dev_n<float>(T * kHq * kHd);
+    float *dy_a = dev_n<float>(T * kHq * kHd), *dy_b = dev_n<float>(T * kHq * kHd);
+    __half *dkc = dev_n<__half>(T * kHkv * kHd), *dvc = dev_n<__half>(T * kHkv * kHd);
+    int8_t *dkq = dev_n<int8_t>(T * kHkv * kHd), *dvq = dev_n<int8_t>(T * kHkv * kHd);
+    __half *dks = dev_n<__half>(T * kHkv), *dvs = dev_n<__half>(T * kHkv);
+    uint32_t* dvq4 = dev_n<uint32_t>(T * kHkv * kV4WordsPerHead);
+    __half2* dvs4 = dev_n<__half2>(T * kHkv * kV4GroupsPerHead);
+    // Second set of cache buffers to verify k_attn_keys_kv == k_attn_prep_kv bitwise.
+    __half *dkc2 = dev_n<__half>(T * kHkv * kHd), *dvc2 = dev_n<__half>(T * kHkv * kHd);
+    int8_t *dkq2 = dev_n<int8_t>(T * kHkv * kHd), *dvq2 = dev_n<int8_t>(T * kHkv * kHd);
+    __half *dks2 = dev_n<__half>(T * kHkv), *dvs2 = dev_n<__half>(T * kHkv);
+    uint32_t* dvq4_2 = dev_n<uint32_t>(T * kHkv * kV4WordsPerHead);
+    __half2* dvs4_2 = dev_n<__half2>(T * kHkv * kV4GroupsPerHead);
+
+    // Reference legacy fp16.
+    k_attn_prep<<<dim3((kHq + kHkv + 7) / 8, T), 256>>>(dqg, dkin, dvin, dqw, dkw, dqf, dkc, dvc, 0, eps, theta_scale);
+    k_attn<<<dim3(kHq / kAttnNr, T), 256>>>(dqf, dkc, dvc, dqg, dy_fp16, 0);
+    CK(cudaGetLastError());
+    const std::vector<float> ref = to_host(dy_fp16, T * kHq * kHd);
+
+    auto run_mode = [&](auto mode_tag, const char* name, double max_rmse) {
+        constexpr int M = decltype(mode_tag)::value;
+        KvMut kvm{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+        KvView kvv{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+        KvMut kvm2{dkc2, dvc2, dkq2, dks2, dvq2, dvs2, dvq4_2, dvs4_2};
+        KvView kvv2{dkc2, dvc2, dkq2, dks2, dvq2, dvs2, dvq4_2, dvs4_2};
+        k_attn_prep_kv<M><<<dim3((kHq + kHkv + 7) / 8, T), 256>>>(dqg, dkin, dvin, dqw, dkw, dqf, kvm, 0, eps,
+                                                                  theta_scale);
+        k_attn_keys_kv<M><<<T, kHkv * 32>>>(dkin, dvin, dkw, kvm2, 0, eps, theta_scale);
+        k_attn_kv<M><<<dim3(kHq / kAttnNr, T), 256>>>(dqf, kvv, dqg, dy_a, 0);
+        k_attn_columns_kv<false, M><<<dim3(kHkv, T), 256>>>(dqf, kvv, dqg, nullptr, dy_b, 0);
+        CK(cudaGetLastError());
+        const std::vector<float> ya = to_host(dy_a, T * kHq * kHd);
+        const std::vector<float> yb = to_host(dy_b, T * kHq * kHd);
+        expect_bits(std::string("kv ") + name + " k_attn == k_attn_columns", ya.data(), yb.data(), ya.size());
+        k_attn_kv<M><<<dim3(kHq / kAttnNr, T), 256>>>(dqf, kvv2, dqg, dy_b, 0);
+        CK(cudaGetLastError());
+        const std::vector<float> yk = to_host(dy_b, T * kHq * kHd);
+        expect_bits(std::string("kv ") + name + " k_attn_keys == k_attn_prep", yk.data(), ya.data(), ya.size());
+        if constexpr (M == kKvFp16) {
+            expect_bits("kv fp16 == legacy k_attn", ya.data(), ref.data(), ya.size());
+        } else {
+            double se = 0.0, sref = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = static_cast<double>(ya[i]) - static_cast<double>(ref[i]);
+                se += d * d;
+                sref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+            }
+            const double rel_rmse = std::sqrt(se / std::max(sref, 1e-12));
+            const bool ok = rel_rmse <= max_rmse;
+            std::printf("%-52s rel RMSE %.4f (tol %.3f): %s\n", (std::string("kv ") + name + " round-trip").c_str(),
+                        rel_rmse, max_rmse, ok ? "0 failures" : "1 failures");
+            if (!ok) ++g_bad;
+        }
+    };
+    run_mode(std::integral_constant<int, kKvFp16>{}, "fp16", 0.0);
+    run_mode(std::integral_constant<int, kKv8>{}, "kv8", 0.015);
+    run_mode(std::integral_constant<int, kKvK8V4>{}, "k8v4", 0.10);
+
+    // 1b. Sparse attention (k_attn_columns_kv<true, M> == compacted k_attn_kv<M>) for all 3 modes across all mod-4 tails.
+    {
+        constexpr int kSpPos = 2051, kSpT = 4, kSpN = kSpPos + kSpT;
+        constexpr int kCompN = kIdxTopK + kIdxPool;
+        Pool sp;
+        const float* sqg = sp.to(randn(static_cast<size_t>(kSpT) * kHq * 2 * kHd, rng));
+        const float* sq = sp.to(randn(static_cast<size_t>(kSpT) * kHq * kHd, rng));
+        const float* sk = sp.to(randn(static_cast<size_t>(kSpN) * kHkv * kHd, rng));
+        const float* sv = sp.to(randn(static_cast<size_t>(kSpN) * kHkv * kHd, rng));
+        const float* skw = sp.to(kw);
+        std::vector<int> sel(static_cast<size_t>(kSpT) * kIdxTopBlocks);
+        for (int c = 0; c < kSpT; ++c) {
+            std::vector<int> all((kSpPos + c + 1) / kIdxPool);
+            for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int>(i);
+            std::shuffle(all.begin(), all.end(), rng);
+            std::sort(all.begin(), all.begin() + kIdxTopBlocks);
+            std::copy(all.begin(), all.begin() + kIdxTopBlocks, sel.begin() + static_cast<size_t>(c) * kIdxTopBlocks);
+        }
+        const int* dsel = sp.to(sel);
+        __half *skc = sp.n<__half>(kSpN * kHkv * kHd), *svc = sp.n<__half>(kSpN * kHkv * kHd);
+        int8_t *skq = sp.n<int8_t>(kSpN * kHkv * kHd), *svq = sp.n<int8_t>(kSpN * kHkv * kHd);
+        __half *sks = sp.n<__half>(kSpN * kHkv), *svs = sp.n<__half>(kSpN * kHkv);
+        uint32_t* svq4 = sp.n<uint32_t>(kSpN * kHkv * kV4WordsPerHead);
+        __half2* svs4 = sp.n<__half2>(kSpN * kHkv * kV4GroupsPerHead);
+        __half *ckc = sp.n<__half>(kCompN * kHkv * kHd), *cvc = sp.n<__half>(kCompN * kHkv * kHd);
+        int8_t *ckq = sp.n<int8_t>(kCompN * kHkv * kHd), *cvq = sp.n<int8_t>(kCompN * kHkv * kHd);
+        __half *cks = sp.n<__half>(kCompN * kHkv), *cvs = sp.n<__half>(kCompN * kHkv);
+        uint32_t* cvq4 = sp.n<uint32_t>(kCompN * kHkv * kV4WordsPerHead);
+        __half2* cvs4 = sp.n<__half2>(kCompN * kHkv * kV4GroupsPerHead);
+        float *sy_got = sp.n<float>(kSpT * kHq * kHd), *sy_want = sp.n<float>(kSpT * kHq * kHd);
+
+        auto compact_copy = [&](const auto& src, auto* dst, size_t per_tok, int c) {
+            using Elem = typename std::decay_t<decltype(src)>::value_type;
+            const int seen = kSpPos + c + 1, tail = seen % kIdxPool;
+            std::vector<Elem> out(static_cast<size_t>(kIdxTopK + tail) * per_tok);
+            for (int i = 0; i < kIdxTopBlocks; ++i) {
+                const size_t b = sel[static_cast<size_t>(c) * kIdxTopBlocks + i];
+                std::copy_n(src.begin() + b * kIdxPool * per_tok, kIdxPool * per_tok,
+                            out.begin() + static_cast<size_t>(i) * kIdxPool * per_tok);
+            }
+            std::copy_n(src.begin() + static_cast<size_t>(seen - tail) * per_tok, static_cast<size_t>(tail) * per_tok,
+                        out.begin() + static_cast<size_t>(kIdxTopK) * per_tok);
+            CK(cudaMemcpy(dst, out.data(), out.size() * sizeof(Elem), cudaMemcpyHostToDevice));
+        };
+
+        auto run_sparse = [&](auto mode_tag, const char* name) {
+            constexpr int M = decltype(mode_tag)::value;
+            KvMut skvm{skc, svc, skq, sks, svq, svs, svq4, svs4};
+            KvView skvv{skc, svc, skq, sks, svq, svs, svq4, svs4};
+            KvView ckvv{ckc, cvc, ckq, cks, cvq, cvs, cvq4, cvs4};
+            k_attn_keys_kv<M><<<kSpN, kHkv * 32>>>(sk, sv, skw, skvm, 0, eps, theta_scale);
+            k_attn_columns_kv<true, M><<<dim3(kHkv, kSpT), 256>>>(sq, skvv, sqg, dsel, sy_got, kSpPos);
+            CK(cudaGetLastError());
+            const auto hkc = to_host(skc, kSpN * kHkv * kHd);
+            const auto hvc = to_host(svc, kSpN * kHkv * kHd);
+            const auto hkq = to_host(skq, kSpN * kHkv * kHd);
+            const auto hks = to_host(sks, kSpN * kHkv);
+            const auto hvq = to_host(svq, kSpN * kHkv * kHd);
+            const auto hvs = to_host(svs, kSpN * kHkv);
+            const auto hvq4 = to_host(svq4, kSpN * kHkv * kV4WordsPerHead);
+            const auto hvs4 = to_host(svs4, kSpN * kHkv * kV4GroupsPerHead);
+            for (int c = 0; c < kSpT; ++c) {
+                const int tail = (kSpPos + c + 1) % kIdxPool;
+                if constexpr (M == kKvFp16) {
+                    compact_copy(hkc, ckc, kHkv * kHd, c);
+                    compact_copy(hvc, cvc, kHkv * kHd, c);
+                } else {
+                    compact_copy(hkq, ckq, kHkv * kHd, c);
+                    compact_copy(hks, cks, kHkv, c);
+                    if constexpr (M == kKv8) {
+                        compact_copy(hvq, cvq, kHkv * kHd, c);
+                        compact_copy(hvs, cvs, kHkv, c);
+                    } else {
+                        compact_copy(hvq4, cvq4, kHkv * kV4WordsPerHead, c);
+                        compact_copy(hvs4, cvs4, kHkv * kV4GroupsPerHead, c);
+                    }
+                }
+                const size_t at = static_cast<size_t>(c) * kHq * kHd;
+                k_attn_kv<M><<<dim3(kHq / kAttnNr, 1), 256>>>(sq + at, ckvv, sqg + 2 * at, sy_want + at,
+                                                              kIdxTopK + tail - 1);
+                CK(cudaDeviceSynchronize());
+            }
+            const auto got = to_host(sy_got, kSpT * kHq * kHd);
+            const auto want = to_host(sy_want, kSpT * kHq * kHd);
+            expect_bits(std::string("kv ") + name + " sparse k_attn_columns == k_attn", got.data(), want.data(),
+                        got.size());
+        };
+        run_sparse(std::integral_constant<int, kKvFp16>{}, "fp16");
+        run_sparse(std::integral_constant<int, kKv8>{}, "kv8");
+        run_sparse(std::integral_constant<int, kKvK8V4>{}, "k8v4");
+    }
+
+    // 1c. Quantization edge cases (zeros, constant non-zero V, subnormal-scale tiny values, large finite V=1e7f).
+    {
+        constexpr int kET = 8;
+        std::vector<float> eqg = randn(kET * kHq * 2 * kHd, rng);
+        std::vector<float> ekin = randn(kET * kHkv * kHd, rng);
+        std::vector<float> evin = randn(kET * kHkv * kHd, rng);
+        const size_t step = kHkv * kHd;
+        std::fill_n(ekin.begin() + 0 * step, step, 0.0f);
+        std::fill_n(evin.begin() + 0 * step, step, 0.0f);
+        std::fill_n(evin.begin() + 1 * step, step, 3.75f);
+        for (size_t i = 0; i < step; ++i) {
+            ekin[2 * step + i] *= 1e-9f;
+            evin[2 * step + i] *= 1e-9f;
+            evin[3 * step + i] = (i % 2 == 0) ? 1.0e7f : -1.0e7f;
+        }
+        Pool ep;
+        float *deqg = ep.to(eqg), *dekin = ep.to(ekin), *devin = ep.to(evin);
+        float *deqf = ep.n<float>(kET * kHq * kHd), *deya = ep.n<float>(kET * kHq * kHd),
+              *deyb = ep.n<float>(kET * kHq * kHd);
+        KvMut ekvm{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+        KvView ekvv{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+        auto run_edge = [&](auto mode_tag, const char* name) {
+            constexpr int M = decltype(mode_tag)::value;
+            k_attn_prep_kv<M><<<dim3((kHq + kHkv + 7) / 8, kET), 256>>>(deqg, dekin, devin, dqw, dkw, deqf, ekvm, 0,
+                                                                        eps, theta_scale);
+            k_attn_kv<M><<<dim3(kHq / kAttnNr, kET), 256>>>(deqf, ekvv, deqg, deya, 0);
+            k_attn_columns_kv<false, M><<<dim3(kHkv, kET), 256>>>(deqf, ekvv, deqg, nullptr, deyb, 0);
+            CK(cudaGetLastError());
+            const auto ya = to_host(deya, kET * kHq * kHd);
+            const auto yb = to_host(deyb, kET * kHq * kHd);
+            long nonfinite = 0;
+            for (float v : ya) {
+                if (!std::isfinite(v)) ++nonfinite;
+            }
+            std::printf("%-52s %8zu values, non-finite: %ld\n", (std::string("kv ") + name + " edge finite").c_str(),
+                        ya.size(), nonfinite);
+            g_bad += nonfinite;
+            expect_bits(std::string("kv ") + name + " edge k_attn == k_attn_columns", ya.data(), yb.data(), ya.size());
+        };
+        run_edge(std::integral_constant<int, kKv8>{}, "kv8");
+        run_edge(std::integral_constant<int, kKvK8V4>{}, "k8v4");
+    }
+
+    // 2. Raw indexer key ring + snapshot save/restore == legacy full raw buffer bitwise across chunks, wraparound,
+    //    both k_idx_save_from_pass (with base < p0 and base >= p0) and k_idx_save_from_ring across rem = 1, 2, 3.
+    {
+        constexpr int N = 100;
+        const std::vector<float> kraw = randn(N * kIdxHd, rng);
+        const std::vector<float> knorm = randn(kIdxHd, rng, 0.3f, 1.0f);
+        float *dkraw = to_dev(kraw), *dknorm = to_dev(knorm);
+        __half *draw_full = dev_n<__half>(N * kIdxHd), *dpool_ref = dev_n<__half>((N / kIdxPool) * kIdxHd);
+        __half *dring = dev_n<__half>(kIdxRawRing * kIdxHd), *dpool_got = dev_n<__half>((N / kIdxPool) * kIdxHd);
+        __half* dsnap = dev_n<__half>(kIdxSnapKeys * kIdxHd);
+
+        k_idx_store_raw<<<(N * kIdxHd + 255) / 256, 256>>>(dkraw, draw_full, 0, N);
+        k_idx_pool<<<(N / kIdxPool + 3) / 4, 128>>>(draw_full, dknorm, dpool_ref, 0, N / kIdxPool, eps, theta_scale);
+        CK(cudaGetLastError());
+
+        // Cuts hit rem = 1 (5, 37), rem = 2 (18: p0=17 -> base=16 < p0!), rem = 3 (19: p0=18 -> base=16 < p0,
+        // 55: ring save), and wrap the 32-entry ring. After each snapshot, clobber the ring and restore from dsnap.
+        const int cuts[] = {0, 5, 17, 18, 19, 37, 55, 73, N};
+        constexpr int n_cuts = static_cast<int>(sizeof(cuts) / sizeof(cuts[0])) - 1;
+        for (int ci = 0; ci < n_cuts; ++ci) {
+            const int p0 = cuts[ci], len = cuts[ci + 1] - cuts[ci], end = p0 + len;
+            const int bs = p0 / kIdxPool, be = end / kIdxPool;
+            if (be > bs) {
+                k_idx_pool_ring<<<(be - bs + 3) / 4, 128>>>(dkraw + static_cast<size_t>(p0) * kIdxHd, dring, dknorm,
+                                                            dpool_got, p0, bs, be - bs, eps, theta_scale);
+            }
+            const bool snap_pass = (end == 18 || end == 19 || end == 37);
+            const bool snap_ring = (end == 5 || end == 55 || end == 73);
+            if (snap_pass) {
+                k_idx_save_from_pass<<<1, 256>>>(dkraw + static_cast<size_t>(p0) * kIdxHd, dring, dsnap, p0, end);
+            }
+            const int keep = std::min(len, kIdxRawRing);
+            k_idx_store_ring<<<(keep * kIdxHd + 255) / 256, 256>>>(dkraw + static_cast<size_t>(p0) * kIdxHd, dring, p0,
+                                                                   len);
+            if (snap_ring) {
+                k_idx_save_from_ring<<<1, 256>>>(dring, dsnap, end);
+            }
+            if (snap_pass || snap_ring) {
+                const int rem = end & (kIdxPool - 1), base = end - rem;
+                CK(cudaMemset(dring, 0x3c, kIdxRawRing * kIdxHd * sizeof(__half)));
+                for (int r = 0; r < rem; ++r) {
+                    CK(cudaMemcpy(dring + static_cast<size_t>((base + r) & kIdxRawMask) * kIdxHd,
+                                  dsnap + static_cast<size_t>(r) * kIdxHd, kIdxHd * sizeof(__half),
+                                  cudaMemcpyDeviceToDevice));
+                }
+            }
+        }
+        CK(cudaGetLastError());
+        const std::vector<uint16_t> pref = to_host(reinterpret_cast<const uint16_t*>(dpool_ref), (N / kIdxPool) * kIdxHd);
+        const std::vector<uint16_t> pgot = to_host(reinterpret_cast<const uint16_t*>(dpool_got), (N / kIdxPool) * kIdxHd);
+        expect_bits("idx raw ring + snap restore == full raw", pgot.data(), pref.data(), pref.size());
+        CK(cudaFree(dkraw));
+        CK(cudaFree(dknorm));
+        CK(cudaFree(draw_full));
+        CK(cudaFree(dpool_ref));
+        CK(cudaFree(dring));
+        CK(cudaFree(dpool_got));
+        CK(cudaFree(dsnap));
+    }
+
+    CK(cudaFree(dqg));
+    CK(cudaFree(dkin));
+    CK(cudaFree(dvin));
+    CK(cudaFree(dqw));
+    CK(cudaFree(dkw));
+    CK(cudaFree(dqf));
+    CK(cudaFree(dy_fp16));
+    CK(cudaFree(dy_a));
+    CK(cudaFree(dy_b));
+    CK(cudaFree(dkc));
+    CK(cudaFree(dvc));
+    CK(cudaFree(dkq));
+    CK(cudaFree(dvq));
+    CK(cudaFree(dks));
+    CK(cudaFree(dvs));
+    CK(cudaFree(dvq4));
+    CK(cudaFree(dvs4));
+    CK(cudaFree(dkc2));
+    CK(cudaFree(dvc2));
+    CK(cudaFree(dkq2));
+    CK(cudaFree(dvq2));
+    CK(cudaFree(dks2));
+    CK(cudaFree(dvs2));
+    CK(cudaFree(dvq4_2));
+    CK(cudaFree(dvs4_2));
+}
+
+static void check_kv_tiered(std::mt19937& rng) {
+    using namespace q4x;
+    const float eps = 1e-6f;
+    const float theta_scale = std::pow(1e7f, -2.0f / static_cast<float>(kNRot));
+    const std::vector<float> qw = randn(kHd, rng, 0.3f, 1.0f);
+    const std::vector<float> kw = randn(kHd, rng, 0.3f, 1.0f);
+
+    // 1. Dense tiered (blocks 0..10 in slots 0..10): k_attn_prep_tiered, k_attn_keys_tiered,
+    //    k_attn_dense_tiered, and k_attn_columns_tiered<false, M> must match untiered bitwise.
+    {
+        constexpr int T = 40;
+        constexpr int n_blks = (T + kIdxPool - 1) / kIdxPool;
+        Pool m;
+        const float* dqg = m.to(randn(T * kHq * 2 * kHd, rng));
+        const float* dkin = m.to(randn(T * kHkv * kHd, rng));
+        const float* dvin = m.to(randn(T * kHkv * kHd, rng));
+        const float *dqw = m.to(qw), *dkw = m.to(kw);
+        float *dqf_ref = m.n<float>(T * kHq * kHd), *dqf_got = m.n<float>(T * kHq * kHd);
+        float *dy_ref = m.n<float>(T * kHq * kHd), *dy_t1 = m.n<float>(T * kHq * kHd),
+              *dy_t2 = m.n<float>(T * kHq * kHd);
+        __half *dkc = m.n<__half>(T * kHkv * kHd), *dvc = m.n<__half>(T * kHkv * kHd);
+        int8_t *dkq = m.n<int8_t>(T * kHkv * kHd), *dvq = m.n<int8_t>(T * kHkv * kHd);
+        __half *dks = m.n<__half>(T * kHkv), *dvs = m.n<__half>(T * kHkv);
+        uint32_t* dvq4 = m.n<uint32_t>(T * kHkv * kV4WordsPerHead);
+        __half2* dvs4 = m.n<__half2>(T * kHkv * kV4GroupsPerHead);
+        uint8_t* dblks = m.n<uint8_t>(static_cast<size_t>(n_blks) * kv_block_bytes(kKvFp16));
+        uint8_t* dblks2 = m.n<uint8_t>(static_cast<size_t>(n_blks) * kv_block_bytes(kKvFp16));
+        std::vector<int> wslots(n_blks);
+        std::iota(wslots.begin(), wslots.end(), 0);
+        const int* dws = m.to(wslots);
+
+        auto run_dense = [&](auto mode_tag, const char* name) {
+            constexpr int M = decltype(mode_tag)::value;
+            KvMut kvm{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+            KvView kvv{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+            k_attn_prep_kv<M><<<dim3((kHq + kHkv + 7) / 8, T), 256>>>(dqg, dkin, dvin, dqw, dkw, dqf_ref, kvm, 0, eps,
+                                                                      theta_scale);
+            k_attn_kv<M><<<dim3(kHq / kAttnNr, T), 256>>>(dqf_ref, kvv, dqg, dy_ref, 0);
+
+            k_attn_prep_tiered<M><<<dim3((kHq + kHkv + 7) / 8, T), 256>>>(dqg, dkin, dvin, dqw, dkw, dqf_got, dblks,
+                                                                          dws, 0, 0, eps, theta_scale);
+            k_attn_keys_tiered<M><<<T, kHkv * 32>>>(dkin, dvin, dkw, dblks2, dws, 0, 0, eps, theta_scale);
+            k_attn_dense_tiered<M><<<dim3(kHq / kAttnNr, T), 256>>>(dqf_got, dblks, dqg, dy_t1, 0);
+            k_attn_columns_tiered<false, M><<<dim3(kHkv, T), 256>>>(dqf_got, dblks2, dqg, nullptr, nullptr, dy_t2, 0);
+            CK(cudaGetLastError());
+
+            const auto yref = to_host(dy_ref, T * kHq * kHd);
+            const auto yt1 = to_host(dy_t1, T * kHq * kHd);
+            const auto yt2 = to_host(dy_t2, T * kHq * kHd);
+            expect_bits(std::string("kv tiered ") + name + " dense == untiered", yt1.data(), yref.data(), yref.size());
+            expect_bits(std::string("kv tiered ") + name + " cols+keys == untiered", yt2.data(), yref.data(),
+                        yref.size());
+        };
+        run_dense(std::integral_constant<int, kKvFp16>{}, "fp16");
+        run_dense(std::integral_constant<int, kKv8>{}, "kv8");
+        run_dense(std::integral_constant<int, kKvK8V4>{}, "k8v4");
+    }
+
+    // 2. Sparse tiered with scrambled logical-block -> physical-slot mapping across all mod-4 tails.
+    {
+        constexpr int kSpPos = 2051, kSpT = 4, kSpN = kSpPos + kSpT;
+        constexpr int kNBlks = (kSpN + kIdxPool - 1) / kIdxPool;  // 514 blocks
+        Pool sp;
+        const float* sqg = sp.to(randn(static_cast<size_t>(kSpT) * kHq * 2 * kHd, rng));
+        const float* sq = sp.to(randn(static_cast<size_t>(kSpT) * kHq * kHd, rng));
+        const float* sk = sp.to(randn(static_cast<size_t>(kSpN) * kHkv * kHd, rng));
+        const float* sv = sp.to(randn(static_cast<size_t>(kSpN) * kHkv * kHd, rng));
+        const float* skw = sp.to(kw);
+
+        std::vector<int> blk_to_slot(kNBlks);
+        std::iota(blk_to_slot.begin(), blk_to_slot.end(), 0);
+        std::shuffle(blk_to_slot.begin(), blk_to_slot.end(), rng);
+        const int* dws = sp.to(blk_to_slot);
+
+        std::vector<int> sel(static_cast<size_t>(kSpT) * kIdxTopBlocks);
+        std::vector<int> sel_slots(static_cast<size_t>(kSpT) * kIdxTopBlocks);
+        std::vector<int> tail_slots(kSpT, 0);
+        for (int c = 0; c < kSpT; ++c) {
+            std::vector<int> all((kSpPos + c + 1) / kIdxPool);
+            std::iota(all.begin(), all.end(), 0);
+            std::shuffle(all.begin(), all.end(), rng);
+            std::sort(all.begin(), all.begin() + kIdxTopBlocks);
+            for (int i = 0; i < kIdxTopBlocks; ++i) {
+                const int blk = all[i];
+                sel[static_cast<size_t>(c) * kIdxTopBlocks + i] = blk;
+                sel_slots[static_cast<size_t>(c) * kIdxTopBlocks + i] = blk_to_slot[blk];
+            }
+            const int tail = (kSpPos + c + 1) & (kIdxPool - 1);
+            tail_slots[c] = tail > 0 ? blk_to_slot[(kSpPos + c) >> 2] : 0;
+        }
+        const int* dsel = sp.to(sel);
+        const int* dsel_slots = sp.to(sel_slots);
+        const int* dtail_slots = sp.to(tail_slots);
+
+        __half *skc = sp.n<__half>(kSpN * kHkv * kHd), *svc = sp.n<__half>(kSpN * kHkv * kHd);
+        int8_t *skq = sp.n<int8_t>(kSpN * kHkv * kHd), *svq = sp.n<int8_t>(kSpN * kHkv * kHd);
+        __half *sks = sp.n<__half>(kSpN * kHkv), *svs = sp.n<__half>(kSpN * kHkv);
+        uint32_t* svq4 = sp.n<uint32_t>(kSpN * kHkv * kV4WordsPerHead);
+        __half2* svs4 = sp.n<__half2>(kSpN * kHkv * kV4GroupsPerHead);
+        uint8_t* dblks = sp.n<uint8_t>(static_cast<size_t>(kNBlks) * kv_block_bytes(kKvFp16));
+        float *sy_ref = sp.n<float>(kSpT * kHq * kHd), *sy_got = sp.n<float>(kSpT * kHq * kHd);
+
+        auto run_sparse = [&](auto mode_tag, const char* name) {
+            constexpr int M = decltype(mode_tag)::value;
+            KvMut skvm{skc, svc, skq, sks, svq, svs, svq4, svs4};
+            KvView skvv{skc, svc, skq, sks, svq, svs, svq4, svs4};
+            k_attn_keys_kv<M><<<kSpN, kHkv * 32>>>(sk, sv, skw, skvm, 0, eps, theta_scale);
+            k_attn_columns_kv<true, M><<<dim3(kHkv, kSpT), 256>>>(sq, skvv, sqg, dsel, sy_ref, kSpPos);
+
+            k_attn_keys_tiered<M><<<kSpN, kHkv * 32>>>(sk, sv, skw, dblks, dws, 0, 0, eps, theta_scale);
+            k_attn_columns_tiered<true, M><<<dim3(kHkv, kSpT), 256>>>(sq, dblks, sqg, dsel_slots, dtail_slots, sy_got,
+                                                                      kSpPos);
+            CK(cudaGetLastError());
+            const auto yref = to_host(sy_ref, kSpT * kHq * kHd);
+            const auto ygot = to_host(sy_got, kSpT * kHq * kHd);
+            expect_bits(std::string("kv tiered ") + name + " sparse scrambled == untiered", ygot.data(), yref.data(),
+                        yref.size());
+        };
+        run_sparse(std::integral_constant<int, kKvFp16>{}, "fp16");
+        run_sparse(std::integral_constant<int, kKv8>{}, "kv8");
+        run_sparse(std::integral_constant<int, kKvK8V4>{}, "k8v4");
+
+        // 3. k_kv_gather + k_kv_scatter round-trip bitwise across all 3 block sizes.
+        for (int mode : {kKvFp16, kKv8, kKvK8V4}) {
+            const size_t blk_b = kv_block_bytes(mode);
+            const int blk_u4 = static_cast<int>(blk_b / 16);
+            constexpr int n_test = 17;
+            std::vector<int> slots(kNBlks);
+            std::iota(slots.begin(), slots.end(), 0);
+            std::shuffle(slots.begin(), slots.end(), rng);
+            slots.resize(n_test);
+            const int* dslots = sp.to(slots);
+            std::vector<uint8_t> init_data(static_cast<size_t>(kNBlks) * blk_b);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            for (uint8_t& b : init_data) b = static_cast<uint8_t>(byte_dist(rng));
+            uint8_t* dpool_a = sp.to(init_data);
+            uint8_t* dstage = sp.n<uint8_t>(static_cast<size_t>(n_test) * blk_b);
+            uint8_t* dpool_b = sp.n<uint8_t>(static_cast<size_t>(kNBlks) * blk_b);
+            CK(cudaMemset(dpool_b, 0, static_cast<size_t>(kNBlks) * blk_b));
+            k_kv_gather<<<n_test, 256>>>(dpool_a, dstage, dslots, blk_u4);
+            k_kv_scatter<<<n_test, 256>>>(dstage, dpool_b, dslots, blk_u4);
+            CK(cudaGetLastError());
+            const auto got_b = to_host(dpool_b, static_cast<size_t>(kNBlks) * blk_b);
+            long mism = 0;
+            for (int sl : slots) {
+                for (size_t k = 0; k < blk_b; ++k) {
+                    if (got_b[static_cast<size_t>(sl) * blk_b + k] != init_data[static_cast<size_t>(sl) * blk_b + k]) {
+                        ++mism;
+                    }
+                }
+            }
+            std::printf("%-52s %8zu bytes, bitwise: %ld mismatches\n",
+                        (std::string("kv tiered gather+scatter mode ") + std::to_string(mode)).c_str(),
+                        static_cast<size_t>(n_test) * blk_b, mism);
+            g_bad += mism;
+        }
+    }
+}
+
+// Threshold-filtered k_idx_topk exactness up to 256K (65,536 blocks) across random, ascending, descending,
+// all-tied, -INFINITY, and exact n_cand+cnt==512/513 boundary distributions.
+static void check_idx_topk_long(std::mt19937& rng) {
+    using namespace q4x;
+    constexpr int kMaxVis = 65536;
+    constexpr int kCases = 6;  // random, ascending, descending, all-tied, -inf, boundary (cur_cand+cnt == 512/513)
+    Pool m;
+    std::vector<float> scores(static_cast<size_t>(kCases) * kMaxVis);
+    std::uniform_real_distribution<float> dist(0.0f, 100.0f);
+    for (int i = 0; i < kMaxVis; ++i) {
+        scores[0 * kMaxVis + i] = dist(rng);
+        scores[1 * kMaxVis + i] = static_cast<float>(i) * 0.01f;
+        scores[2 * kMaxVis + i] = static_cast<float>(kMaxVis - i) * 0.01f;
+        scores[3 * kMaxVis + i] = 42.0f;
+        scores[4 * kMaxVis + i] = (i % 97 == 0) ? static_cast<float>(i) : -INFINITY;
+        // Boundary: chunk 0 = 0..511 (thresh 0), chunk 1 has 500 winners (cur_cand=500), chunk 2 has 12 winners
+        // (cur_cand+cnt == 512 exact), chunk 3 has 1 winner (cur_cand+cnt == 513 -> flush).
+        if (i < 512) {
+            scores[5 * kMaxVis + i] = static_cast<float>(i);
+        } else if (i < 1024) {
+            scores[5 * kMaxVis + i] = (i - 512 < 500) ? 1000.0f + static_cast<float>(i) : -1.0f;
+        } else if (i < 1536) {
+            scores[5 * kMaxVis + i] = (i - 1024 < 12) ? 2000.0f + static_cast<float>(i) : -1.0f;
+        } else if (i < 2048) {
+            scores[5 * kMaxVis + i] = (i == 1536) ? 3000.0f : -1.0f;
+        } else {
+            scores[5 * kMaxVis + i] = (i % 37 == 0) ? dist(rng) + 500.0f : -1.0f;
+        }
+    }
+    const float* d_scores = m.to(scores);
+    int* d_sel = m.n<int>(static_cast<size_t>(kCases) * kIdxTopBlocks);
+    for (int n_vis : {513, 1025, 1537, 2048, 8192, kMaxVis}) {
+        const int pos0 = n_vis * kIdxPool - 1;
+        for (int c = 0; c < kCases; ++c) {
+            k_idx_topk<<<1, kIdxTopBlocks>>>(d_scores + static_cast<size_t>(c) * kMaxVis, kMaxVis,
+                                             d_sel + static_cast<size_t>(c) * kIdxTopBlocks, pos0);
+        }
+        CK(cudaGetLastError());
+        const auto got = to_host(d_sel, static_cast<size_t>(kCases) * kIdxTopBlocks);
+        std::vector<int> want(static_cast<size_t>(kCases) * kIdxTopBlocks);
+        for (int c = 0; c < kCases; ++c) {
+            const float* sc = scores.data() + static_cast<size_t>(c) * kMaxVis;
+            std::vector<int> idx(n_vis);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::partial_sort(idx.begin(), idx.begin() + kIdxTopBlocks, idx.end(), [&](int a, int b) {
+                return sc[a] > sc[b] || (sc[a] == sc[b] && a < b);
+            });
+            std::sort(idx.begin(), idx.begin() + kIdxTopBlocks);
+            std::copy_n(idx.begin(), kIdxTopBlocks, want.begin() + static_cast<size_t>(c) * kIdxTopBlocks);
+        }
+        expect_bits("k_idx_topk n_vis=" + std::to_string(n_vis) + " (6 dists)", got.data(), want.data(), want.size());
+    }
+    // Microbenchmark: 64 sparse columns at n_vis = 65536 (256K).
+    std::vector<float> batch(static_cast<size_t>(kIdxBatch) * kMaxVis);
+    for (float& v : batch) v = dist(rng);
+    const float* d_batch = m.to(batch);
+    int* d_bsel = m.n<int>(static_cast<size_t>(kIdxBatch) * kIdxTopBlocks);
+    const int pos_256k = (kMaxVis - kIdxBatch) * kIdxPool;
+    k_idx_topk<<<kIdxBatch, kIdxTopBlocks>>>(d_batch, kMaxVis, d_bsel, pos_256k);
+    CK(cudaDeviceSynchronize());
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    CK(cudaEventRecord(e0));
+    for (int it = 0; it < 20; ++it) {
+        k_idx_topk<<<kIdxBatch, kIdxTopBlocks>>>(d_batch, kMaxVis, d_bsel, pos_256k);
+    }
+    CK(cudaEventRecord(e1));
+    CK(cudaEventSynchronize(e1));
+    float ms = 0.0f;
+    CK(cudaEventElapsedTime(&ms, e0, e1));
+    std::printf("%-52s %.3f ms / 64 cols (%.3f ms / col)\n", "k_idx_topk bench @ 256K (65536 blks)", ms / 20.0f,
+                ms / (20.0f * kIdxBatch));
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -1571,7 +3039,7 @@ int main() {
     }
     check_fns();
     check_pow();
-    check_embed(rng);
+    check_embed<akd::kQtQ5_K>("Q5_K", rng);
     check_hc(rng);
     check_gdn(rng);
     check_attn(rng);
@@ -1585,13 +3053,28 @@ int main() {
     check_expert_group<akd::kQtQ6_K>("Q6_K", rng);
     check_expert_group<akd::kQtIQ4_XS>("IQ4_XS", rng);
     check_fused_hc(rng);
+    check_mix<akd::kQtQ8_0>("Q8_0", rng);
+    check_mix<akd::kQtQ6_K>("Q6_K", rng);
+    check_attn_columns(rng);
     check_fused_handoff(rng);
+    check_wait_clock();
     check_prediction(rng);
     check_fused_experts<akd::kQtQ8_0>("Q8_0", rng);
     check_fused_experts<akd::kQtQ4_K>("Q4_K", rng);
     check_fused_experts<akd::kQtQ5_K>("Q5_K", rng);
     check_fused_experts<akd::kQtQ6_K>("Q6_K", rng);
     check_fused_experts<akd::kQtIQ4_XS>("IQ4_XS", rng);
+    check_gemms(rng);
+    check_tc_q8_0(rng);
+    check_rounds(rng);
+    check_draft_input<akd::kQtQ5_K>("Q5_K", rng);
+    check_draft_input<akd::kQtQ6_K>("Q6_K", rng);
+    check_embed<akd::kQtQ6_K>("Q6_K", rng);
+    check_draft_keys(rng);
+    check_sampling(rng);
+    check_kv_modes(rng);
+    check_kv_tiered(rng);
+    check_idx_topk_long(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

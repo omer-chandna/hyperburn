@@ -435,7 +435,7 @@ order) only affects llama.cpp's own float bits.
 
 ### 3.10 MTP layer (layer 40; `graph_mtp`, `qwen4exp.cpp:595-688`)
 
-Not needed for the M3 gate (greedy). Structure, for M6:
+Makes the drafts of M6. Structure:
 
 ```
 inputs: token τ (embedding from token_embd), h = the trunk's h_nextn (8192, the residual before the output mixer)
@@ -448,11 +448,36 @@ h_next = flat(R)                                                         # the n
 logits = output · hc_mix(R, nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up)   # shared LM head (678-687)
 ```
 
+**The mixer of the draft head is the fused one.** `graph_mtp` passes its layer number (`il` = 40) to `build_hc_mix` for
+`hc_head_*` too (`:678-680`), so the gated mean is `ggml_dsv4_hc_pre_gated` as in the trunk's layers (`:403-409`).
+The trunk's own output head passes `il` = -1 (`:582-584`) and takes the unfused path (`:410-424`): the two heads round
+differently. Neither has an inject.
+
+**Which h goes with which token** (traced in `common/speculative.cpp`, `common_speculative_impl_draft_mtp`). The entry at
+position p takes the token x_p at that position and **h_{p-1}**, the trunk's residual one position earlier, and its
+output predicts **x_{p+1}**. In the source's words: "pair (h_p, x_{p+1}) at MTP pos p+1" (`:1977`). h is the residual
+after the last trunk layer, before the output mixer (`qwen4exp.cpp:570-573`).
+
+- *Catching up* (`process`, `:2128-2273`). After each decode of the trunk, prompts included, the draft layer reads the
+  same tokens at the same positions, column k with the trunk's row k-1 (`:2185-2201`). The first column takes the last
+  row of the decode before, kept in `pending_h` (`:2191`, `:2196`), which starts as zeros (`:2066`): the entry at
+  position 0 has h = 0. The logits of these entries are not asked for.
+- *Drafting* (`draft`, `:2275-2439`). The last token chosen, x_n at position n, which the trunk has not read yet, goes in
+  with `pending_h` = h_{n-1} (`:2308-2309`); the output is the first draft, for x_{n+1}. Each further draft puts the one
+  before it in, at the next position, with the h_next of the draft layer itself in place of the trunk's h
+  (`:2412-2413`).
+- *Accepting* (`accept`, `:2441-2461`). After a verify batch [x_n, d_1, ..., d_k] of which a drafts were right,
+  `pending_h` is the trunk's row a, that of the last column that counts. A saved state holds `pending_h` too
+  (`:2463-2485`).
+
+So an entry depends on tokens and residuals up to its own position only, and h of the last committed position is
+recurrent state. The entries that a chain of drafts writes with h_next are provisional: the verify batch writes those
+positions again with the trunk's h.
+
 Differences from the qwen35 MTP Torsion runs today: h is the pre-head, 8192-wide HC residual (not the final-normed
 hidden), the MTP block has 256 routed experts + a shared expert, and drafts chain through the MTP's residual, not
 its normed output. In llama.cpp the MTP layer's KV and indexer cache live in a separate draft context
-(`llama-model.cpp:3501-3508`). The (h, τ) position pairing was not re-traced for qwen4exp; it goes through
-llama.cpp's generic `LLM_GRAPH_TYPE_DECODER_MTP` flow.
+(`llama-model.cpp:3501-3508`).
 
 ---
 

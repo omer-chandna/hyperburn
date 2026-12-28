@@ -23,16 +23,13 @@
 namespace torsion::cpu::avx512 {
 namespace {
 
-alignas(64) constexpr int32_t kEven[16] = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30};
-alignas(64) constexpr int32_t kOdd[16] = {1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31};
-
 // Bytes of weights fetched ahead of the ones being multiplied; the hardware prefetcher stops at every 4 KiB page.
-constexpr int kPrefetchBytes = 2048;
+constexpr int kPrefetchBytes = 1024;
 
 template <int Bytes>
-inline void prefetch(const uint8_t* p) {
-    const char* ahead = reinterpret_cast<const char*>(p) + kPrefetchBytes;
-    for (int o = 0; o < Bytes; o += 64) _mm_prefetch(ahead + o, _MM_HINT_T0);
+inline void prefetch(const uint8_t* p, int ahead = kPrefetchBytes) {
+    const char* from = reinterpret_cast<const char*>(p) + ahead;
+    for (int o = 0; o < Bytes; o += 64) _mm_prefetch(from + o, _MM_HINT_T0);
 }
 
 inline __m512i load(const int8_t* p) { return _mm512_load_si512(p); }
@@ -40,11 +37,6 @@ inline __m512i load(const int32_t* p) { return _mm512_load_si512(p); }
 
 inline __m512i low_nibbles(__m512i q) { return _mm512_and_si512(q, _mm512_set1_epi8(15)); }
 inline __m512i high_nibbles(__m512i q) { return low_nibbles(_mm512_srli_epi16(q, 4)); }
-
-// The sums of neighbours: a0 + a1, a2 + a3, ..., b0 + b1, ...
-inline __m512i add_pairs(__m512i a, __m512i b) {
-    return _mm512_add_epi32(_mm512_permutex2var_epi32(a, load(kEven), b), _mm512_permutex2var_epi32(a, load(kOdd), b));
-}
 
 // Lane 0 of the xor reduction over 16 lanes.
 inline float xor_reduce(__m512 v) {
@@ -55,161 +47,243 @@ inline float xor_reduce(__m512 v) {
     return _mm512_cvtss_f32(v);
 }
 
+// The same for four registers at once. The first two steps leave a quarter of the lanes to add, so that all four fit
+// into one register.
+inline __m128 xor_reduce(__m512 v0, __m512 v1, __m512 v2, __m512 v3) {
+    const __m512 v01 = _mm512_add_ps(_mm512_shuffle_f32x4(v0, v1, 0x44), _mm512_shuffle_f32x4(v0, v1, 0xEE));
+    const __m512 v23 = _mm512_add_ps(_mm512_shuffle_f32x4(v2, v3, 0x44), _mm512_shuffle_f32x4(v2, v3, 0xEE));
+    __m512 v = _mm512_add_ps(_mm512_shuffle_f32x4(v01, v23, 0x88), _mm512_shuffle_f32x4(v01, v23, 0xDD));
+    v = _mm512_add_ps(v, _mm512_shuffle_ps(v, v, 0x4E));
+    v = _mm512_add_ps(v, _mm512_shuffle_ps(v, v, 0xB1));
+    const __m512i firsts = _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    return _mm512_castps512_ps128(_mm512_permutexvar_ps(firsts, v));
+}
+
+// ---- The K-quants
+//
+// A step takes two super-blocks, whose calls fill the 16 lanes: calls 2t of the first go to lane t and of the second to
+// lane 8 + t, then calls 2t + 1 likewise. The weights are put at the lanes of their calls (as the activations are in
+// ActBlock) before the nibbles are split, so every column gets its calls' sums from dpbusd alone.
+
+// Format::step(blk, acts, b, nc, acc) adds two super-blocks at blk to the accumulators acc[c] of all columns; b counts
+// the steps of a row. Rows are computed one after the other, in the order of the memory, whatever nc is: orders that
+// keep the activations of many columns in the L1 cache were slower at 2 to 8 columns and gained little at 16.
+template <class Format>
+void gemv_cols_k(const uint8_t* W, const ActBlock* const* acts, float* const* y, int nc, int row0, int row1, int K) {
+    constexpr int kStep = 2 * Format::kBytes;
+    constexpr int kRows = 4;  // that share an xor_reduce
+    const int blocks = K / 256;
+    const uint8_t* blk = W + static_cast<size_t>(row0) * blocks * Format::kBytes;
+    prefetch<kPrefetchBytes>(blk, 0);  // the start, which no step fetches ahead of its use
+    for (int r = row0; r < row1; r += kRows) {
+        const int rows = row1 - r < kRows ? row1 - r : kRows;
+        __m512 acc[kRows][kMaxGemvCols];
+        for (int i = 0; i < rows; ++i) {
+            for (int c = 0; c < nc; ++c) acc[i][c] = _mm512_setzero_ps();
+            for (int b = 0; b < blocks / 2; ++b, blk += kStep) {
+                prefetch<2 * Format::kBytes>(blk);
+                Format::step(blk, acts, b, nc, acc[i]);
+            }
+            if (blocks % 2 != 0) {  // zeros after the last super-block leave lanes 8 to 15 as they are
+                uint8_t last[kStep] = {};
+                std::memcpy(last, blk, Format::kBytes);
+                Format::step(last, acts, blocks / 2, nc, acc[i]);
+                blk += Format::kBytes;
+            }
+        }
+        for (int c = 0; c < nc; ++c) {
+            if (rows == kRows) {
+                _mm_storeu_ps(y[c] + r, xor_reduce(acc[0][c], acc[1][c], acc[2][c], acc[3][c]));
+            } else {
+                for (int i = 0; i < rows; ++i) y[c][r + i] = xor_reduce(acc[i][c]);
+            }
+        }
+    }
+}
+
+// 4 bytes of packed weights for each lane.
+struct InLanes {
+    __m512i first, last;  // for calls 2t, for calls 2t + 1
+};
+
+// From the 128 bytes (a0, b0) of a step's first super-block and (a1, b1) of its second. index: which of a super-block's
+// 32 ints its 8 lanes get for calls 2t, then which for calls 2t + 1.
+inline InLanes in_lanes(__m512i a0, __m512i b0, __m512i a1, __m512i b1, __m512i index) {
+    const __m512i p0 = _mm512_permutex2var_epi32(a0, index, b0), p1 = _mm512_permutex2var_epi32(a1, index, b1);
+    return {_mm512_shuffle_i64x2(p0, p1, 0x44), _mm512_shuffle_i64x2(p0, p1, 0xEE)};
+}
+
+// The sums of 8 products per lane, w0 with x[0] and w1 with x[1], as the floats kBiasedZeroFloat + sum. bias:
+// kBiasedZero, less what the weights are too large by.
+inline __m512 biased_dots(__m512i bias, __m512i w0, __m512i w1, const int8_t (*x)[64]) {
+    return _mm512_castsi512_ps(_mm512_dpbusd_epi32(_mm512_dpbusd_epi32(bias, w0, load(x[0])), w1, load(x[1])));
+}
+
 // ---- Q4_K, Q5_K
 
-// Bit `a` of the first 32 bytes and bit `b` of the last 32, moved to the value 16.
-inline __m512i fifth_bits(__m512i qh, int a, int b) {
-    const __m512i bits = _mm512_inserti64x4(_mm512_set1_epi8(static_cast<char>(1 << a)),
-                                            _mm256_set1_epi8(static_cast<char>(1 << b)), 1);
-    return _mm512_maskz_mov_epi8(_mm512_test_epi8_mask(qh, bits), _mm512_set1_epi8(16));
+// w plus 16 where qh has one of `bits`.
+inline __m512i add_fifth_bits(__m512i w, __m512i qh, __m512i bits) {
+    return _mm512_mask_add_epi8(w, _mm512_test_epi8_mask(qh, bits), w, _mm512_set1_epi8(16));
 }
 
-// The dots of 16 calls: call 4j + k is ints k and k + 4 of the 32-byte weight group j.
-inline __m512i call_dots_q45_k(__m512i w01, __m512i w23, const int8_t* x) {
-    const __m512i a = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w01, load(x));
-    const __m512i b = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w23, load(x + 64));
-    return _mm512_add_epi32(_mm512_shuffle_i32x4(a, b, 0x88), _mm512_shuffle_i32x4(a, b, 0xDD));
+// A step's scales or mins as floats; index: the byte of each lane.
+inline __m512 factors_k4(__m128i bytes, __m128i index) {
+    return _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_shuffle_epi8(bytes, index)));
 }
 
-// The values of a super-block's 16 calls, in call order.
 template <bool Q5>
-inline __m512 calls_q45_k(const uint8_t* blk, const ActBlock& a) {
-    const uint8_t* qs = blk + (Q5 ? 48 : 16);
-    const __m512i q01 = _mm512_loadu_si512(qs), q23 = _mm512_loadu_si512(qs + 64);
-    __m512i even01 = low_nibbles(q01), even23 = low_nibbles(q23);
-    __m512i odd01 = high_nibbles(q01), odd23 = high_nibbles(q23);
-    if constexpr (Q5) {
-        const __m512i qh = _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 16)));
-        even01 = _mm512_or_si512(even01, fifth_bits(qh, 0, 2));
-        even23 = _mm512_or_si512(even23, fifth_bits(qh, 4, 6));
-        odd01 = _mm512_or_si512(odd01, fifth_bits(qh, 1, 3));
-        odd23 = _mm512_or_si512(odd23, fifth_bits(qh, 5, 7));
-    }
-    const __m512i dots_even = call_dots_q45_k(even01, even23, a.x_even);
-    const __m512i dots_odd = call_dots_q45_k(odd01, odd23, a.x_odd);
+struct FormatQ45K {
+    static constexpr int kBytes = Q5 ? 176 : 144;
 
-    // Per call, the scale and min of its even (0, 2, 4, 6) and odd (1, 3, 5, 7) block.
-    const ScalesK4 k4 = unpack_scales_k4(blk + 4);
-    const __m128i scales = _mm_cvtsi64_si128(static_cast<long long>(k4.scale));
-    const __m128i mins = _mm_cvtsi64_si128(static_cast<long long>(k4.min));
-    const __m128i to_even = _mm_setr_epi8(0, 0, 0, 0, 2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6);
-    const __m128i to_odd = _mm_setr_epi8(1, 1, 1, 1, 3, 3, 3, 3, 5, 5, 5, 5, 7, 7, 7, 7);
-    const auto scaled = [](__m512i v, __m128i factors) {
-        return _mm512_cvtepi32_ps(_mm512_mullo_epi32(v, _mm512_cvtepu8_epi32(factors)));
-    };
-
-    const __m512 d_even = _mm512_load_ps(a.d_even), d_odd = _mm512_load_ps(a.d_odd);
-    __m512 sum_d = _mm512_fmadd_ps(d_even, scaled(dots_even, _mm_shuffle_epi8(scales, to_even)), _mm512_setzero_ps());
-    sum_d = _mm512_fmadd_ps(d_odd, scaled(dots_odd, _mm_shuffle_epi8(scales, to_odd)), sum_d);
-    __m512 sum_m =
-        _mm512_fmadd_ps(d_even, scaled(load(a.sum_even), _mm_shuffle_epi8(mins, to_even)), _mm512_setzero_ps());
-    sum_m = _mm512_fmadd_ps(d_odd, scaled(load(a.sum_odd), _mm_shuffle_epi8(mins, to_odd)), sum_m);
-
-    const __m128 d_dmin = _mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(load_u32(blk))));
-    const __m512 d = _mm512_broadcastss_ps(d_dmin), dmin = _mm512_broadcastss_ps(_mm_movehdup_ps(d_dmin));
-    return _mm512_fmsub_ps(sum_d, d, _mm512_mul_ps(sum_m, dmin));
-}
-
-// Two super-blocks per step fill the 16 lanes: call 2t (then 2t + 1) of the first goes to lane t, of the second to lane
-// 8 + t. An odd last super-block reaches only lanes 0 to 7.
-template <bool Q5>
-void gemv_q45_k(const uint8_t* W, const ActBlock* acts, float* y, int row0, int row1, int K) {
-    constexpr int kBytes = Q5 ? 176 : 144;
-    const int blocks = K / 256;
-    for (int r = row0; r < row1; ++r) {
-        const uint8_t* blk = W + static_cast<size_t>(r) * blocks * kBytes;
-        __m512 acc = _mm512_setzero_ps();
-        int b = 0;
-        for (; b + 1 < blocks; b += 2, blk += 2 * kBytes) {
-            prefetch<2 * kBytes>(blk);
-            const __m512 c0 = calls_q45_k<Q5>(blk, acts[b]);
-            const __m512 c1 = calls_q45_k<Q5>(blk + kBytes, acts[b + 1]);
-            acc = _mm512_add_ps(acc, _mm512_permutex2var_ps(c0, load(kEven), c1));
-            acc = _mm512_add_ps(acc, _mm512_permutex2var_ps(c0, load(kOdd), c1));
+    static inline void step(const uint8_t* blk, const ActBlock* const* acts, int b, int nc, __m512* acc) {
+        const uint8_t* q = blk + (Q5 ? 48 : 16);
+        const __m512i a0 = _mm512_loadu_si512(q), b0 = _mm512_loadu_si512(q + 64);
+        const __m512i a1 = _mm512_loadu_si512(q + kBytes), b1 = _mm512_loadu_si512(q + kBytes + 64);
+        // Call 4j + k is ints k and k + 4 of the 32-byte group j.
+        const __m512i index = _mm512_setr_epi32(0, 2, 8, 10, 16, 18, 24, 26, 1, 3, 9, 11, 17, 19, 25, 27);
+        const InLanes q0 = in_lanes(a0, b0, a1, b1, index);
+        const InLanes q1 = in_lanes(a0, b0, a1, b1, _mm512_add_epi32(index, _mm512_set1_epi32(4)));
+        __m512i even00 = low_nibbles(q0.first), even01 = low_nibbles(q1.first);
+        __m512i even10 = low_nibbles(q0.last), even11 = low_nibbles(q1.last);
+        __m512i odd00 = high_nibbles(q0.first), odd01 = high_nibbles(q1.first);
+        __m512i odd10 = high_nibbles(q0.last), odd11 = high_nibbles(q1.last);
+        if constexpr (Q5) {
+            // Bits 2j and 2j + 1 of the 32 bytes at 16 belong to group j's low and high nibbles.
+            const __m512i qh = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 16))),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + kBytes + 16)), 1);
+            const __m512i h = _mm512_setr_epi32(0, 2, 0, 2, 0, 2, 0, 2, 8, 10, 8, 10, 8, 10, 8, 10);
+            const auto part = [&](int at) {
+                return _mm512_permutexvar_epi32(_mm512_add_epi32(h, _mm512_set1_epi32(at)), qh);
+            };
+            const __m512i h00 = part(0), h10 = part(1), h01 = part(4), h11 = part(5);
+            const __m512i even = _mm512_setr_epi32(0x01010101, 0x01010101, 0x04040404, 0x04040404, 0x10101010,
+                                                   0x10101010, 0x40404040, 0x40404040, 0x01010101, 0x01010101,
+                                                   0x04040404, 0x04040404, 0x10101010, 0x10101010, 0x40404040,
+                                                   0x40404040);
+            const __m512i odd = _mm512_add_epi8(even, even);
+            even00 = add_fifth_bits(even00, h00, even);
+            even01 = add_fifth_bits(even01, h01, even);
+            even10 = add_fifth_bits(even10, h10, even);
+            even11 = add_fifth_bits(even11, h11, even);
+            odd00 = add_fifth_bits(odd00, h00, odd);
+            odd01 = add_fifth_bits(odd01, h01, odd);
+            odd10 = add_fifth_bits(odd10, h10, odd);
+            odd11 = add_fifth_bits(odd11, h11, odd);
         }
-        if (b < blocks) {
-            const __m512 c = calls_q45_k<Q5>(blk, acts[b]);
-            acc = _mm512_mask_add_ps(acc, 0x00FF, acc, _mm512_permutexvar_ps(load(kEven), c));
-            acc = _mm512_mask_add_ps(acc, 0x00FF, acc, _mm512_permutexvar_ps(load(kOdd), c));
+
+        const ScalesK4 k0 = unpack_scales_k4(blk + 4), k1 = unpack_scales_k4(blk + kBytes + 4);
+        const __m128i scales = _mm_set_epi64x(static_cast<long long>(k1.scale), static_cast<long long>(k0.scale));
+        const __m128i mins = _mm_set_epi64x(static_cast<long long>(k1.min), static_cast<long long>(k0.min));
+        const __m128i to_even = _mm_setr_epi8(0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14);
+        const __m128i to_odd = _mm_setr_epi8(1, 1, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11, 13, 13, 15, 15);
+        const __m512 scale_even = factors_k4(scales, to_even), scale_odd = factors_k4(scales, to_odd);
+        const __m512 min_even = factors_k4(mins, to_even), min_odd = factors_k4(mins, to_odd);
+        const __m512 zero_even = _mm512_mul_ps(scale_even, _mm512_set1_ps(kBiasedZeroFloat));
+        const __m512 zero_odd = _mm512_mul_ps(scale_odd, _mm512_set1_ps(kBiasedZeroFloat));
+        // A broadcast, not a cast: MSVC casts through memory, and the load would wait for the store.
+        const __m512 d_dmin = _mm512_broadcast_f32x4(_mm_cvtph_ps(_mm_setr_epi32(
+            static_cast<int>(load_u32(blk)), static_cast<int>(load_u32(blk + kBytes)), 0, 0)));
+        const __m512i blocks = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2);
+        const __m512 d = _mm512_permutexvar_ps(blocks, d_dmin);
+        const __m512 dmin = _mm512_permutexvar_ps(_mm512_add_epi32(blocks, _mm512_set1_epi32(1)), d_dmin);
+
+        const __m512i bias = _mm512_set1_epi32(kBiasedZero);
+        const __m512 none = _mm512_setzero_ps();
+        for (int c = 0; c < nc; ++c) {
+            const ActBlock& a = acts[c][b];
+            const __m512 d_even = _mm512_load_ps(a.d_k4[0]), d_odd = _mm512_load_ps(a.d_k4[1]);
+            // The value of a call per lane. A dot times its scale and a sum times its min are exact, however computed;
+            // the other operations round.
+            const auto call = [&](__m512 dots_even, __m512 dots_odd, const float* sum_even, const float* sum_odd) {
+                __m512 sum_d = _mm512_fmadd_ps(d_even, _mm512_fmsub_ps(dots_even, scale_even, zero_even), none);
+                sum_d = _mm512_fmadd_ps(d_odd, _mm512_fmsub_ps(dots_odd, scale_odd, zero_odd), sum_d);
+                __m512 sum_m = _mm512_fmadd_ps(d_even, _mm512_mul_ps(min_even, _mm512_load_ps(sum_even)), none);
+                sum_m = _mm512_fmadd_ps(d_odd, _mm512_mul_ps(min_odd, _mm512_load_ps(sum_odd)), sum_m);
+                return _mm512_fmsub_ps(sum_d, d, _mm512_mul_ps(sum_m, dmin));
+            };
+            const __m512 c0 = call(biased_dots(bias, even00, even01, a.x_k4[0][0]),
+                                   biased_dots(bias, odd00, odd01, a.x_k4[1][0]), a.sum_k4[0][0], a.sum_k4[1][0]);
+            const __m512 c1 = call(biased_dots(bias, even10, even11, a.x_k4[0][1]),
+                                   biased_dots(bias, odd10, odd11, a.x_k4[1][1]), a.sum_k4[0][1], a.sum_k4[1][1]);
+            acc[c] = _mm512_add_ps(_mm512_add_ps(acc[c], c0), c1);
         }
-        y[r] = xor_reduce(acc);
     }
-}
+};
 
 // ---- Q6_K
 
-// The 6-bit weights (0 to 63) whose low 4 bits are the low and the high nibbles of the 64 bytes at 64h. Their top 2
-// bits come from the 32 bytes at 128 + 32h: for the first 32 weights from bit 0 (low) and 4 (high) up, for the rest
-// from bit 2 and 6 up.
-struct Q6Weights {
-    __m512i low, high;
-};
+struct FormatQ6K {
+    static constexpr int kBytes = 210;
 
-inline Q6Weights weights_q6_k(const uint8_t* blk, int h) {
-    const __m512i ql = _mm512_loadu_si512(blk + 64 * h);
-    __m512i qh = _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 128 + 32 * h)));
-    qh = _mm512_srlv_epi64(qh, _mm512_setr_epi64(0, 0, 0, 0, 2, 2, 2, 2));
-    const __m512i top_low = _mm512_slli_epi16(_mm512_and_si512(qh, _mm512_set1_epi8(3)), 4);
-    const __m512i top_high = _mm512_and_si512(qh, _mm512_set1_epi8(0x30));
-    return {_mm512_or_si512(low_nibbles(ql), top_low), _mm512_or_si512(high_nibbles(ql), top_high)};
-}
-
-// The dots of 16 calls, each two neighbouring ints. x, sum8: the activations and sums for w0; those for w1 are 128
-// values on.
-inline __m512i call_dots_q6_k(__m512i w0, __m512i w1, const int8_t* x, const int32_t* sum8) {
-    const __m512i a = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w0, _mm512_loadu_si512(x));
-    const __m512i b = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w1, _mm512_loadu_si512(x + 128));
-    const __m512i sums =
-        _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_load_si256(reinterpret_cast<const __m256i*>(sum8))),
-                           _mm256_load_si256(reinterpret_cast<const __m256i*>(sum8 + 16)), 1);
-    return _mm512_sub_epi32(add_pairs(a, b), _mm512_slli_epi32(sums, 5));
-}
-
-// The values of a super-block's 16 calls, in call order, before the block's scale d.
-inline __m512 calls_q6_k(const uint8_t* blk, const ActBlock& a, const int8_t* x) {
-    const Q6Weights w0 = weights_q6_k(blk, 0), w1 = weights_q6_k(blk, 1);
-    const __m512i dots_low = call_dots_q6_k(w0.low, w1.low, x, a.sum8);
-    const __m512i dots_high = call_dots_q6_k(w0.high, w1.high, x + 64, a.sum8 + 8);
-
-    const __m128i scales = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 192));
-    const __m128i to_low = _mm_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, 8, 8, 9, 9, 10, 10, 11, 11);
-    const __m128i to_high = _mm_setr_epi8(4, 4, 5, 5, 6, 6, 7, 7, 12, 12, 13, 13, 14, 14, 15, 15);
-    const auto scaled = [](__m512i v, __m128i factors) {
-        return _mm512_cvtepi32_ps(_mm512_mullo_epi32(v, _mm512_cvtepi8_epi32(factors)));
-    };
-    const __m512 sum = _mm512_fmadd_ps(_mm512_load_ps(a.d_q6_low), scaled(dots_low, _mm_shuffle_epi8(scales, to_low)),
-                                       _mm512_setzero_ps());
-    return _mm512_fmadd_ps(_mm512_load_ps(a.d_q6_high), scaled(dots_high, _mm_shuffle_epi8(scales, to_high)), sum);
-}
-
-inline __m128 scale_q6_k(const uint8_t* blk) { return _mm_cvtph_ps(_mm_cvtsi32_si128(load_u16(blk + 208))); }
-
-// Lanes as in gemv_q45_k; a call folds into its lane with d as the multiplier.
-void gemv_q6_k(const uint8_t* W, const ActBlock* acts, const int8_t* xq, float* y, int row0, int row1, int K) {
-    constexpr int kBytes = 210;
-    const int blocks = K / 256;
-    for (int r = row0; r < row1; ++r) {
-        const uint8_t* blk = W + static_cast<size_t>(r) * blocks * kBytes;
-        __m512 acc = _mm512_setzero_ps();
-        int b = 0;
-        for (; b + 1 < blocks; b += 2, blk += 2 * kBytes) {
-            prefetch<2 * kBytes>(blk);
-            const __m512 c0 = calls_q6_k(blk, acts[b], xq + 256 * b);
-            const __m512 c1 = calls_q6_k(blk + kBytes, acts[b + 1], xq + 256 * (b + 1));
-            const __m512 d =
-                _mm512_mask_broadcastss_ps(_mm512_broadcastss_ps(scale_q6_k(blk)), 0xFF00, scale_q6_k(blk + kBytes));
-            acc = _mm512_fmadd_ps(d, _mm512_permutex2var_ps(c0, load(kEven), c1), acc);
-            acc = _mm512_fmadd_ps(d, _mm512_permutex2var_ps(c0, load(kOdd), c1), acc);
-        }
-        if (b < blocks) {
-            const __m512 c = calls_q6_k(blk, acts[b], xq + 256 * b);
-            const __m512 d = _mm512_broadcastss_ps(scale_q6_k(blk));
-            acc = _mm512_mask3_fmadd_ps(d, _mm512_permutexvar_ps(load(kEven), c), acc, 0x00FF);
-            acc = _mm512_mask3_fmadd_ps(d, _mm512_permutexvar_ps(load(kOdd), c), acc, 0x00FF);
-        }
-        y[r] = xor_reduce(acc);
+    // The scales of a step's lanes as floats; index: the byte of each lane.
+    static inline __m512 factors(__m256i bytes, __m256i index) {
+        const __m256i at = _mm256_shuffle_epi8(bytes, index);
+        // Each block's bytes came to the low half of its 128 bits.
+        return _mm512_cvtepi32_ps(
+            _mm512_cvtepi8_epi32(_mm_unpacklo_epi64(_mm256_castsi256_si128(at), _mm256_extracti128_si256(at, 1))));
     }
-}
+
+    static inline void step(const uint8_t* blk, const ActBlock* const* acts, int b, int nc, __m512* acc) {
+        // The low 4 bits. Call 8h + m is ints 2m and 2m + 1 of the 64 bytes at 64h.
+        const __m512i a0 = _mm512_loadu_si512(blk), b0 = _mm512_loadu_si512(blk + 64);
+        const __m512i a1 = _mm512_loadu_si512(blk + kBytes), b1 = _mm512_loadu_si512(blk + kBytes + 64);
+        const __m512i index = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 2, 6, 10, 14, 18, 22, 26, 30);
+        const InLanes q0 = in_lanes(a0, b0, a1, b1, index);
+        const InLanes q1 = in_lanes(a0, b0, a1, b1, _mm512_add_epi32(index, _mm512_set1_epi32(1)));
+        // The top 2 bits come from the 32 bytes at 128 + 32h: for the first 8 ints of a half from bit 0 (low nibbles)
+        // and 4 (high) up, for the rest from bit 2 and 6 up.
+        const __m512i h0 = _mm512_loadu_si512(blk + 128), h1 = _mm512_loadu_si512(blk + kBytes + 128);
+        const __m512i index_h = _mm512_setr_epi32(0, 4, 0, 4, 8, 12, 8, 12, 16, 20, 16, 20, 24, 28, 24, 28);
+        const __m512i shift = _mm512_setr_epi32(0, 0, 2, 2, 0, 0, 2, 2, 0, 0, 2, 2, 0, 0, 2, 2);
+        const auto top = [&](int at) {
+            const __m512i i = _mm512_add_epi32(index_h, _mm512_set1_epi32(at));
+            return _mm512_srlv_epi32(_mm512_permutex2var_epi32(h0, i, h1), shift);
+        };
+        const __m512i top00 = top(0), top01 = top(1), top10 = top(2), top11 = top(3);
+        const __m512i bits_4_5 = _mm512_set1_epi8(0x30);
+        const auto low = [&](__m512i q, __m512i h) {
+            return _mm512_or_si512(low_nibbles(q), _mm512_and_si512(_mm512_slli_epi16(h, 4), bits_4_5));
+        };
+        const auto high = [&](__m512i q, __m512i h) {
+            return _mm512_or_si512(high_nibbles(q), _mm512_and_si512(h, bits_4_5));
+        };
+        const __m512i low00 = low(q0.first, top00), low01 = low(q1.first, top01);
+        const __m512i low10 = low(q0.last, top10), low11 = low(q1.last, top11);
+        const __m512i high00 = high(q0.first, top00), high01 = high(q1.first, top01);
+        const __m512i high10 = high(q0.last, top10), high11 = high(q1.last, top11);
+
+        const __m256i scales =
+            _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + kBytes + 192)),
+                             _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 192)));
+        const __m256i to_low = _mm256_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 2, 3, 8,
+                                                9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1);
+        const __m256i to_high = _mm256_add_epi8(to_low, _mm256_set1_epi8(4));
+        const __m512 scale_low = factors(scales, to_low), scale_high = factors(scales, to_high);
+        const __m512 zero_low = _mm512_mul_ps(scale_low, _mm512_set1_ps(kBiasedZeroFloat));
+        const __m512 zero_high = _mm512_mul_ps(scale_high, _mm512_set1_ps(kBiasedZeroFloat));
+        const uint32_t two_d = load_u16(blk + 208) | static_cast<uint32_t>(load_u16(blk + kBytes + 208)) << 16;
+        const __m512 d_blocks =
+            _mm512_broadcast_f32x4(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(two_d))));  // as for Q4_K
+        const __m512 d =
+            _mm512_permutexvar_ps(_mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1), d_blocks);
+
+        const __m512 none = _mm512_setzero_ps();
+        for (int c = 0; c < nc; ++c) {
+            const ActBlock& a = acts[c][b];
+            const __m512 d_low = _mm512_load_ps(a.d_k6[0]), d_high = _mm512_load_ps(a.d_k6[1]);
+            const auto call = [&](__m512 dots_low, __m512 dots_high) {
+                const __m512 sum = _mm512_fmadd_ps(d_low, _mm512_fmsub_ps(dots_low, scale_low, zero_low), none);
+                return _mm512_fmadd_ps(d_high, _mm512_fmsub_ps(dots_high, scale_high, zero_high), sum);
+            };
+            const __m512 c0 = call(biased_dots(load(a.bias_k6[0][0]), low00, low01, a.x_k6[0][0]),
+                                   biased_dots(load(a.bias_k6[1][0]), high00, high01, a.x_k6[1][0]));
+            const __m512 c1 = call(biased_dots(load(a.bias_k6[0][1]), low10, low11, a.x_k6[0][1]),
+                                   biased_dots(load(a.bias_k6[1][1]), high10, high11, a.x_k6[1][1]));
+            acc[c] = _mm512_fmadd_ps(d, c1, _mm512_fmadd_ps(d, c0, acc[c]));
+        }
+    }
+};
 
 // ---- IQ4_XS
 
@@ -219,25 +293,29 @@ struct Iq4Calls {
     __m256 factors;
 };
 
-inline Iq4Calls calls_iq4_xs(const uint8_t* blk, const ActBlock& a, const float* d8) {
+// b: the super-block's number in its row.
+inline Iq4Calls calls_iq4_xs(const uint8_t* blk, const ActBlock* acts, const float* xd, int b) {
+    const int8_t* x = acts[b / 2].x_iq4 + 256 * (b % 2);
+    const int32_t* sum32 = acts[b / 2].sum32 + 8 * (b % 2);
+    const float* d8 = xd + 8 * b;
     // The table's values plus 128, as unsigned bytes.
     const __m128i values = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4Values)),
                                          _mm_set1_epi8(static_cast<char>(0x80)));
     const __m512i table = _mm512_broadcast_i32x4(values);
     // Blocks 0-3 and 4-7: a block's 32 products end up in the 4 ints of one 128-bit lane.
-    const auto dots = [&](const uint8_t* q8, const int8_t* x) {
+    const auto dots = [&](const uint8_t* q8, const int8_t* x8) {
         const __m512i q = _mm512_loadu_si512(q8);
         const __m512i low = _mm512_shuffle_epi8(table, low_nibbles(q));
         const __m512i high = _mm512_shuffle_epi8(table, high_nibbles(q));
-        return _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), low, load(x)), high, load(x + 64));
+        return _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), low, load(x8)), high, load(x8 + 64));
     };
-    const __m512i s0 = dots(blk + 8, a.x_iq4), s1 = dots(blk + 72, a.x_iq4 + 128);
+    const __m512i s0 = dots(blk + 8, x), s1 = dots(blk + 72, x + 128);
     __m512i t = _mm512_add_epi32(_mm512_unpacklo_epi32(s0, s1), _mm512_unpackhi_epi32(s0, s1));
     t = _mm512_add_epi32(t, _mm512_shuffle_epi32(t, _MM_PERM_BADC));  // lane q: totals of blocks q and q + 4, twice
     const __m512i in_order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 0, 0, 0, 0, 0, 0, 0, 0);
     const __m256i biased = _mm512_castsi512_si256(_mm512_permutexvar_epi32(in_order, t));
-    const __m256i sum32 = _mm256_load_si256(reinterpret_cast<const __m256i*>(a.sum32));
-    const __m256i sums = _mm256_sub_epi32(biased, _mm256_slli_epi32(sum32, 7));
+    const __m256i bias = _mm256_slli_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(sum32)), 7);
+    const __m256i sums = _mm256_sub_epi32(biased, bias);
 
     // 6-bit scales less 32: 4 low bits from the nibbles of bytes 4-7, 2 high bits from the 16 bits at byte 2.
     const __m256i low = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(load_u32(blk + 4))),
@@ -262,14 +340,14 @@ void gemv_iq4_xs(const uint8_t* W, const ActBlock* acts, const float* xd, float*
         int b = 0;
         for (; b + 1 < blocks; b += 2, blk += 2 * kBytes) {
             prefetch<2 * kBytes>(blk);
-            const Iq4Calls c0 = calls_iq4_xs(blk, acts[b], xd + 8 * b);
-            const Iq4Calls c1 = calls_iq4_xs(blk + kBytes, acts[b + 1], xd + 8 * (b + 1));
+            const Iq4Calls c0 = calls_iq4_xs(blk, acts, xd, b);
+            const Iq4Calls c1 = calls_iq4_xs(blk + kBytes, acts, xd, b + 1);
             const __m512i sums = _mm512_inserti64x4(_mm512_castsi256_si512(c0.sums), c1.sums, 1);
             const __m512 factors = _mm512_insertf32x8(_mm512_castps256_ps512(c0.factors), c1.factors, 1);
             acc = _mm512_fmadd_ps(factors, _mm512_cvtepi32_ps(sums), acc);
         }
         if (b < blocks) {
-            const Iq4Calls c = calls_iq4_xs(blk, acts[b], xd + 8 * b);
+            const Iq4Calls c = calls_iq4_xs(blk, acts, xd, b);
             acc = _mm512_mask3_fmadd_ps(_mm512_castps256_ps512(c.factors),
                                         _mm512_cvtepi32_ps(_mm512_castsi256_si512(c.sums)), acc, 0x00FF);
         }
@@ -285,6 +363,13 @@ inline __m512i weights_q8_0(const uint8_t* blk) {
         _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 2))),
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 34 + 2)), 1);
     return _mm512_xor_si512(w, _mm512_set1_epi8(static_cast<char>(0x80)));
+}
+
+// The sums of neighbours: a0 + a1, a2 + a3, ..., b0 + b1, ...
+inline __m512i add_pairs(__m512i a, __m512i b) {
+    const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i odd = _mm512_add_epi32(even, _mm512_set1_epi32(1));
+    return _mm512_add_epi32(_mm512_permutex2var_epi32(a, even, b), _mm512_permutex2var_epi32(a, odd, b));
 }
 
 // The sums of the 16 calls of four blocks, each two neighbouring ints.
@@ -315,9 +400,10 @@ void gemv_q8_0(const uint8_t* W, const ActBlock* acts, const int8_t* xq, const f
             prefetch<kBytes>(blk);
             const __m512 d = _mm512_castps256_ps512(factors_q8_0(blk, xd + 8 * b));
             const int8_t* x = xq + 256 * b;
-            acc0 = _mm512_fmadd_ps(_mm512_permutexvar_ps(blocks_0_3, d), call_sums_q8_0(blk, x, acts[b].sum8), acc0);
+            const int32_t* sum8 = acts[b / 2].sum8 + 32 * (b % 2);
+            acc0 = _mm512_fmadd_ps(_mm512_permutexvar_ps(blocks_0_3, d), call_sums_q8_0(blk, x, sum8), acc0);
             acc1 = _mm512_fmadd_ps(_mm512_permutexvar_ps(blocks_4_7, d),
-                                   call_sums_q8_0(blk + 4 * 34, x + 128, acts[b].sum8 + 16), acc1);
+                                   call_sums_q8_0(blk + 4 * 34, x + 128, sum8 + 16), acc1);
         }
         y[r] = xor_reduce(_mm512_add_ps(acc0, acc1));
     }
@@ -381,15 +467,22 @@ void expert_swiglu_quant(const float* gate, const float* up, int8_t* q, float* d
     }
 }
 
-void gemv(int code, const uint8_t* W, const ActBlock* acts, const int8_t* xq, const float* xd, float* y, int row0,
-          int row1, int K) {
+void gemv_cols(int code, const uint8_t* W, const ActBlock* const* acts, const int8_t* const* xq,
+               const float* const* xd, float* const* y, int nc, int row0, int row1, int K) {
     switch (code) {
-        case akd::kQtQ8_0: return gemv_q8_0(W, acts, xq, xd, y, row0, row1, K);
-        case akd::kQtQ4_K: return gemv_q45_k<false>(W, acts, y, row0, row1, K);
-        case akd::kQtQ5_K: return gemv_q45_k<true>(W, acts, y, row0, row1, K);
-        case akd::kQtQ6_K: return gemv_q6_k(W, acts, xq, y, row0, row1, K);
-        case akd::kQtIQ4_XS: return gemv_iq4_xs(W, acts, xd, y, row0, row1, K);
-        default: return;
+        case akd::kQtQ4_K: return gemv_cols_k<FormatQ45K<false>>(W, acts, y, nc, row0, row1, K);
+        case akd::kQtQ5_K: return gemv_cols_k<FormatQ45K<true>>(W, acts, y, nc, row0, row1, K);
+        case akd::kQtQ6_K: return gemv_cols_k<FormatQ6K>(W, acts, y, nc, row0, row1, K);
+        default: break;
+    }
+    // These two are stored almost as they are multiplied. The columns share the reads of a few rows.
+    constexpr int kRows = 8;
+    for (int r = row0; r < row1; r += kRows) {
+        const int end = row1 - r < kRows ? row1 : r + kRows;
+        for (int c = 0; c < nc; ++c) {
+            if (code == akd::kQtQ8_0) gemv_q8_0(W, acts[c], xq[c], xd[c], y[c], r, end, K);
+            if (code == akd::kQtIQ4_XS) gemv_iq4_xs(W, acts[c], xd[c], y[c], r, end, K);
+        }
     }
 }
 

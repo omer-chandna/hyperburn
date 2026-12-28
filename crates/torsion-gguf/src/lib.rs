@@ -11,6 +11,6 @@ pub mod testutil;
 
 pub use error::GgufError;
 pub use model::{GgufModel, ShardTensor};
-pub use reader::GgufFile;
+pub use reader::{GgufFile, SamplingDefaults};
 pub use types::{GgmlType, TensorInfo};
 pub use value::Value;

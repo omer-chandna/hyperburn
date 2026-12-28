@@ -20,7 +20,7 @@ use std::ops::ControlFlow;
 
 use torsion_sys::engine::{Engine, Snap};
 
-use crate::{GenOutput, GenRequest, Reuse, RuntimeError, generate};
+use crate::{Costs, GenOutput, GenRequest, Reuse, RuntimeError, generate_with};
 
 /// Positions in a chat prompt, each an `<|im_start|>`, whose prefix a follow-up request is likely to
 /// share:
@@ -85,6 +85,8 @@ pub struct PrefixCache {
     clock: u64,
     /// Tokens the engine's KV cache is known to hold from position 0 (it may hold more).
     kv: Vec<i32>,
+    /// What the engine's rounds cost, for the next request to start from.
+    costs: Costs,
 }
 
 /// A generation through the cache.
@@ -103,10 +105,11 @@ impl PrefixCache {
             used: vec![0; n_slots],
             clock: 0,
             kv: Vec::new(),
+            costs: Costs::default(),
         }
     }
 
-    /// Forgets everything: the engine was recreated, or something else ran on it.
+    /// Forgets every prefix: the engine was recreated, or something else ran on it.
     pub fn clear(&mut self) {
         self.slots.iter_mut().for_each(|s| *s = None);
         self.kv.clear();
@@ -232,7 +235,7 @@ impl PrefixCache {
         if self.slots.is_empty() {
             // An engine without snapshot slots (`n_snapshot_slots == 0`): nothing to restore or
             // snapshot, so no snapshot call is ever made.
-            let out = generate(e, req, on_tokens)?;
+            let out = generate_with(e, req, &mut self.costs, on_tokens)?;
             return Ok(CachedGen {
                 out,
                 cached_tokens: 0,
@@ -245,7 +248,7 @@ impl PrefixCache {
             reuse: Some(reuse.clone()),
             ..*req
         };
-        match generate(e, &planned, on_tokens) {
+        match generate_with(e, &planned, &mut self.costs, on_tokens) {
             Ok(out) => {
                 self.committed(req.prompt, &reuse);
                 Ok(CachedGen { out, cached_tokens })
