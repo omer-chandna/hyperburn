@@ -10,7 +10,10 @@
 //!   Placement and estimate use a 32768-token context. Dense weights must fit:
 //!   `dense + 768 MiB + kv(32768) <= vram`, else `DoesntFit`.
 //! - Context is the largest power of two `c` in `[32768, max_context]` with
-//!   `dense + 768 MiB + kv(c) + min(1 GiB, expert_bytes) <= vram`.
+//!   `dense + 768 MiB + kv(c) + min(1 GiB, expert_bytes) <= vram`. For
+//!   `qwen4exp`, contexts whose KV cache exceeds VRAM can tier KV blocks to
+//!   RAM (keeping pooled indexer keys + a 128 MiB minimum hot block cache in VRAM)
+//!   when available RAM holds the tiered KV blocks.
 //! - Experts fill VRAM first, then RAM, the rest goes to SSD (exclusive
 //!   tiers). Table bytes do not affect fit.
 //! - Free disk space does not affect fit: spec section 6.4 defines
@@ -32,6 +35,10 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const SCRATCH: u64 = 768 * MIB;
 const BASE_CTX: u64 = 32_768;
+/// Sparse-indexer engines (`qwen4exp`) can tier KV blocks to pinned RAM while keeping pooled
+/// indexer keys (704 B/tok) and at least 128 MiB of hot KV blocks in VRAM.
+const QWEN4_INDEXER_B_PER_TOK: u64 = 704;
+const QWEN4_MIN_KV_VRAM: u64 = 128 * MIB;
 
 /// Where a model can live, ordered from best to worst.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,7 +148,20 @@ pub fn plan_preview(m: &CatalogModel, q: &CatalogQuant, b: &Budget) -> (FitClass
         FitClass::GpuRamSsd
     };
     let headroom = w.expert_bytes.min(GIB);
-    let fits = |c: u64| fixed.saturating_add(kv(m, c)).saturating_add(headroom) <= b.vram_bytes;
+    let fits = |c: u64| {
+        if fixed.saturating_add(kv(m, c)).saturating_add(headroom) <= b.vram_bytes {
+            return true;
+        }
+        if m.engine == "qwen4exp" {
+            let vram_need = fixed
+                .saturating_add(headroom)
+                .saturating_add(c.saturating_mul(QWEN4_INDEXER_B_PER_TOK))
+                .saturating_add(QWEN4_MIN_KV_VRAM);
+            let ram_need = kv(m, c);
+            return vram_need <= b.vram_bytes && ram_need <= b.ram_bytes;
+        }
+        false
+    };
     let mut ctx = BASE_CTX;
     while ctx.saturating_mul(2) <= m.max_context && fits(ctx * 2) {
         ctx *= 2;

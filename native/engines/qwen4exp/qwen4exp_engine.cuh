@@ -74,6 +74,10 @@ struct Bufs {
     float* mtp_next;  // [kDH], the draft layer's own, for the next draft of a chain
     float* idx_scores;  // [kIdxBatch][max_seq / kIdxPool]
     int* idx_sel;       // [kIdxBatch][kIdxTopBlocks]
+    int* kv_write_slots;  // tiered KV: [n_attn_layers][kv_write_cap]
+    int* kv_tail_slots;   // tiered KV: [kIdxBatch]
+    uint8_t* kv_stage;    // tiered KV: [kKvStageBlocks * block_bytes] staging for batched scatter/gather
+    int* kv_miss_slots;   // tiered KV: [kKvStageBlocks] destination slots for k_kv_scatter
     float* logits;
     unsigned long long* best;
     int* arg;
@@ -217,6 +221,105 @@ struct Due {
     int h = 0;  // of these only the last matters: its residual, still in b.R, belongs in b.mtp_h
 };
 
+// O(1) LRU block cache for one attention layer when RAM-tiered KV is active (design §4.8).
+// Logical blocks 0..kKvDenseBlocks-1 are permanently pinned in VRAM slots 0..kKvDenseBlocks-1.
+// Logical blocks >= kKvDenseBlocks live in pinned RAM (`host`) and are cached in VRAM dynamic slots
+// `kKvDenseBlocks .. n_slots - 1`.
+struct KvTierCache {
+    uint8_t* vram = nullptr;
+    uint8_t* host = nullptr;  // pinned RAM for logical blocks [kKvDenseBlocks, n_blocks)
+    int n_blocks = 0;
+    int n_slots = 0;
+    int n_dyn = 0;
+    size_t block_bytes = 0;
+    int attn_idx = -1;  // 0..n_attn-1
+    std::vector<int32_t> blk_slot;
+    std::vector<int32_t> slot_blk;
+    std::vector<uint64_t> slot_epoch;
+    std::vector<int32_t> prev;
+    std::vector<int32_t> next;
+    int head = -1;
+    int tail = -1;
+    uint64_t epoch = 0;
+
+    void init(uint8_t* v, uint8_t* h, int blocks, int slots, size_t blk_b, int aidx) {
+        vram = v;
+        host = h;
+        n_blocks = blocks;
+        n_slots = slots;
+        n_dyn = slots - kKvDenseBlocks;
+        block_bytes = blk_b;
+        attn_idx = aidx;
+        blk_slot.resize(n_blocks);
+        slot_blk.resize(n_dyn);
+        slot_epoch.resize(n_dyn);
+        prev.resize(n_dyn);
+        next.resize(n_dyn);
+        reset();
+    }
+
+    void reset() {
+        for (int b = 0; b < n_blocks; ++b) blk_slot[b] = b < kKvDenseBlocks ? b : -1;
+        for (int d = 0; d < n_dyn; ++d) {
+            slot_blk[d] = -1;
+            slot_epoch[d] = 0;
+            prev[d] = d - 1;
+            next[d] = d + 1 < n_dyn ? d + 1 : -1;
+        }
+        head = n_dyn > 0 ? 0 : -1;
+        tail = n_dyn > 0 ? n_dyn - 1 : -1;
+        epoch = 0;
+    }
+
+    void touch(int d) {
+        if (d == head) return;
+        const int p = prev[d], n = next[d];
+        if (p >= 0) next[p] = n;
+        if (n >= 0) prev[n] = p;
+        else tail = p;
+        prev[d] = -1;
+        next[d] = head;
+        if (head >= 0) prev[head] = d;
+        head = d;
+        if (tail < 0) tail = d;
+    }
+
+    // Ensures logical block `blk` is resident in VRAM and pinned for the current `epoch`.
+    // Sets `*missed = true` if the block was not already in VRAM (caller must H2D-load if needed).
+    // Returns its VRAM slot index, or < 0 if every dynamic slot is already pinned for `epoch`.
+    int pin_block(int blk, bool* missed) {
+        *missed = false;
+        if (blk < kKvDenseBlocks) return blk;
+        const int cur = blk_slot[blk];
+        if (cur >= 0) {
+            const int d = cur - kKvDenseBlocks;
+            slot_epoch[d] = epoch;
+            touch(d);
+            return cur;
+        }
+        // Evict the least-recently-used dynamic slot not pinned in this epoch.
+        int victim = tail;
+        while (victim >= 0 && slot_epoch[victim] == epoch) victim = prev[victim];
+        if (victim < 0) return -1;
+        const int old = slot_blk[victim];
+        if (old >= 0) blk_slot[old] = -1;
+        const int slot = kKvDenseBlocks + victim;
+        slot_blk[victim] = blk;
+        blk_slot[blk] = slot;
+        slot_epoch[victim] = epoch;
+        touch(victim);
+        *missed = true;
+        return slot;
+    }
+
+    void release() {
+        if (host) {
+            cudaFreeHost(host);
+            host = nullptr;
+        }
+    }
+};
+
 struct Q4Engine {
     Model m;
     torsion_host_io io{};
@@ -231,6 +334,10 @@ struct Q4Engine {
     int pf_split = 0;
     int gemv_nc = 0;
     int kv_mode = kKvFp16;
+    int kv_vram_mib = 0;
+    bool kv_tiered = false;
+    int kv_n_slots = 0;
+    int kv_write_cap = 0;  // per attention layer write-slot table capacity
     int lfu_age = kLfuAgeDefault;
     std::vector<int32_t> tunables;       // as set last
     uint64_t vram = 0;
@@ -247,6 +354,18 @@ struct Q4Engine {
     std::vector<std::pair<size_t, size_t>> ple_repeats;  // rows of h_ple_raw to fill from an earlier one: (to, from)
     int* h_ids = nullptr;                // pinned [tc][8]
     const uint8_t** h_pair_ptrs = nullptr;  // pinned [kMaxGroups][kMaxPairs], a layer's groups
+    // RAM-tiered KV cache host state (non-null only when kv_tiered).
+    std::vector<KvTierCache> kv_tier;    // indexed by layer (non-empty for attention layers)
+    int* h_idx_sel = nullptr;            // pinned [kIdxBatch * kIdxTopBlocks]
+    int* h_sel_slots = nullptr;          // pinned [kIdxBatch * kIdxTopBlocks]
+    int* h_tail_slots = nullptr;         // pinned [kIdxBatch]
+    int* h_write_slots = nullptr;        // pinned [n_attn * kv_write_cap]
+    uint8_t* h_kv_stage = nullptr;       // pinned [kKvStageBlocks * block_bytes]
+    int* h_miss_slots = nullptr;         // pinned [kKvStageBlocks]
+    std::vector<uint64_t> kv_seen_mark;           // scratch [n_blocks] for unique-block sub-batching
+    std::vector<int> kv_col_blks;                 // scratch for unique dynamic blocks in one column
+    std::vector<std::pair<int, int>> kv_misses;   // scratch (blk, slot) pairs to H2D-load in one sub-batch
+    uint64_t kv_seen_gen = 0;
     int draft_vocab = 0;                 // rows of the output matrix that drafts are taken from
     ExpertManager ex;
     Hybrid hy;

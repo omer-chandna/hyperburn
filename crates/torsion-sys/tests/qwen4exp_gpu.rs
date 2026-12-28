@@ -4830,3 +4830,258 @@ fn qwen4exp_kv_modes_are_chunk_round_and_restore_invariant() {
         println!("kv_mode={name} sparse (2100 tok) OK (sha={wide_sha})");
     }
 }
+
+/// Task 12: RAM-tiered KV cache must match untiered KV bit for bit at 8K and 30K over 512 tokens
+/// (including speculative rounds and snapshot restores across mod-4 boundaries), even with the
+/// smallest legal VRAM KV cache (1026 slots/layer = 89 MiB for fp16, 45 MiB for kv8, 36 MiB for k8v4).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_kv_tiered_equals_untiered_bitwise_at_8k_and_30k() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let base_prompt: Vec<i32> = rf.tasks[0].prompt_tokens.clone();
+
+    // 1. Validation: kv_vram_mib below the exact binary MiB minimum (89 MiB for fp16) fails with
+    //    Status::Invalid, and kv_vram_mib is create-only (set_tunables returns Status::Unsupported).
+    {
+        let pl = planned_placement(&desc, 8192, &[], Some(2 << 30));
+        let err = try_create(&desc, 8192, &[("kv_vram_mib", 88)], &pl)
+            .map(drop)
+            .expect_err("kv_vram_mib=88 must fail");
+        assert_eq!(err.status, Status::Invalid, "{err}");
+
+        let mut eng = create_with_placement(&desc, 8192, &[("kv_vram_mib", 89)], &pl);
+        let t_other = tunables(&desc, &[("kv_vram_mib", 128)]);
+        let err = eng
+            .set_tunables(&t_other)
+            .expect_err("kv_vram_mib must be create-only");
+        assert_eq!(err.status, Status::Unsupported, "{err}");
+    }
+
+    // Helper: run a prompt prefill (with a mod-4 non-aligned snapshot), 512 tokens of continuation
+    // (prefill tail + speculative MTP rounds + plain forwards + snapshot restore + verify), and
+    // return (final_prefill_sha, generated_tokens, restored_sha).
+    let run_seq = |max_seq: usize,
+                   prompt: &[i32],
+                   cont_toks: &[i32],
+                   snap_pos: usize,
+                   overrides: &[(&str, i32)]| {
+        let pl = planned_placement(&desc, max_seq, overrides, Some(4 << 30));
+        let mut eng = create_with_placement(&desc, max_seq, overrides, &pl);
+        let snap = [Snap {
+            pos: snap_pos,
+            slot: 0,
+        }];
+        let p = eng.prefill(prompt, 0, &snap, true).expect("prefill");
+        let pf_sha = sha_logits(p.logits.as_ref().unwrap());
+        // Feed 480 continuation tokens in chunks (crossing block boundaries) + 32 speculative decode
+        // tokens = 512 tokens past the prompt.
+        let p2 = eng
+            .prefill(&[prompt, cont_toks].concat(), prompt.len(), &[], true)
+            .expect("cont prefill");
+        let cont_sha = sha_logits(p2.logits.as_ref().unwrap());
+        let mut toks = Vec::with_capacity(32);
+        let mut g = p2.first;
+        toks.push(g);
+        while toks.len() < 32 {
+            let rem = 32 - toks.len();
+            let out = eng
+                .round(&RoundIn {
+                    g,
+                    kind: RoundKind::Mtp,
+                    k: 0,
+                    k_mtp: rem.min(3),
+                    lookup: Vec::new(),
+                })
+                .expect("round");
+            let mut n = 1;
+            while n <= out.k && out.draft[n] == out.target[n - 1] {
+                n += 1;
+            }
+            eng.commit(n).expect("commit");
+            let take = n.min(32 - toks.len());
+            toks.extend_from_slice(&out.target[..take]);
+            g = out.target[n - 1];
+        }
+        // Restore to snap_pos (non-mod-4!) and re-prefill the tail to verify partial-block reload.
+        eng.restore(0).expect("restore");
+        let pr = eng
+            .prefill(prompt, snap_pos, &[], true)
+            .expect("restore prefill");
+        let rest_sha = sha_logits(pr.logits.as_ref().unwrap());
+        assert_eq!(
+            rest_sha, pf_sha,
+            "restore != fresh (overrides={overrides:?})"
+        );
+        assert_eq!(pr.first, p.first);
+        (pf_sha, cont_sha, toks)
+    };
+
+    // 2. fp16 at 8K and 30K: untiered (kv_vram_mib=0) vs smallest legal tiered cache (kv_vram_mib=89).
+    for (ctx, prompt_len, snap_pos) in [
+        (10240usize, 8192usize, 6001usize),
+        (32768usize, 30720usize, 28003usize),
+    ] {
+        let prompt: Vec<i32> = base_prompt
+            .iter()
+            .copied()
+            .cycle()
+            .take(prompt_len)
+            .collect();
+        let cont: Vec<i32> = base_prompt
+            .iter()
+            .copied()
+            .cycle()
+            .skip(17)
+            .take(480)
+            .collect();
+        let untiered = run_seq(ctx, &prompt, &cont, snap_pos, &[("kv_vram_mib", 0)]);
+        let tiered = run_seq(ctx, &prompt, &cont, snap_pos, &[("kv_vram_mib", 89)]);
+        assert_eq!(
+            tiered.0, untiered.0,
+            "fp16 tiered prefill logits differ at prompt_len={prompt_len}"
+        );
+        assert_eq!(
+            tiered.1, untiered.1,
+            "fp16 tiered 480-tok continuation logits differ at prompt_len={prompt_len}"
+        );
+        assert_eq!(
+            tiered.2, untiered.2,
+            "fp16 tiered 32-tok speculative decode differs at prompt_len={prompt_len}"
+        );
+        println!(
+            "fp16 tiered == untiered bitwise at {prompt_len} + 512 tok OK (pf={} cont={})",
+            tiered.0, tiered.1
+        );
+    }
+
+    // 3. kv8 (min 45 MiB) and k8v4 (min 36 MiB) tiered == untiered bitwise at 5K + 128 tok.
+    let prompt_5k: Vec<i32> = base_prompt.iter().copied().cycle().take(5120).collect();
+    let cont_96: Vec<i32> = base_prompt
+        .iter()
+        .copied()
+        .cycle()
+        .skip(31)
+        .take(96)
+        .collect();
+    for (mode, min_mib, name) in [(1, 45, "kv8"), (2, 36, "k8v4")] {
+        let untiered = run_seq(
+            6144,
+            &prompt_5k,
+            &cont_96,
+            4002,
+            &[("kv_mode", mode), ("kv_vram_mib", 0)],
+        );
+        let tiered = run_seq(
+            6144,
+            &prompt_5k,
+            &cont_96,
+            4002,
+            &[("kv_mode", mode), ("kv_vram_mib", min_mib)],
+        );
+        assert_eq!(tiered, untiered, "{name} tiered != untiered");
+        println!("{name} tiered (min {min_mib} MiB) == untiered bitwise OK");
+    }
+}
+
+/// Task 12: measure decode speed at 32K vs 256K with RAM-tiered fp16 KV cache.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and TORSION_QWEN4_GGUF"]
+fn qwen4exp_kv_tiered_32k_vs_256k_speed() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let rf = load_reference_file();
+    let base_prompt: Vec<i32> = rf.tasks[0].prompt_tokens.clone();
+
+    for (ctx, prompt_len) in [(32768usize, 32000usize), (262144usize, 260000usize)] {
+        let prompt: Vec<i32> = base_prompt
+            .iter()
+            .copied()
+            .cycle()
+            .take(prompt_len)
+            .collect();
+        let files = shard_paths();
+        let model = torsion_gguf::GgufModel::open(&files[0]).expect("open GGUF model");
+        let layout = torsion_plan::ModelLayout::from_gguf(&model)
+            .expect("layout")
+            .expect("qwen4exp has MoE experts");
+        let mut pl = Placement::new(files);
+        pl.n_moe_layers = layout.n_moe_layers as usize;
+        pl.n_experts = layout.n_experts as usize;
+        let engine_vram = desc
+            .vram_bytes_with(&pl.files[0], ctx, &tunables(&desc, &[]), Some(&pl))
+            .expect("vram_bytes_with");
+        let hw = torsion_hw::detect();
+        let mut req = torsion_plan::PlanRequest::new(ctx as u32);
+        req.snapshot_slots = snapshot_slots(&desc, &[]) as u32;
+        let plan = torsion_plan::plan(&hw, &layout, engine_vram, &req).expect("plan");
+        assert_eq!(plan.ctx as usize, ctx, "expected full ctx {ctx}: {plan:?}");
+        pl.vram_expert_bytes = plan.vram_expert_bytes;
+        pl.ram_expert_bytes = plan.ram_expert_bytes;
+        pl.ram_pageable_bytes = plan.ram_pageable_bytes;
+        pl.expert_tier = plan.expert_tier;
+        let kv_vram_mib = plan.kv_vram_mib as i32;
+        println!(
+            "plan ctx={ctx}: kv_vram={}MiB kv_ram={}MiB exp_vram={}MiB exp_ram={}MiB",
+            plan.kv_vram_bytes >> 20,
+            plan.kv_ram_bytes >> 20,
+            plan.vram_expert_bytes >> 20,
+            (plan.ram_expert_bytes + plan.ram_pageable_bytes) >> 20,
+        );
+        let mut eng = create_with_placement(&desc, ctx, &[("kv_vram_mib", kv_vram_mib)], &pl);
+        let t_pf0 = Instant::now();
+        let p = eng.prefill(&prompt, 0, &[], false).expect("prefill");
+        let pf_s = t_pf0.elapsed().as_secs_f64();
+        let mut g = p.first;
+        // Warmup 4 tokens, then time 64 plain decode tokens + 64 MTP speculative tokens.
+        let mut pos = prompt.len();
+        for _ in 0..4 {
+            g = eng.forward(&[g], pos).expect("warm")[0];
+            pos += 1;
+        }
+        let t0 = Instant::now();
+        for _ in 0..64 {
+            g = eng.forward(&[g], pos).expect("decode")[0];
+            pos += 1;
+        }
+        let plain_tps = 64.0 / t0.elapsed().as_secs_f64();
+
+        // Speculative decode (MTP k=3) for 64 tokens.
+        let t1 = Instant::now();
+        let mut got = 0usize;
+        while got < 64 {
+            let out = eng
+                .round(&RoundIn {
+                    g,
+                    kind: RoundKind::Mtp,
+                    k: 0,
+                    k_mtp: (64 - got).min(3),
+                    lookup: Vec::new(),
+                })
+                .expect("round");
+            let mut n = 1;
+            while n <= out.k && out.draft[n] == out.target[n - 1] {
+                n += 1;
+            }
+            eng.commit(n).expect("commit");
+            g = out.target[n - 1];
+            got += n;
+        }
+        let spec_tps = got as f64 / t1.elapsed().as_secs_f64();
+        let st = eng.expert_stats().expect("expert_stats");
+        println!(
+            "ctx={ctx} prompt={prompt_len} kv_vram_mib={kv_vram_mib} vram={}MiB pf={:.1}s ({:.1} tok/s) plain={:.2} tok/s spec={:.2} tok/s hits=[vram:{},ram:{},file:{}]",
+            eng.info().vram_bytes >> 20,
+            pf_s,
+            prompt_len as f64 / pf_s,
+            plain_tps,
+            spec_tps,
+            st.hits[0],
+            st.hits[1],
+            st.hits[2],
+        );
+    }
+}

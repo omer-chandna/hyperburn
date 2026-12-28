@@ -292,8 +292,22 @@ fn try_create_mode(
     base.ram_expert_bytes = plan.ram_expert_bytes;
     base.ram_pageable_bytes = plan.ram_pageable_bytes;
     base.expert_tier = plan.expert_tier;
+    let t_final = if plan.kv_vram_mib > 0 {
+        tunables(
+            desc,
+            &[
+                ("kv_mode", mode),
+                ("pf_cols", pf_cols),
+                ("pf_block", pf_block),
+                ("snapshot_slots", snapshot_slots),
+                ("kv_vram_mib", plan.kv_vram_mib as i32),
+            ],
+        )
+    } else {
+        t
+    };
     let io = Arc::new(ShardIo::open(&base.files).expect("open shards"));
-    match desc.create_with(&base.files[0], max_seq, &t, Some(&base), Some(io)) {
+    match desc.create_with(&base.files[0], max_seq, &t_final, Some(&base), Some(io)) {
         Ok(eng) => Some(eng),
         Err(e) => {
             println!(

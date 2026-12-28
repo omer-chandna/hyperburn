@@ -60,6 +60,7 @@ fn q4_layout() -> ModelLayout {
         expert_bytes,
         table_bytes: 11_869_892_608,
         kv_bytes_per_token: 25_600,
+        kv_indexer_bytes_per_token: 0,
         // token_embd (Q5_K, 248,320 x 1,408 B) + 16 x 2,301,952 B of staging + 64 MiB.
         host_pinned_bytes: 349_634_560 + 16 * 2_301_952 + 64 * MIB,
     }
@@ -85,6 +86,7 @@ fn req(ctx: u32) -> PlanRequest {
         snapshot_slots: 0,
         expert_uses: None,
         kv_bytes_per_token: None,
+        kv_vram_mib: None,
     }
 }
 
@@ -525,6 +527,7 @@ fn layout_from_gguf_counts_the_draft_layer() {
             l.kv_bytes_per_token,
             (1 + extra) * (2 * (32 + 32) * 2 + (32 * 2) / 4)
         );
+        assert_eq!(l.kv_indexer_bytes_per_token, (1 + extra) * (32 * 2) / 4);
         // Pinned besides the RAM tier: token_embd, 16 staging slots of one expert, the host buffers.
         assert_eq!(
             l.host_pinned_bytes,
@@ -646,4 +649,75 @@ fn does_not_fit_reports_the_smallest_context_tried() {
     assert_eq!(ctx, 32768);
     assert_eq!(engine_vram, 4 * GB + 32_768 * kv);
     assert_eq!(needed_vram, engine_vram + 256 * MIB + l.expert_bytes[39]);
+}
+
+/// On the author's 8 GB VRAM / 32 GB RAM machine, 256K fp16 does not fit in VRAM alone, so the
+/// planner tiers the KV cache to pinned RAM, takes its bytes off the experts' RAM tier, and keeps
+/// the full 256K context.
+#[test]
+fn author_machine_plans_256k_with_kv_in_ram() {
+    let mut l = q4_layout();
+    l.kv_bytes_per_token = 23_232;
+    l.kv_indexer_bytes_per_token = 704;
+    let fixed_vram = 3_370 * MIB;
+    let engine_at_256k = fixed_vram + 262_144 * l.kv_bytes_per_token;
+    let h = author_hw(20_300_000_000);
+    let p = plan(&h, &l, engine_at_256k, &req(262_144)).expect("256K fits with RAM-tiered KV");
+    assert_eq!(p.ctx, 262_144);
+    assert!(p.kv_vram_mib > 0, "expected kv_vram_mib > 0: {p:?}");
+    let expected_kv_ram = (262_144 - torsion_plan::KV_TIER_DENSE_TOKENS) * (23_232 - 704);
+    assert_eq!(p.kv_ram_bytes, expected_kv_ram);
+    assert_eq!(
+        p.kv_vram_bytes,
+        (u64::from(p.kv_vram_mib) << 20) + 262_144 * 704
+    );
+    assert!(p.vram_expert_bytes >= l.expert_bytes[39]);
+    // KV RAM came out of both the pinned cap and the experts' RAM tier.
+    let pin_cap = pinned_ram_cap(&h) - l.host_pinned_bytes - p.kv_ram_bytes;
+    let expert_budget =
+        20_300_000_000 - 2 * GB - l.host_pinned_bytes - p.kv_ram_bytes - HOST_RUNTIME_BYTES;
+    assert_split(&p, &l, pin_cap, expert_budget);
+    assert!(
+        p.notes.iter().any(|n| n.contains("KV cache tiered to RAM")),
+        "{:?}",
+        p.notes
+    );
+
+    // With only 6 GB free RAM, 256K KV (~5.46 GiB) + margin + engine does not fit, so ctx drops.
+    let low_ram = author_hw(6 * GB);
+    let p_low = plan(&low_ram, &l, engine_at_256k, &req(262_144)).expect("falls back");
+    assert!(
+        p_low.ctx < 262_144,
+        "expected fallback ctx < 256K: {p_low:?}"
+    );
+}
+
+#[test]
+fn explicit_kv_vram_mib_forces_tiering_and_deducts_ram() {
+    let mut l = q4_layout();
+    l.kv_bytes_per_token = 23_232;
+    l.kv_indexer_bytes_per_token = 704;
+    let fixed_vram = 3_370 * MIB;
+    let engine_at_32k = fixed_vram + 32_768 * l.kv_bytes_per_token;
+    let h = author_hw(20_300_000_000);
+
+    // Without explicit kv_vram_mib, 32K fits untiered in VRAM.
+    let untiered = plan(&h, &l, engine_at_32k, &req(32_768)).expect("32K untiered");
+    assert_eq!(untiered.kv_vram_mib, 0);
+    assert_eq!(untiered.kv_ram_bytes, 0);
+
+    // With explicit kv_vram_mib = 256 (< full ~704 MiB), planner budgets 256 MiB in VRAM,
+    // frees ~443 MiB for the expert VRAM cache, and deducts kv_ram_bytes from RAM and pin_cap.
+    let mut r = req(32_768);
+    r.kv_vram_mib = Some(256);
+    let tiered = plan(&h, &l, engine_at_32k, &r).expect("32K explicit tiered");
+    assert_eq!(tiered.ctx, 32_768);
+    assert_eq!(tiered.kv_vram_mib, 256);
+    let expected_kv_ram = (32_768 - torsion_plan::KV_TIER_DENSE_TOKENS) * (23_232 - 704);
+    assert_eq!(tiered.kv_ram_bytes, expected_kv_ram);
+    assert!(tiered.vram_expert_bytes > untiered.vram_expert_bytes);
+    let pin_cap = pinned_ram_cap(&h) - l.host_pinned_bytes - tiered.kv_ram_bytes;
+    let expert_budget =
+        20_300_000_000 - 2 * GB - l.host_pinned_bytes - tiered.kv_ram_bytes - HOST_RUNTIME_BYTES;
+    assert_split(&tiered, &l, pin_cap, expert_budget);
 }

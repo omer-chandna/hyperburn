@@ -57,6 +57,14 @@ pub const SNAPSHOT_SLOT_BYTES: u64 = 64 << 20;
 /// File-tier staging buffers an engine pins, one expert each (qwen4exp's `kFileStage`).
 pub const FILE_STAGE_SLOTS: u64 = 16;
 
+/// Minimum VRAM KV block slots per attention layer when KV tiering is active:
+/// 513 dense prefix blocks (tokens 0..2051) + 513 dynamic sparse slots (512 selected + 1 tail).
+pub const KV_TIER_MIN_BLOCKS: u64 = 1026;
+/// Number of initial tokens that attend densely and stay pinned in VRAM when KV tiering is active.
+pub const KV_TIER_DENSE_TOKENS: u64 = 513 * 4;
+/// Target VRAM budget for hot KV blocks when tiering is active (512 MiB; ~5,680 blocks/layer in fp16).
+pub const KV_TIER_TARGET_VRAM: u64 = 512 << 20;
+
 /// The most pinned host memory the planner gives an engine by default, from the OS and its
 /// physical RAM. Pinned memory cannot be paged out, so it is never all of RAM:
 /// - Windows: 45% of physical RAM. The WDDM driver refuses CUDA pinned allocations past about half
@@ -87,8 +95,11 @@ pub struct ModelLayout {
     pub expert_bytes: Vec<u64>,
     /// `token_embd` and the n-gram table, which stay in the files.
     pub table_bytes: u64,
-    /// KV cache bytes (fp16) per token, indexer rows included.
+    /// KV cache bytes (fp16) per token, pooled indexer rows included.
     pub kv_bytes_per_token: u64,
+    /// Pooled indexer key bytes per token (always kept in VRAM; 0 for models without a sparse
+    /// indexer). Non-zero enables RAM-tiered KV caching when full KV exceeds VRAM.
+    pub kv_indexer_bytes_per_token: u64,
     /// Pinned host memory the engine needs besides the RAM tier: `token_embd` (kept in pinned RAM),
     /// [`FILE_STAGE_SLOTS`] staging buffers of the largest expert, and [`HOST_BUFFER_BYTES`].
     pub host_pinned_bytes: u64,
@@ -226,6 +237,7 @@ impl ModelLayout {
         }
 
         let mut kv = 0u64;
+        let mut kv_indexer = 0u64;
         if attn_layers > 0 {
             let need = |s: &str| {
                 meta(s).ok_or_else(|| bad(format!("{arch}.{s} is missing, needed for the KV size")))
@@ -245,7 +257,8 @@ impl ModelLayout {
                 .and_then(|v| v.as_array())
                 .and_then(|a| a.iter().filter_map(|x| x.as_u64()).find(|&r| r > 0))
                 .unwrap_or(4);
-            kv += indexer_layers * (len * 2).div_ceil(ratio);
+            kv_indexer = indexer_layers * (len * 2).div_ceil(ratio);
+            kv += kv_indexer;
         }
         let largest_expert = expert_bytes.iter().max().copied().unwrap_or(0) / n_experts;
         Ok(Some(Self {
@@ -256,6 +269,7 @@ impl ModelLayout {
             expert_bytes,
             table_bytes: table,
             kv_bytes_per_token: kv,
+            kv_indexer_bytes_per_token: kv_indexer,
             host_pinned_bytes: token_embd + FILE_STAGE_SLOTS * largest_expert + HOST_BUFFER_BYTES,
         }))
     }
@@ -294,6 +308,10 @@ pub struct PlanRequest {
     /// Override for KV bytes per token when using compressed KV modes (`kv8`, `k8v4`).
     /// `None` uses `layout.kv_bytes_per_token` (fp16).
     pub kv_bytes_per_token: Option<u64>,
+    /// Explicit caller override for the RAM-tiered KV block cache budget in VRAM (MiB).
+    /// When `Some(mib)` with `mib > 0` and smaller than the full KV cache, tiering is budgeted
+    /// at `mib` MiB and the tiered RAM KV cache is deducted from RAM and pinned-memory caps.
+    pub kv_vram_mib: Option<u32>,
 }
 
 impl PlanRequest {
@@ -306,6 +324,7 @@ impl PlanRequest {
             snapshot_slots: 0,
             expert_uses: None,
             kv_bytes_per_token: None,
+            kv_vram_mib: None,
         }
     }
 }
@@ -318,6 +337,12 @@ pub struct Plan {
     pub ram_expert_bytes: u64,
     /// Ordinary (pageable) RAM for the rest of them.
     pub ram_pageable_bytes: u64,
+    /// KV cache bytes kept in VRAM (pooled indexer keys + VRAM KV block cache).
+    pub kv_vram_bytes: u64,
+    /// KV cache bytes kept in pinned RAM (0 when all KV fits in VRAM).
+    pub kv_ram_bytes: u64,
+    /// `kv_vram_mib` tunable value for the engine (0 = untiered, all KV in VRAM).
+    pub kv_vram_mib: u32,
     /// `[n_moe_layers * n_experts]` starting tiers (`TIER_*`).
     pub expert_tier: Vec<u8>,
     /// The context to create the engine with (may be below the request).
@@ -365,13 +390,24 @@ impl fmt::Display for Plan {
         let n = |t| self.expert_tier.iter().filter(|x| **x == t).count();
         write!(
             f,
-            "context {}, VRAM expert cache {} MiB, RAM tier {} MiB ({} MiB pinned, {} MiB ordinary memory), \
-             {} experts in VRAM, {} in RAM, {} in files",
+            "context {}, VRAM expert cache {} MiB, RAM tier {} MiB ({} MiB pinned, {} MiB ordinary memory)",
             self.ctx,
             self.vram_expert_bytes >> 20,
             self.ram_bytes() >> 20,
             self.ram_expert_bytes >> 20,
             self.ram_pageable_bytes >> 20,
+        )?;
+        if self.kv_ram_bytes > 0 {
+            write!(
+                f,
+                ", KV {} MiB VRAM + {} MiB pinned RAM",
+                self.kv_vram_bytes >> 20,
+                self.kv_ram_bytes >> 20,
+            )?;
+        }
+        write!(
+            f,
+            ", {} experts in VRAM, {} in RAM, {} in files",
             n(TIER_VRAM),
             n(TIER_RAM),
             n(TIER_FILE)
@@ -422,12 +458,20 @@ pub fn plan(
     }
     let min_cache = layout.largest_cached_layer();
     let kv_per_tok = req.kv_bytes_per_token.unwrap_or(layout.kv_bytes_per_token);
+    let idx_per_tok = layout.kv_indexer_bytes_per_token.min(kv_per_tok);
+    let kv_blocks_per_tok = kv_per_tok.saturating_sub(idx_per_tok);
     let engine_at = |ctx: u32| engine_vram.saturating_sub(u64::from(req.ctx - ctx) * kv_per_tok);
     let needed_at = |ctx: u32| {
         engine_at(ctx)
             .saturating_add(req.vram_reserve)
             .saturating_add(min_cache)
     };
+
+    // Pinned host memory the engine takes besides experts and tiered KV.
+    let base_pinned =
+        layout.host_pinned_bytes + u64::from(req.snapshot_slots) * SNAPSHOT_SLOT_BYTES;
+    let available_ram = hw.ram.available_bytes;
+    let pin_cap_total = pinned_ram_cap(hw);
 
     // Candidates: the request, then the powers of two below it down to MIN_CTX.
     let mut candidates = vec![req.ctx];
@@ -440,34 +484,137 @@ pub fn plan(
         candidates.push(c);
         c /= 2;
     }
-    let ctx = candidates
-        .iter()
-        .copied()
-        .find(|c| needed_at(*c) <= avail_vram)
-        .ok_or_else(|| {
-            // Report the smallest context tried: the floor, if the ladder went down to it.
-            let last = *candidates.last().expect("the request is a candidate");
-            PlanError::DoesNotFit {
-                needed_vram: needed_at(last),
-                available_vram: avail_vram,
-                ctx: last,
-                engine_vram: engine_at(last),
-                reserve: req.vram_reserve,
-                min_cache,
+
+    // For each candidate context, first try all KV in VRAM; if that does not fit and the model has
+    // a sparse indexer, try RAM-tiered KV (design §4.8): pooled indexer keys + hot block cache stay
+    // in VRAM, while blocks beyond the dense prefix live in pinned RAM.
+    struct Choice {
+        ctx: u32,
+        engine_vram_used: u64,
+        kv_vram_bytes: u64,
+        kv_ram_bytes: u64,
+        kv_vram_mib: u32,
+    }
+    let explicit_kv_mib = req.kv_vram_mib.filter(|&m| m > 0);
+    let pick = candidates.iter().copied().find_map(|c| {
+        let eng_c = engine_at(c);
+        let full_kv_blocks = u64::from(c).saturating_mul(kv_blocks_per_tok);
+        let can_tier =
+            idx_per_tok > 0 && kv_blocks_per_tok > 0 && u64::from(c) > KV_TIER_DENSE_TOKENS;
+        let force_tier =
+            can_tier && explicit_kv_mib.is_some_and(|m| (u64::from(m) << 20) < full_kv_blocks);
+        if !force_tier && needed_at(c) <= avail_vram {
+            return Some(Choice {
+                ctx: c,
+                engine_vram_used: eng_c,
+                kv_vram_bytes: u64::from(c).saturating_mul(kv_per_tok),
+                kv_ram_bytes: 0,
+                kv_vram_mib: 0,
+            });
+        }
+        if !can_tier {
+            return None;
+        }
+        let min_kv_vram = KV_TIER_MIN_BLOCKS
+            .saturating_mul(4)
+            .saturating_mul(kv_blocks_per_tok);
+        let min_kv_mib = min_kv_vram.div_ceil(1 << 20);
+        let min_kv_aligned = min_kv_mib << 20;
+        if min_kv_aligned >= full_kv_blocks {
+            return None;
+        }
+        let base_no_kv_blocks = eng_c.saturating_sub(full_kv_blocks).saturating_add(5 << 20);
+        let kv_mib = if let Some(m) = explicit_kv_mib {
+            let m64 = u64::from(m);
+            if m64 < min_kv_mib {
+                return None;
             }
-        })?;
+            m64
+        } else {
+            let min_total_vram = base_no_kv_blocks
+                .saturating_add(min_kv_aligned)
+                .saturating_add(req.vram_reserve)
+                .saturating_add(min_cache);
+            if min_total_vram > avail_vram {
+                return None;
+            }
+            let spare_vram = avail_vram
+                .saturating_sub(base_no_kv_blocks)
+                .saturating_sub(req.vram_reserve)
+                .saturating_sub(min_cache);
+            let max_kv_mib = spare_vram >> 20;
+            let want_kv_vram = (spare_vram / 3)
+                .min(KV_TIER_TARGET_VRAM)
+                .max(min_kv_aligned)
+                .min(full_kv_blocks);
+            want_kv_vram.div_ceil(1 << 20).clamp(min_kv_mib, max_kv_mib)
+        };
+        let kv_block_vram = kv_mib << 20;
+        let total_vram = base_no_kv_blocks
+            .saturating_add(kv_block_vram)
+            .saturating_add(req.vram_reserve)
+            .saturating_add(min_cache);
+        if total_vram > avail_vram {
+            return None;
+        }
+        let aligned_toks = u64::from(c).div_ceil(4).saturating_mul(4);
+        let kv_ram = aligned_toks
+            .saturating_sub(KV_TIER_DENSE_TOKENS)
+            .saturating_mul(kv_blocks_per_tok);
+        if base_pinned.saturating_add(kv_ram) > pin_cap_total {
+            return None;
+        }
+        if req.ram_budget.is_none()
+            && base_pinned
+                .saturating_add(kv_ram)
+                .saturating_add(HOST_RUNTIME_BYTES)
+                .saturating_add(req.ram_safety)
+                > available_ram
+        {
+            return None;
+        }
+        Some(Choice {
+            ctx: c,
+            engine_vram_used: base_no_kv_blocks.saturating_add(kv_block_vram),
+            kv_vram_bytes: kv_block_vram.saturating_add(u64::from(c).saturating_mul(idx_per_tok)),
+            kv_ram_bytes: kv_ram,
+            kv_vram_mib: u32::try_from(kv_mib).unwrap_or(u32::MAX),
+        })
+    });
+    let choice = pick.ok_or_else(|| {
+        // Report the smallest context tried: the floor, if the ladder went down to it.
+        let last = *candidates.last().expect("the request is a candidate");
+        PlanError::DoesNotFit {
+            needed_vram: needed_at(last),
+            available_vram: avail_vram,
+            ctx: last,
+            engine_vram: engine_at(last),
+            reserve: req.vram_reserve,
+            min_cache,
+        }
+    })?;
+    let ctx = choice.ctx;
     let mut notes = Vec::new();
     if ctx != req.ctx {
         notes.push(format!(
-            "context reduced from {} to {} tokens to fit {} MiB of VRAM",
+            "context reduced from {} to {} tokens to fit {} MiB of VRAM and {} MiB of available RAM",
             req.ctx,
             ctx,
-            avail_vram >> 20
+            avail_vram >> 20,
+            available_ram >> 20
+        ));
+    }
+    if choice.kv_ram_bytes > 0 {
+        notes.push(format!(
+            "KV cache tiered to RAM: {} MiB in VRAM ({} MiB block cache + pooled indexer keys), {} MiB in pinned RAM",
+            choice.kv_vram_bytes >> 20,
+            choice.kv_vram_mib,
+            choice.kv_ram_bytes >> 20,
         ));
     }
 
     let total = layout.total_expert_bytes();
-    let cache = (avail_vram - engine_at(ctx).saturating_add(req.vram_reserve)).min(total);
+    let cache = (avail_vram - choice.engine_vram_used.saturating_add(req.vram_reserve)).min(total);
     let n_layers = layout.n_moe_layers as usize;
     let n_experts = layout.n_experts as usize;
 
@@ -477,16 +624,17 @@ pub fn plan(
             vram_expert_bytes: total,
             ram_expert_bytes: 0,
             ram_pageable_bytes: 0,
+            kv_vram_bytes: choice.kv_vram_bytes,
+            kv_ram_bytes: choice.kv_ram_bytes,
+            kv_vram_mib: choice.kv_vram_mib,
             expert_tier: vec![TIER_VRAM; n_layers * n_experts],
             ctx,
             notes,
         });
     }
 
-    // What the engine pins besides the RAM tier.
-    let engine_pinned =
-        layout.host_pinned_bytes + u64::from(req.snapshot_slots) * SNAPSHOT_SLOT_BYTES;
-    let available_ram = hw.ram.available_bytes;
+    // What the engine pins besides the expert RAM tier (includes pinned RAM KV cache when tiered).
+    let engine_pinned = base_pinned.saturating_add(choice.kv_ram_bytes);
     let budget = match req.ram_budget {
         Some(b) => {
             if b > available_ram {
@@ -496,7 +644,7 @@ pub fn plan(
             }
             b
         }
-        // The engine's own memory comes out of the available RAM too.
+        // The engine's own memory (including pinned KV cache) comes out of the available RAM too.
         None => available_ram
             .saturating_sub(req.ram_safety)
             .saturating_sub(engine_pinned + HOST_RUNTIME_BYTES),
@@ -546,9 +694,14 @@ pub fn plan(
         }
     }
     if pinned < used {
+        let what = if choice.kv_ram_bytes > 0 {
+            "token_embd, staging, snapshots and tiered KV"
+        } else {
+            "token_embd, staging and snapshots"
+        };
         notes.push(format!(
             "{} MiB of the RAM tier are ordinary memory: pinned memory is kept to {} MiB ({}% of physical \
-             RAM on this OS), less {} MiB the engine pins for token_embd, staging and snapshots",
+             RAM on this OS), less {} MiB the engine pins for {what}",
             (used - pinned) >> 20,
             cap >> 20,
             pinned_ram_percent(hw),
@@ -567,6 +720,9 @@ pub fn plan(
         vram_expert_bytes: cache,
         ram_expert_bytes: pinned,
         ram_pageable_bytes: used - pinned,
+        kv_vram_bytes: choice.kv_vram_bytes,
+        kv_ram_bytes: choice.kv_ram_bytes,
+        kv_vram_mib: choice.kv_vram_mib,
         expert_tier,
         ctx,
         notes,

@@ -269,6 +269,7 @@ struct Layer {
     __half* vs = nullptr;          // kv8: [max_seq][kHkv]
     uint32_t* vq4 = nullptr;       // k8v4: [max_seq][kHkv][kV4WordsPerHead]
     __half2* vs4 = nullptr;        // k8v4: [max_seq][kHkv][kV4GroupsPerHead]
+    uint8_t* kv_blocks = nullptr;  // tiered KV: [kv_n_slots * kv_block_bytes(kv_mode)] in VRAM
     __half* idx_k_raw = nullptr;   // ring [kIdxRawRing][kIdxHd]
     __half* idx_k_pool = nullptr;  // [max_seq / kIdxPool][kIdxHd]
 

@@ -114,7 +114,7 @@ constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dens
 
 enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTRamMargin,
        kTRamAvailable, kTRefuseVram, kTLookahead, kTLookaheadExtra, kTPfBlock, kTPfSplit, kTSnapshotSlots,
-       kTDraftVocab, kTKvMode, kTCount };
+       kTDraftVocab, kTKvMode, kTKvVramMib, kTCount };
 
 const char* const kKvModeNames[] = {"fp16", "kv8", "k8v4"};
 
@@ -145,6 +145,9 @@ const char* const kKvModeNames[] = {"fp16", "kv8", "k8v4"};
 // layer never guesses one beyond; the trunk decides among all of them as ever.
 // kv_mode (create-only enum): KV cache format (0 = fp16, 1 = kv8 symmetric int8 K/V, 2 = k8v4 int8 K + asymmetric
 // uint4 V per 32-dim group). Changing it via set_tunables returns TORSION_ERR_UNSUPPORTED.
+// kv_vram_mib (create-only int): VRAM budget in MiB for the KV cache blocks across all attention layers (0 = keep the
+// entire KV cache in VRAM). When > 0 and smaller than the full KV cache, blocks beyond the 2,052-token dense prefix
+// live in pinned RAM and VRAM caches the hottest 4-token blocks (design §4.8). Bit-equal to untiered.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a drive too slow for that a prefill from position 0 runs again as with
@@ -167,6 +170,7 @@ const torsion_tunable kTunables[kTCount] = {
     {"snapshot_slots", 0, 0, 16, kSnapshotSlotsDefault, nullptr},
     {"draft_vocab", 0, 1024, 1 << 20, kDraftVocabDefault, nullptr},
     {"kv_mode", 2, 0, 2, kKvFp16, kKvModeNames},
+    {"kv_vram_mib", 0, 0, 1 << 20, 0, nullptr},
 };
 
 torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -205,8 +209,39 @@ uint64_t ybuf_bytes(const Model& m, int bc) {
     return std::max(bc * column, column + align256(uncached_expert_bytes(m)));
 }
 
+// Decides whether RAM-tiered KV is active and how many VRAM block slots each attention layer gets.
+ak_status kv_tier_plan(const Model& m, int max_seq, int kv_mode, int kv_vram_mib, bool* tiered, int* n_slots) {
+    *tiered = false;
+    *n_slots = 0;
+    if (kv_vram_mib <= 0) return AK_OK;
+    int n_attn = 0;
+    for (const Layer& L : m.layers) {
+        if (!L.linear) ++n_attn;
+    }
+    const int n_blocks = (max_seq + kIdxPool - 1) / kIdxPool;
+    if (n_attn == 0 || n_blocks <= kKvMinSlots) return AK_OK;
+    const uint64_t blk_b = kv_block_bytes(kv_mode);
+    const uint64_t full_b = static_cast<uint64_t>(n_attn) * static_cast<uint64_t>(n_blocks) * blk_b;
+    const uint64_t budget_b = static_cast<uint64_t>(kv_vram_mib) << 20;
+    if (full_b <= budget_b) return AK_OK;
+    const uint64_t min_b = static_cast<uint64_t>(n_attn) * kKvMinSlots * blk_b;
+    if (budget_b < min_b) {
+        const uint64_t min_mib = (min_b + (1ull << 20) - 1) >> 20;
+        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: kv_vram_mib %d is below the minimum %llu MiB for %s",
+                            kv_vram_mib, static_cast<unsigned long long>(min_mib), kKvModeNames[kv_mode]);
+    }
+    *tiered = true;
+    *n_slots = static_cast<int>(
+        std::min<uint64_t>(static_cast<uint64_t>(n_blocks), budget_b / (static_cast<uint64_t>(n_attn) * blk_b)));
+    return AK_OK;
+}
+
+constexpr int kKvStageBlocks = 512;  // 4.0 MiB for fp16; batches tiered KV H2D/D2H transfers
+int kv_write_capacity(int bc) { return std::min<int>(bc / kIdxPool + 2, kKvMinDynBlocks); }
+
 // tc columns of a pass, bc of a block.
-void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, Bufs* b, std::vector<Layer>* layers) {
+void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots,
+           Bufs* b, std::vector<Layer>* layers) {
     // What AtColumn moves: kept for all columns of a pass.
     const uint64_t P = tc;
     b->R = a.take<float>(P * kDH);
@@ -271,6 +306,21 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, B
     }
     b->idx_scores = a.take<float>(static_cast<uint64_t>(kIdxBatch) * (max_seq / kIdxPool));
     b->idx_sel = a.take<int>(static_cast<uint64_t>(kIdxBatch) * kIdxTopBlocks);
+    if (kv_tiered) {
+        int n_attn = 0;
+        for (const Layer& L : *layers) {
+            if (!L.linear) ++n_attn;
+        }
+        b->kv_write_slots = a.take<int>(static_cast<uint64_t>(n_attn) * kv_write_capacity(bc));
+        b->kv_tail_slots = a.take<int>(kIdxBatch);
+        b->kv_stage = a.take<uint8_t>(static_cast<uint64_t>(kKvStageBlocks) * kv_block_bytes(kv_mode));
+        b->kv_miss_slots = a.take<int>(kKvStageBlocks);
+    } else {
+        b->kv_write_slots = nullptr;
+        b->kv_tail_slots = nullptr;
+        b->kv_stage = nullptr;
+        b->kv_miss_slots = nullptr;
+    }
     b->logits = a.take<float>(static_cast<uint64_t>(kMaxCols) * m.cfg.vocab);
     b->best = a.take<unsigned long long>(kMaxCols);
     b->arg = a.take<int>(kMaxCols);
@@ -289,7 +339,10 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, B
             L.vs = nullptr;
             L.vq4 = nullptr;
             L.vs4 = nullptr;
-            if (kv_mode == kKvFp16) {
+            L.kv_blocks = nullptr;
+            if (kv_tiered) {
+                L.kv_blocks = a.take<uint8_t>(static_cast<uint64_t>(kv_n_slots) * kv_block_bytes(kv_mode));
+            } else if (kv_mode == kKvFp16) {
                 L.kc = a.take<__half>(kv_heads * kHd);
                 L.vc = a.take<__half>(kv_heads * kHd);
             } else if (kv_mode == kKv8) {
@@ -309,11 +362,11 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, B
     }
 }
 
-uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq, int kv_mode) {
+uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots) {
     Arena a;
     Bufs b{};
     std::vector<Layer> layers = m.layers;
-    carve(a, m, tc, bc, max_seq, kv_mode, &b, &layers);
+    carve(a, m, tc, bc, max_seq, kv_mode, kv_tiered, kv_n_slots, &b, &layers);
     return align256(a.off);
 }
 
@@ -534,6 +587,7 @@ void destroy_engine(Q4Engine* e) {
     e->ex.release();
     e->wide.release();
     e->slots.release();
+    for (KvTierCache& kc : e->kv_tier) kc.release();
     for (cudaEvent_t ev : {e->ev_ids, e->ev_fill[0], e->ev_fill[1]}) {
         if (ev) cudaEventDestroy(ev);
     }
@@ -543,7 +597,10 @@ void destroy_engine(Q4Engine* e) {
     if (e->arena) cudaFree(e->arena);
     e->embd.release();
     for (void* p : {static_cast<void*>(e->h_rows), static_cast<void*>(e->h_ple_raw), static_cast<void*>(e->h_ids),
-                    static_cast<void*>(e->h_pair_ptrs), static_cast<void*>(e->hy.h), static_cast<void*>(e->look.h)}) {
+                    static_cast<void*>(e->h_pair_ptrs), static_cast<void*>(e->hy.h), static_cast<void*>(e->look.h),
+                    static_cast<void*>(e->h_idx_sel), static_cast<void*>(e->h_sel_slots),
+                    static_cast<void*>(e->h_tail_slots), static_cast<void*>(e->h_write_slots),
+                    static_cast<void*>(e->h_kv_stage), static_cast<void*>(e->h_miss_slots)}) {
         if (p) cudaFreeHost(p);
     }
     delete e;
@@ -823,7 +880,236 @@ void launch_attn_sparse_mode(const float* qf, KvView kv, const float* qg, const 
     k_attn_columns_kv<true, MODE><<<dim3(kHkv, bn), 256, 0, s>>>(qf, kv, qg, sel, ya, bp);
 }
 
-ak_status attn_block(const Q4Engine& e, const Layer& L, int layer, int T, int pos0, const Snaps& snaps = {}) {
+template <int MODE>
+void launch_attn_prep_tiered_mode(const float* qg, const float* kin, const float* vin, const float* qw, const float* kw,
+                                  float* qf, uint8_t* blocks, const int* write_slots, int b0, int T, int pos0,
+                                  float eps, float theta_scale, cudaStream_t s) {
+    k_attn_prep_tiered<MODE><<<dim3((kHq + kHkv + 7) / 8, T), 256, 0, s>>>(qg, kin, vin, qw, kw, qf, blocks,
+                                                                           write_slots, b0, pos0, eps, theta_scale);
+}
+
+template <int MODE>
+void launch_attn_keys_tiered_mode(const float* kin, const float* vin, const float* kw, uint8_t* blocks,
+                                  const int* write_slots, int b0, int T, int pos0, float eps, float theta_scale,
+                                  cudaStream_t s) {
+    k_attn_keys_tiered<MODE><<<T, 32 * kHkv, 0, s>>>(kin, vin, kw, blocks, write_slots, b0, pos0, eps, theta_scale);
+}
+
+template <int MODE>
+void launch_attn_dense_tiered_mode(const float* qf, const uint8_t* blocks, const float* qg, float* ya, int c_dense,
+                                   int pos0, bool wide, cudaStream_t s) {
+    if (wide) {
+        k_attn_columns_tiered<false, MODE><<<dim3(kHkv, c_dense), 256, 0, s>>>(qf, blocks, qg, nullptr, nullptr, ya,
+                                                                               pos0);
+    } else {
+        k_attn_dense_tiered<MODE><<<dim3(kHq / kAttnNr, c_dense), 256, 0, s>>>(qf, blocks, qg, ya, pos0);
+    }
+}
+
+template <int MODE>
+void launch_attn_sparse_tiered_mode(const float* qf, const uint8_t* blocks, const float* qg, const int* sel_slots,
+                                    const int* tail_slots, float* ya, int bn, int bp, cudaStream_t s) {
+    k_attn_columns_tiered<true, MODE><<<dim3(kHkv, bn), 256, 0, s>>>(qf, blocks, qg, sel_slots, tail_slots, ya, bp);
+}
+
+// Writes T columns of K/V (and Q if prep_q) into tiered VRAM block slots and mirrors any dynamic
+// blocks (>= kKvDenseBlocks) to pinned RAM. Preserves earlier sub-tokens when (pos0 & 3) != 0.
+ak_status kv_tier_write(Q4Engine& e, const Layer& L, int layer, bool prep_q, const float* qg, const float* kin,
+                        const float* vin, float* qf, int T, int pos0) {
+    KvTierCache& kc = e.kv_tier[layer];
+    cudaStream_t s = e.stream;
+    int* h_ws = e.h_write_slots + static_cast<size_t>(kc.attn_idx) * e.kv_write_cap;
+    int* d_ws = e.b.kv_write_slots + static_cast<size_t>(kc.attn_idx) * e.kv_write_cap;
+    const int block_u4 = static_cast<int>(kc.block_bytes / 16);
+    const int max_blks = std::min({kc.n_dyn, e.kv_write_cap, kKvStageBlocks});
+    const int max_tok = std::max(1, (max_blks - 1) * kIdxPool);
+    for (int off = 0; off < T; off += max_tok) {
+        if (off > 0) TRY(ck(cudaStreamSynchronize(s)));
+        const int n = std::min(max_tok, T - off);
+        const int p0 = pos0 + off;
+        const int b0 = p0 >> 2;
+        const int b1 = (p0 + n - 1) >> 2;
+        const int nw = b1 - b0 + 1;
+        ++kc.epoch;
+        for (int i = 0; i < nw; ++i) {
+            const int blk = b0 + i;
+            bool missed = false;
+            const int slot = kc.pin_block(blk, &missed);
+            if (slot < 0) return torsion_fail(TORSION_ERR_OOM, "qwen4exp: tiered KV write cache full");
+            h_ws[i] = slot;
+            if (missed && i == 0 && ((p0 & (kIdxPool - 1)) != 0)) {
+                TRY(ck(cudaMemcpyAsync(kc.vram + static_cast<size_t>(slot) * kc.block_bytes,
+                                       kc.host + static_cast<size_t>(blk - kKvDenseBlocks) * kc.block_bytes,
+                                       kc.block_bytes, cudaMemcpyHostToDevice, s)));
+            }
+        }
+        TRY(ck(cudaMemcpyAsync(d_ws, h_ws, sizeof(int) * nw, cudaMemcpyHostToDevice, s)));
+        const float* kin_c = kin + static_cast<size_t>(off) * kHkv * kHd;
+        const float* vin_c = vin + static_cast<size_t>(off) * kHkv * kHd;
+        if (prep_q) {
+            const float* qg_c = qg + static_cast<size_t>(off) * kHq * 2 * kHd;
+            float* qf_c = qf + static_cast<size_t>(off) * kHq * kHd;
+            if (e.kv_mode == kKvFp16) {
+                launch_attn_prep_tiered_mode<kKvFp16>(qg_c, kin_c, vin_c, fp(L.q_norm), fp(L.k_norm), qf_c, L.kv_blocks,
+                                                      d_ws, b0, n, p0, e.m.cfg.eps, e.m.cfg.theta_scale, s);
+            } else if (e.kv_mode == kKv8) {
+                launch_attn_prep_tiered_mode<kKv8>(qg_c, kin_c, vin_c, fp(L.q_norm), fp(L.k_norm), qf_c, L.kv_blocks,
+                                                   d_ws, b0, n, p0, e.m.cfg.eps, e.m.cfg.theta_scale, s);
+            } else {
+                launch_attn_prep_tiered_mode<kKvK8V4>(qg_c, kin_c, vin_c, fp(L.q_norm), fp(L.k_norm), qf_c, L.kv_blocks,
+                                                      d_ws, b0, n, p0, e.m.cfg.eps, e.m.cfg.theta_scale, s);
+            }
+        } else {
+            if (e.kv_mode == kKvFp16) {
+                launch_attn_keys_tiered_mode<kKvFp16>(kin_c, vin_c, fp(L.k_norm), L.kv_blocks, d_ws, b0, n, p0,
+                                                      e.m.cfg.eps, e.m.cfg.theta_scale, s);
+            } else if (e.kv_mode == kKv8) {
+                launch_attn_keys_tiered_mode<kKv8>(kin_c, vin_c, fp(L.k_norm), L.kv_blocks, d_ws, b0, n, p0,
+                                                   e.m.cfg.eps, e.m.cfg.theta_scale, s);
+            } else {
+                launch_attn_keys_tiered_mode<kKvK8V4>(kin_c, vin_c, fp(L.k_norm), L.kv_blocks, d_ws, b0, n, p0,
+                                                      e.m.cfg.eps, e.m.cfg.theta_scale, s);
+            }
+        }
+        // Mirror dynamic blocks to pinned RAM in one batched D2H transfer (or a single direct copy for 1 block).
+        const int b_dyn0 = std::max(b0, kKvDenseBlocks);
+        const int n_dyn_wr = b1 - b_dyn0 + 1;
+        if (n_dyn_wr == 1) {
+            const int i = b_dyn0 - b0;
+            TRY(ck(cudaMemcpyAsync(kc.host + static_cast<size_t>(b_dyn0 - kKvDenseBlocks) * kc.block_bytes,
+                                   kc.vram + static_cast<size_t>(h_ws[i]) * kc.block_bytes, kc.block_bytes,
+                                   cudaMemcpyDeviceToHost, s)));
+        } else if (n_dyn_wr > 1) {
+            const int i0 = b_dyn0 - b0;
+            k_kv_gather<<<n_dyn_wr, 256, 0, s>>>(L.kv_blocks, e.b.kv_stage, d_ws + i0, block_u4);
+            TRY(ck(cudaMemcpyAsync(kc.host + static_cast<size_t>(b_dyn0 - kKvDenseBlocks) * kc.block_bytes,
+                                   e.b.kv_stage, static_cast<size_t>(n_dyn_wr) * kc.block_bytes,
+                                   cudaMemcpyDeviceToHost, s)));
+        }
+    }
+    return AK_OK;
+}
+
+// Sparse attention over one kIdxBatch of columns when KV is RAM-tiered: reads back the GPU-selected
+// logical blocks, sub-batches columns so each sub-batch fits in `kc.n_dyn` dynamic slots, fetches
+// missing blocks from pinned RAM via batched H2D + k_kv_scatter, and launches k_attn_columns_tiered.
+ak_status kv_tier_sparse_batch(Q4Engine& e, const Layer& L, int layer, const float* qfc, const float* qgc, float* yac,
+                               int bn, int bp) {
+    KvTierCache& kc = e.kv_tier[layer];
+    cudaStream_t s = e.stream;
+    const int block_u4 = static_cast<int>(kc.block_bytes / 16);
+    TRY(ck(cudaMemcpyAsync(e.h_idx_sel, e.b.idx_sel, sizeof(int) * bn * kIdxTopBlocks, cudaMemcpyDeviceToHost, s)));
+    TRY(ck(cudaStreamSynchronize(s)));
+
+    std::vector<int>& col_blks = e.kv_col_blks;
+    std::vector<std::pair<int, int>>& misses = e.kv_misses;
+    int sub0 = 0;
+    while (sub0 < bn) {
+        if (++e.kv_seen_gen == 0) {
+            std::fill(e.kv_seen_mark.begin(), e.kv_seen_mark.end(), 0ull);
+            e.kv_seen_gen = 1;
+        }
+        const uint64_t gen = e.kv_seen_gen;
+        int unique_dyn = 0;
+        int sub1 = sub0;
+        for (int c = sub0; c < bn; ++c) {
+            col_blks.clear();
+            const int* sel_c = e.h_idx_sel + static_cast<size_t>(c) * kIdxTopBlocks;
+            for (int i = 0; i < kIdxTopBlocks; ++i) {
+                const int blk = sel_c[i];
+                if (blk >= kKvDenseBlocks && e.kv_seen_mark[blk] != gen) col_blks.push_back(blk);
+            }
+            const int tail = (bp + c + 1) & (kIdxPool - 1);
+            if (tail > 0) {
+                const int tail_blk = (bp + c) >> 2;
+                if (tail_blk >= kKvDenseBlocks && e.kv_seen_mark[tail_blk] != gen) col_blks.push_back(tail_blk);
+            }
+            int added = 0;
+            for (const int blk : col_blks) {
+                if (e.kv_seen_mark[blk] != gen) {
+                    e.kv_seen_mark[blk] = gen;
+                    ++added;
+                }
+            }
+            if (c > sub0 && unique_dyn + added > kc.n_dyn) {
+                break;
+            }
+            unique_dyn += added;
+            sub1 = c + 1;
+        }
+
+        const int sub_n = sub1 - sub0;
+        ++kc.epoch;
+        misses.clear();
+        for (int c = sub0; c < sub1; ++c) {
+            const int* sel_c = e.h_idx_sel + static_cast<size_t>(c) * kIdxTopBlocks;
+            int* dst_c = e.h_sel_slots + static_cast<size_t>(c - sub0) * kIdxTopBlocks;
+            for (int i = 0; i < kIdxTopBlocks; ++i) {
+                bool missed = false;
+                const int slot = kc.pin_block(sel_c[i], &missed);
+                if (slot < 0) return torsion_fail(TORSION_ERR_OOM, "qwen4exp: tiered KV read cache full");
+                dst_c[i] = slot;
+                if (missed) misses.emplace_back(sel_c[i], slot);
+            }
+            const int tail = (bp + c + 1) & (kIdxPool - 1);
+            if (tail > 0) {
+                const int tail_blk = (bp + c) >> 2;
+                bool missed = false;
+                const int slot = kc.pin_block(tail_blk, &missed);
+                if (slot < 0) return torsion_fail(TORSION_ERR_OOM, "qwen4exp: tiered KV tail cache full");
+                e.h_tail_slots[c - sub0] = slot;
+                if (missed) misses.emplace_back(tail_blk, slot);
+            } else {
+                e.h_tail_slots[c - sub0] = 0;
+            }
+        }
+        const size_t n_miss = misses.size();
+        if (n_miss > 0 && n_miss <= 4) {
+            for (const auto& [blk, slot] : misses) {
+                TRY(ck(cudaMemcpyAsync(kc.vram + static_cast<size_t>(slot) * kc.block_bytes,
+                                       kc.host + static_cast<size_t>(blk - kKvDenseBlocks) * kc.block_bytes,
+                                       kc.block_bytes, cudaMemcpyHostToDevice, s)));
+            }
+        } else if (n_miss > 4) {
+            for (size_t m0 = 0; m0 < n_miss; m0 += kKvStageBlocks) {
+                if (m0 > 0) TRY(ck(cudaStreamSynchronize(s)));
+                const size_t mn = std::min<size_t>(kKvStageBlocks, n_miss - m0);
+                for (size_t j = 0; j < mn; ++j) {
+                    const auto [blk, slot] = misses[m0 + j];
+                    std::memcpy(e.h_kv_stage + j * kc.block_bytes,
+                                kc.host + static_cast<size_t>(blk - kKvDenseBlocks) * kc.block_bytes, kc.block_bytes);
+                    e.h_miss_slots[j] = slot;
+                }
+                TRY(ck(cudaMemcpyAsync(e.b.kv_stage, e.h_kv_stage, mn * kc.block_bytes, cudaMemcpyHostToDevice, s)));
+                TRY(ck(cudaMemcpyAsync(e.b.kv_miss_slots, e.h_miss_slots, mn * sizeof(int), cudaMemcpyHostToDevice,
+                                       s)));
+                k_kv_scatter<<<static_cast<unsigned>(mn), 256, 0, s>>>(e.b.kv_stage, L.kv_blocks, e.b.kv_miss_slots,
+                                                                       block_u4);
+            }
+        }
+        TRY(ck(cudaMemcpyAsync(e.b.idx_sel, e.h_sel_slots, sizeof(int) * sub_n * kIdxTopBlocks,
+                               cudaMemcpyHostToDevice, s)));
+        TRY(ck(cudaMemcpyAsync(e.b.kv_tail_slots, e.h_tail_slots, sizeof(int) * sub_n, cudaMemcpyHostToDevice, s)));
+        const float* qf_s = qfc + static_cast<size_t>(sub0) * kHq * kHd;
+        const float* qg_s = qgc + static_cast<size_t>(sub0) * kHq * 2 * kHd;
+        float* ya_s = yac + static_cast<size_t>(sub0) * kHq * kHd;
+        if (e.kv_mode == kKvFp16) {
+            launch_attn_sparse_tiered_mode<kKvFp16>(qf_s, L.kv_blocks, qg_s, e.b.idx_sel, e.b.kv_tail_slots, ya_s,
+                                                    sub_n, bp + sub0, s);
+        } else if (e.kv_mode == kKv8) {
+            launch_attn_sparse_tiered_mode<kKv8>(qf_s, L.kv_blocks, qg_s, e.b.idx_sel, e.b.kv_tail_slots, ya_s, sub_n,
+                                                 bp + sub0, s);
+        } else {
+            launch_attn_sparse_tiered_mode<kKvK8V4>(qf_s, L.kv_blocks, qg_s, e.b.idx_sel, e.b.kv_tail_slots, ya_s,
+                                                    sub_n, bp + sub0, s);
+        }
+        if (sub1 < bn) TRY(ck(cudaStreamSynchronize(s)));
+        sub0 = sub1;
+    }
+    return AK_OK;
+}
+
+ak_status attn_block(Q4Engine& e, const Layer& L, int layer, int T, int pos0, const Snaps& snaps = {}) {
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
     float* qg = b.g;  // free once the mix is done
@@ -839,17 +1125,20 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int layer, int T, int po
     TRY(gemv(e, L.q, b.cq, b.cd, qg, kHq * 2 * kHd, T));
     TRY(gemv(e, L.k, b.cq, b.cd, kin, kHkv * kHd, T));
     TRY(gemv(e, L.v, b.cq, b.cd, vin, kHkv * kHd, T));
-    const KvMut kvm = L.kv_mut();
-    const KvView kvv = L.kv_view();
-    if (e.kv_mode == kKvFp16) {
-        launch_attn_prep_mode<kKvFp16>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, kvm, T, pos0, e.m.cfg.eps,
-                                       e.m.cfg.theta_scale, s);
-    } else if (e.kv_mode == kKv8) {
-        launch_attn_prep_mode<kKv8>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, kvm, T, pos0, e.m.cfg.eps,
-                                    e.m.cfg.theta_scale, s);
+    if (e.kv_tiered) {
+        TRY(kv_tier_write(e, L, layer, true, qg, kin, vin, qf, T, pos0));
     } else {
-        launch_attn_prep_mode<kKvK8V4>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, kvm, T, pos0, e.m.cfg.eps,
-                                       e.m.cfg.theta_scale, s);
+        const KvMut kvm = L.kv_mut();
+        if (e.kv_mode == kKvFp16) {
+            launch_attn_prep_mode<kKvFp16>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, kvm, T, pos0, e.m.cfg.eps,
+                                           e.m.cfg.theta_scale, s);
+        } else if (e.kv_mode == kKv8) {
+            launch_attn_prep_mode<kKv8>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, kvm, T, pos0, e.m.cfg.eps,
+                                        e.m.cfg.theta_scale, s);
+        } else {
+            launch_attn_prep_mode<kKvK8V4>(qg, kin, vin, fp(L.q_norm), fp(L.k_norm), qf, kvm, T, pos0, e.m.cfg.eps,
+                                           e.m.cfg.theta_scale, s);
+        }
     }
 
     // Ranks <= 2050 see <= 512 completed blocks (mathematically dense); ranks >= 2051 attend sparsely.
@@ -857,12 +1146,23 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int layer, int T, int po
     const int c_dense = std::min(T, std::max(0, kSparseFirstRank - pos0));
     if (c_dense > 0) {
         const bool wide = T > kMaxCols;
-        if (e.kv_mode == kKvFp16) {
-            launch_attn_dense_mode<kKvFp16>(qf, kvv, qg, ya, c_dense, pos0, wide, s);
-        } else if (e.kv_mode == kKv8) {
-            launch_attn_dense_mode<kKv8>(qf, kvv, qg, ya, c_dense, pos0, wide, s);
+        if (e.kv_tiered) {
+            if (e.kv_mode == kKvFp16) {
+                launch_attn_dense_tiered_mode<kKvFp16>(qf, L.kv_blocks, qg, ya, c_dense, pos0, wide, s);
+            } else if (e.kv_mode == kKv8) {
+                launch_attn_dense_tiered_mode<kKv8>(qf, L.kv_blocks, qg, ya, c_dense, pos0, wide, s);
+            } else {
+                launch_attn_dense_tiered_mode<kKvK8V4>(qf, L.kv_blocks, qg, ya, c_dense, pos0, wide, s);
+            }
         } else {
-            launch_attn_dense_mode<kKvK8V4>(qf, kvv, qg, ya, c_dense, pos0, wide, s);
+            const KvView kvv = L.kv_view();
+            if (e.kv_mode == kKvFp16) {
+                launch_attn_dense_mode<kKvFp16>(qf, kvv, qg, ya, c_dense, pos0, wide, s);
+            } else if (e.kv_mode == kKv8) {
+                launch_attn_dense_mode<kKv8>(qf, kvv, qg, ya, c_dense, pos0, wide, s);
+            } else {
+                launch_attn_dense_mode<kKvK8V4>(qf, kvv, qg, ya, c_dense, pos0, wide, s);
+            }
         }
     }
     const int n_sparse = T - c_dense;
@@ -884,12 +1184,17 @@ ak_status attn_block(const Q4Engine& e, const Layer& L, int layer, int T, int po
             const float* qfc = qf + static_cast<size_t>(c_dense + c0) * kHq * kHd;
             const float* qgc = qg + static_cast<size_t>(c_dense + c0) * kHq * 2 * kHd;
             float* yac = ya + static_cast<size_t>(c_dense + c0) * kHq * kHd;
-            if (e.kv_mode == kKvFp16) {
-                launch_attn_sparse_mode<kKvFp16>(qfc, kvv, qgc, b.idx_sel, yac, bn, bp, s);
-            } else if (e.kv_mode == kKv8) {
-                launch_attn_sparse_mode<kKv8>(qfc, kvv, qgc, b.idx_sel, yac, bn, bp, s);
+            if (e.kv_tiered) {
+                TRY(kv_tier_sparse_batch(e, L, layer, qfc, qgc, yac, bn, bp));
             } else {
-                launch_attn_sparse_mode<kKvK8V4>(qfc, kvv, qgc, b.idx_sel, yac, bn, bp, s);
+                const KvView kvv = L.kv_view();
+                if (e.kv_mode == kKvFp16) {
+                    launch_attn_sparse_mode<kKvFp16>(qfc, kvv, qgc, b.idx_sel, yac, bn, bp, s);
+                } else if (e.kv_mode == kKv8) {
+                    launch_attn_sparse_mode<kKv8>(qfc, kvv, qgc, b.idx_sel, yac, bn, bp, s);
+                } else {
+                    launch_attn_sparse_mode<kKvK8V4>(qfc, kvv, qgc, b.idx_sel, yac, bn, bp, s);
+                }
             }
         }
     }
@@ -1470,7 +1775,7 @@ ak_status draft_input(const Q4Engine& e, const float* h0, const float* h, int n,
 
 // Fills the layer's caches for the T columns from position pos0 on that the trunk has just computed: their residuals
 // are in b.R, their token_embd rows in h_rows and, of a narrow pass, in b.rows. b.mtp_h is that of position pos0 - 1.
-ak_status mtp_fill(const Q4Engine& e, int T, int pos0, const Snaps& snaps = {}) {
+ak_status mtp_fill(Q4Engine& e, int T, int pos0, const Snaps& snaps = {}) {
     if (!e.m.cfg.draft_layer) return AK_OK;
     const int layer = e.m.cfg.n_layers;
     const Layer& L = *e.m.draft_layer();
@@ -1497,15 +1802,21 @@ ak_status mtp_fill(const Q4Engine& e, int T, int pos0, const Snaps& snaps = {}) 
         TRY(indexer_keys(e, L, layer, n, pos0 + c0, vin + static_cast<size_t>(n) * kHkv * kHd, chunk_snaps));
         TRY(gemv(e, L.k, b.cq, b.cd, kin, kHkv * kHd, n));
         TRY(gemv(e, L.v, b.cq, b.cd, vin, kHkv * kHd, n));
-        const KvMut kvm = L.kv_mut();
-        if (e.kv_mode == kKvFp16) {
-            launch_attn_keys_mode<kKvFp16>(kin, vin, fp(L.k_norm), kvm, n, pos0 + c0, e.m.cfg.eps, e.m.cfg.theta_scale,
-                                           s);
-        } else if (e.kv_mode == kKv8) {
-            launch_attn_keys_mode<kKv8>(kin, vin, fp(L.k_norm), kvm, n, pos0 + c0, e.m.cfg.eps, e.m.cfg.theta_scale, s);
+        if (e.kv_tiered) {
+            if (c0 > 0) TRY(ck(cudaStreamSynchronize(s)));
+            TRY(kv_tier_write(e, L, layer, false, nullptr, kin, vin, nullptr, n, pos0 + c0));
         } else {
-            launch_attn_keys_mode<kKvK8V4>(kin, vin, fp(L.k_norm), kvm, n, pos0 + c0, e.m.cfg.eps, e.m.cfg.theta_scale,
-                                           s);
+            const KvMut kvm = L.kv_mut();
+            if (e.kv_mode == kKvFp16) {
+                launch_attn_keys_mode<kKvFp16>(kin, vin, fp(L.k_norm), kvm, n, pos0 + c0, e.m.cfg.eps,
+                                               e.m.cfg.theta_scale, s);
+            } else if (e.kv_mode == kKv8) {
+                launch_attn_keys_mode<kKv8>(kin, vin, fp(L.k_norm), kvm, n, pos0 + c0, e.m.cfg.eps, e.m.cfg.theta_scale,
+                                            s);
+            } else {
+                launch_attn_keys_mode<kKvK8V4>(kin, vin, fp(L.k_norm), kvm, n, pos0 + c0, e.m.cfg.eps,
+                                               e.m.cfg.theta_scale, s);
+            }
         }
     }
     return ck(cudaGetLastError());
@@ -1552,6 +1863,7 @@ ak_status launch_trunk(Q4Engine& e, const WidePass& wp, const int32_t* tokens, i
     const Layer& L = e.m.layers[layer];
     if (layer == 0) TRY(embed_block(e, tokens, c0, T));
     if (layer == e.m.cfg.ple_layer) TRY(ple_block(e, c0, T, false, snaps));
+    if (b > 0 && !L.linear && e.kv_tiered) TRY(ck(cudaStreamSynchronize(s)));
     TRY(layer_trunk(e, layer, T, pos0 + c0, false, layer > 0 && combines_later(e, layer - 1, T), snaps));
     TRY(launch_router(e, L, T));
     TRY(fgemv(e, L.sh_gate_inp, d.cur, d.sg, 1, T));
@@ -1787,6 +2099,8 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
         if (!ex.full_preload) age_draft_experts(e, T);
         // The next pass fills h_rows, from which mtp_fill copies.
         TRY(ck(cudaStreamSynchronize(e.stream)));
+    } else if (e.kv_tiered) {
+        TRY(ck(cudaStreamSynchronize(e.stream)));
     }
     guard.done = true;
     return AK_OK;
@@ -1839,11 +2153,16 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
         hp = begin_hybrid(e, T, 0, e.m.cfg.n_layers);
         running.emplace(e, hp);
     }
+    constexpr int kSparseFirstRank = kIdxTopBlocks * kIdxPool + (kIdxPool - 1);  // 2051
     for (int l = 0; l < e.m.cfg.n_layers; ++l) {
         if (l == e.m.cfg.ple_layer) {
             TRY(await_ple_rows(e, hp));
             const Away away(e);
             TRY(ple_block(e, 0, T, true));
+        }
+        // Drain pending hybrid MoE layers before a sparse tiered attention layer syncs idx_sel.
+        if (hybrid && !e.m.layers[l].linear && e.kv_tiered && pos0 + T > kSparseFirstRank) {
+            TRY(serve(e, hp, 0));
         }
         {
             const Away away(e);
@@ -1911,6 +2230,8 @@ ak_status load_kernels(const Model& m, const std::set<std::pair<int, int>>& shap
         // The draft layer's own
         m.embd_code == akd::kQtQ5_K ? kernel_of(k_mtp_in<akd::kQtQ5_K>) : kernel_of(k_mtp_in<akd::kQtQ6_K>),
         kernel_of(k_attn_keys_kv<kKvFp16>), kernel_of(k_attn_keys_kv<kKv8>), kernel_of(k_attn_keys_kv<kKvK8V4>),
+        kernel_of(k_attn_keys_tiered<kKvFp16>), kernel_of(k_attn_keys_tiered<kKv8>),
+        kernel_of(k_attn_keys_tiered<kKvK8V4>),
         kernel_of(k_move_words),
         // Hyper-connections
         kernel_of(k_hc_norm), kernel_of(k_hc_lo), kernel_of(k_hc_pre<false>), kernel_of(k_hc_pre<true>),
@@ -1921,12 +2242,21 @@ ak_status load_kernels(const Model& m, const std::set<std::pair<int, int>>& shap
         kernel_of(k_idx_pool_ring), kernel_of(k_idx_store_ring), kernel_of(k_idx_save_from_ring),
         kernel_of(k_idx_save_from_pass),
         kernel_of(k_attn_prep_kv<kKvFp16>), kernel_of(k_attn_prep_kv<kKv8>), kernel_of(k_attn_prep_kv<kKvK8V4>),
+        kernel_of(k_attn_prep_tiered<kKvFp16>), kernel_of(k_attn_prep_tiered<kKv8>),
+        kernel_of(k_attn_prep_tiered<kKvK8V4>),
         kernel_of(k_attn_kv<kKvFp16>), kernel_of(k_attn_kv<kKv8>), kernel_of(k_attn_kv<kKvK8V4>),
+        kernel_of(k_attn_dense_tiered<kKvFp16>), kernel_of(k_attn_dense_tiered<kKv8>),
+        kernel_of(k_attn_dense_tiered<kKvK8V4>),
         kernel_of(k_idx_q_prep), kernel_of(k_idx_score), kernel_of(k_idx_topk),
         kernel_of(k_attn_columns_kv<false, kKvFp16>), kernel_of(k_attn_columns_kv<false, kKv8>),
         kernel_of(k_attn_columns_kv<false, kKvK8V4>),
         kernel_of(k_attn_columns_kv<true, kKvFp16>), kernel_of(k_attn_columns_kv<true, kKv8>),
         kernel_of(k_attn_columns_kv<true, kKvK8V4>),
+        kernel_of(k_attn_columns_tiered<false, kKvFp16>), kernel_of(k_attn_columns_tiered<false, kKv8>),
+        kernel_of(k_attn_columns_tiered<false, kKvK8V4>),
+        kernel_of(k_attn_columns_tiered<true, kKvFp16>), kernel_of(k_attn_columns_tiered<true, kKv8>),
+        kernel_of(k_attn_columns_tiered<true, kKvK8V4>),
+        kernel_of(k_kv_scatter), kernel_of(k_kv_gather),
         kernel_of(k_quant),
         // MoE and handoff
         kernel_of(k_router), kernel_of(k_swiglu), kernel_of(k_swiglu_expert_group), kernel_of(k_moe_reduce),
@@ -2107,6 +2437,8 @@ struct Plan {
     Header h;
     Model m;
     WeightPlan wp;
+    bool kv_tiered = false;
+    int kv_n_slots = 0;
     uint64_t buffers = 0;
     uint64_t total = 0;
 };
@@ -2120,7 +2452,8 @@ torsion_status plan(const char* gguf, int32_t max_seq, const std::array<int32_t,
     if (max_seq < kMaxCols) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: max_seq %d is below %d", max_seq, kMaxCols);
     TRY(parse_all(gguf, placement, &pl->h));
     TRY(describe(pl->h, &pl->m, &pl->wp));
-    pl->buffers = buffer_bytes(pl->m, pass_cols(t), block_cols(t), max_seq, t[kTKvMode]);
+    TRY(kv_tier_plan(pl->m, max_seq, t[kTKvMode], t[kTKvVramMib], &pl->kv_tiered, &pl->kv_n_slots));
+    pl->buffers = buffer_bytes(pl->m, pass_cols(t), block_cols(t), max_seq, t[kTKvMode], pl->kv_tiered, pl->kv_n_slots);
     pl->total = pl->wp.bytes + pl->buffers + kReserve;
     return TORSION_OK;
 }
@@ -2259,8 +2592,12 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     e->pf_cols = t[kTPfCols];
     e->gemv_nc = t[kTGemvCols];
     e->kv_mode = t[kTKvMode];
+    e->kv_vram_mib = t[kTKvVramMib];
+    e->kv_tiered = pl->kv_tiered;
+    e->kv_n_slots = pl->kv_n_slots;
     e->tc = pass_cols(t);
     e->bc = block_cols(t);
+    e->kv_write_cap = kv_write_capacity(e->bc);
     e->vram = pl->total;
     e->layer_hits.assign(static_cast<size_t>(e->m.expert_layers()) * 3, 0);
     e->due.gdn.assign(e->m.cfg.n_layers, 0);
@@ -2293,10 +2630,10 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         for (Mat* mm : {&d.enorm, &d.hnorm, &d.eh_proj, &d.head_norm, &d.head_down, &d.head_up}) bind(*mm);
     }
     // Buffers, caches, states.
-    const uint64_t bb = buffer_bytes(e->m, e->tc, e->bc, max_seq, e->kv_mode);
+    const uint64_t bb = buffer_bytes(e->m, e->tc, e->bc, max_seq, e->kv_mode, e->kv_tiered, e->kv_n_slots);
     TRY(alloc_vram(bb, &e->arena, t[kTRefuseVram] == 2));
     Arena a{e->arena, 0};
-    carve(a, e->m, e->tc, e->bc, max_seq, e->kv_mode, &e->b, &e->m.layers);
+    carve(a, e->m, e->tc, e->bc, max_seq, e->kv_mode, e->kv_tiered, e->kv_n_slots, &e->b, &e->m.layers);
     TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
     // Pinned host memory + expert tiers.
     TRY(load_embd(e.get()));
@@ -2325,10 +2662,49 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     }
     apply_tunables(*e, t);
     TRY(ck(cudaStreamSynchronize(e->stream)));
-    // Last, so that they take what is left and not what the others need. The slots first: one more of them saves a
-    // prompt of thousands of tokens, 30 more experts in RAM save little.
+    // Last, so that they take what is left and not what the others need. Tiered KV RAM comes first
+    // (required for the requested context), then snapshot slots, then the experts' RAM tier.
     auto mib = [&](int tunable) { return static_cast<uint64_t>(t[tunable]) << 20; };
     uint64_t available = mib(kTRamAvailable);
+    if (e->kv_tiered) {
+        const int n_blocks = (max_seq + kIdxPool - 1) / kIdxPool;
+        const int ram_blocks = std::max(0, n_blocks - kKvDenseBlocks);
+        const size_t blk_b = kv_block_bytes(e->kv_mode);
+        const uint64_t per_layer_b = static_cast<uint64_t>(ram_blocks) * blk_b;
+        int n_attn = 0;
+        for (const Layer& L : e->m.layers) {
+            if (!L.linear) ++n_attn;
+        }
+        e->kv_tier.resize(e->m.layers.size());
+        e->kv_seen_mark.assign(static_cast<size_t>(n_blocks), 0ull);
+        TRY(pin(sizeof(int) * kIdxBatch * kIdxTopBlocks, "tiered KV selected blocks", &q));
+        e->h_idx_sel = static_cast<int*>(q);
+        TRY(pin(sizeof(int) * kIdxBatch * kIdxTopBlocks, "tiered KV slot table", &q));
+        e->h_sel_slots = static_cast<int*>(q);
+        TRY(pin(sizeof(int) * kIdxBatch, "tiered KV tail slots", &q));
+        e->h_tail_slots = static_cast<int*>(q);
+        TRY(pin(sizeof(int) * n_attn * e->kv_write_cap, "tiered KV write slots", &q));
+        e->h_write_slots = static_cast<int*>(q);
+        TRY(pin(static_cast<size_t>(kKvStageBlocks) * blk_b, "tiered KV staging buffer", &q));
+        e->h_kv_stage = static_cast<uint8_t*>(q);
+        TRY(pin(sizeof(int) * kKvStageBlocks, "tiered KV miss slots", &q));
+        e->h_miss_slots = static_cast<int*>(q);
+        int aidx = 0;
+        uint64_t kv_ram_total = 0;
+        for (size_t l = 0; l < e->m.layers.size(); ++l) {
+            if (e->m.layers[l].linear) continue;
+            uint8_t* hbuf = nullptr;
+            if (per_layer_b > 0) {
+                TRY(pin(per_layer_b, "tiered KV cache in RAM", &q));
+                hbuf = static_cast<uint8_t*>(q);
+                kv_ram_total += per_layer_b;
+            }
+            e->kv_tier[l].init(e->m.layers[l].kv_blocks, hbuf, n_blocks, e->kv_n_slots, blk_b, aidx++);
+        }
+        if (available > 0) {
+            available = available > kv_ram_total ? available - kv_ram_total : 1;
+        }
+    }
     make_slots(*e, t[kTSnapshotSlots], mib(kTRamMargin), available);
     // 0 would ask the system.
     if (available > 0) {

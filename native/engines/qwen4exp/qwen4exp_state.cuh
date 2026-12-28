@@ -118,6 +118,11 @@ ak_status reset_state(Q4Engine& e) {
     }
     TRY(ck(cudaMemsetAsync(e.b.ple_conv_state, 0, sizeof(float) * kPleHist * kDH, e.stream)));
     if (e.m.cfg.draft_layer) TRY(ck(cudaMemsetAsync(e.b.mtp_h, 0, sizeof(float) * kDH, e.stream)));
+    if (e.kv_tiered) {
+        for (KvTierCache& kc : e.kv_tier) {
+            if (kc.n_blocks > 0) kc.reset();
+        }
+    }
     accept_columns(e, 0);
     e.round = 0;
     e.seq_tokens.clear();

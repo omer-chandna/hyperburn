@@ -41,6 +41,33 @@ constexpr int kV4Group = 32;
 constexpr int kV4GroupsPerHead = kHd / kV4Group;  // 8
 constexpr int kV4WordsPerHead = kHd / 8;          // 32
 
+// ---- RAM-tiered KV block cache constants & packed per-block layout (design §4.8)
+//
+// Each KV block holds kIdxPool (4) consecutive tokens packed contiguously (16-byte aligned) so a
+// single cudaMemcpyAsync moves one block between VRAM and pinned RAM:
+//   fp16 : kc[4*2*256] (4096 B) | vc[4*2*256] (4096 B)                            = 8192 B
+//   kv8  : kq[4*2*256] (2048 B) | vq[4*2*256] (2048 B) | ks[8] (16) | vs[8] (16)  = 4128 B
+//   k8v4 : kq[4*2*256] (2048 B) | vq4[4*2*32] (1024 B) | vs4[4*2*8] (256) | ks[8] = 3344 B
+constexpr int kKvDenseBlocks = kIdxTopBlocks + 1;   // 513 blocks = tokens 0..2051 pinned in VRAM
+constexpr int kKvMinDynBlocks = kIdxTopBlocks + 1;  // 513 dynamic slots (512 selected + 1 tail)
+constexpr int kKvMinSlots = kKvDenseBlocks + kKvMinDynBlocks;  // 1026 minimum slots per layer
+
+constexpr size_t kKvFp16BlockBytes = static_cast<size_t>(kIdxPool) * kHkv * kHd * sizeof(__half) * 2;
+constexpr size_t kKv8BlockBytes = static_cast<size_t>(kIdxPool) * kHkv * kHd * 2 +
+                                  static_cast<size_t>(kIdxPool) * kHkv * sizeof(__half) * 2;
+constexpr size_t kKvK8V4BlockBytes = static_cast<size_t>(kIdxPool) * kHkv * kHd +
+                                     static_cast<size_t>(kIdxPool) * kHkv * kV4WordsPerHead * sizeof(uint32_t) +
+                                     static_cast<size_t>(kIdxPool) * kHkv * kV4GroupsPerHead * sizeof(__half2) +
+                                     static_cast<size_t>(kIdxPool) * kHkv * sizeof(__half);
+
+static_assert(kKvFp16BlockBytes == 8192 && (kKvFp16BlockBytes % 16) == 0);
+static_assert(kKv8BlockBytes == 4128 && (kKv8BlockBytes % 16) == 0);
+static_assert(kKvK8V4BlockBytes == 3344 && (kKvK8V4BlockBytes % 16) == 0);
+
+__host__ __device__ constexpr size_t kv_block_bytes(int mode) {
+    return mode == kKvFp16 ? kKvFp16BlockBytes : (mode == kKv8 ? kKv8BlockBytes : kKvK8V4BlockBytes);
+}
+
 struct KvView {
     const __half* kc = nullptr;
     const __half* vc = nullptr;
@@ -62,6 +89,58 @@ struct KvMut {
     uint32_t* vq4 = nullptr;
     __half2* vs4 = nullptr;
 };
+
+template <int MODE>
+__device__ __forceinline__ KvMut kv_slot_mut(uint8_t* blocks, int slot) {
+    uint8_t* p = blocks + static_cast<size_t>(slot) * kv_block_bytes(MODE);
+    KvMut kv{};
+    if constexpr (MODE == kKvFp16) {
+        kv.kc = reinterpret_cast<__half*>(p);
+        kv.vc = reinterpret_cast<__half*>(p + static_cast<size_t>(kIdxPool) * kHkv * kHd * sizeof(__half));
+    } else if constexpr (MODE == kKv8) {
+        constexpr size_t kq_b = static_cast<size_t>(kIdxPool) * kHkv * kHd;
+        constexpr size_t ks_b = static_cast<size_t>(kIdxPool) * kHkv * sizeof(__half);
+        kv.kq = reinterpret_cast<int8_t*>(p);
+        kv.vq = reinterpret_cast<int8_t*>(p + kq_b);
+        kv.ks = reinterpret_cast<__half*>(p + 2 * kq_b);
+        kv.vs = reinterpret_cast<__half*>(p + 2 * kq_b + ks_b);
+    } else {
+        constexpr size_t kq_b = static_cast<size_t>(kIdxPool) * kHkv * kHd;
+        constexpr size_t vq4_b = static_cast<size_t>(kIdxPool) * kHkv * kV4WordsPerHead * sizeof(uint32_t);
+        constexpr size_t vs4_b = static_cast<size_t>(kIdxPool) * kHkv * kV4GroupsPerHead * sizeof(__half2);
+        kv.kq = reinterpret_cast<int8_t*>(p);
+        kv.vq4 = reinterpret_cast<uint32_t*>(p + kq_b);
+        kv.vs4 = reinterpret_cast<__half2*>(p + kq_b + vq4_b);
+        kv.ks = reinterpret_cast<__half*>(p + kq_b + vq4_b + vs4_b);
+    }
+    return kv;
+}
+
+template <int MODE>
+__device__ __forceinline__ KvView kv_slot_view(const uint8_t* blocks, int slot) {
+    const uint8_t* p = blocks + static_cast<size_t>(slot) * kv_block_bytes(MODE);
+    KvView kv{};
+    if constexpr (MODE == kKvFp16) {
+        kv.kc = reinterpret_cast<const __half*>(p);
+        kv.vc = reinterpret_cast<const __half*>(p + static_cast<size_t>(kIdxPool) * kHkv * kHd * sizeof(__half));
+    } else if constexpr (MODE == kKv8) {
+        constexpr size_t kq_b = static_cast<size_t>(kIdxPool) * kHkv * kHd;
+        constexpr size_t ks_b = static_cast<size_t>(kIdxPool) * kHkv * sizeof(__half);
+        kv.kq = reinterpret_cast<const int8_t*>(p);
+        kv.vq = reinterpret_cast<const int8_t*>(p + kq_b);
+        kv.ks = reinterpret_cast<const __half*>(p + 2 * kq_b);
+        kv.vs = reinterpret_cast<const __half*>(p + 2 * kq_b + ks_b);
+    } else {
+        constexpr size_t kq_b = static_cast<size_t>(kIdxPool) * kHkv * kHd;
+        constexpr size_t vq4_b = static_cast<size_t>(kIdxPool) * kHkv * kV4WordsPerHead * sizeof(uint32_t);
+        constexpr size_t vs4_b = static_cast<size_t>(kIdxPool) * kHkv * kV4GroupsPerHead * sizeof(__half2);
+        kv.kq = reinterpret_cast<const int8_t*>(p);
+        kv.vq4 = reinterpret_cast<const uint32_t*>(p + kq_b);
+        kv.vs4 = reinterpret_cast<const __half2*>(p + kq_b + vq4_b);
+        kv.ks = reinterpret_cast<const __half*>(p + kq_b + vq4_b + vs4_b);
+    }
+    return kv;
+}
 
 __device__ __forceinline__ float kv_warp_max(float v) {
 #pragma unroll
@@ -247,8 +326,8 @@ struct KvValPrefetch<kKvK8V4> {
 
 template <int MODE>
 __device__ __forceinline__ void attn_prep_head_kv(int head, int c, const float* qg, const float* kin, const float* vin,
-                                                  const float* qw, const float* kw, float* qout, KvMut kv, int pos0,
-                                                  float eps, float theta_scale) {
+                                                  const float* qw, const float* kw, float* qout, KvMut kv, int rope_pos,
+                                                  int kv_pos, float eps, float theta_scale) {
     const int lane = threadIdx.x & 31;
     const bool isk = head >= kHq;
     const int hh = isk ? head - kHq : head;
@@ -266,9 +345,8 @@ __device__ __forceinline__ void attn_prep_head_kv(int head, int c, const float* 
     const float inv = rsqrtf(ss / static_cast<float>(kHd) + eps);
 #pragma unroll
     for (int j = 0; j < 8; ++j) vals[j] = __fmul_rn(__fmul_rn(inv, vals[j]), w[lane + 32 * j]);
-    const int pos = pos0 + c;
     static_assert(kNRot == 64, "lane i rotates the pair (i, i + 32) in vals[0], vals[1]");
-    const float theta = __fmul_rn(static_cast<float>(pos), powf(theta_scale, static_cast<float>(lane)));
+    const float theta = __fmul_rn(static_cast<float>(rope_pos), powf(theta_scale, static_cast<float>(lane)));
     const float cs = cosf(theta), sn = sinf(theta);
     const float x0 = vals[0], x1 = vals[1];
     vals[0] = __fsub_rn(__fmul_rn(x0, cs), __fmul_rn(x1, sn));
@@ -279,7 +357,7 @@ __device__ __forceinline__ void attn_prep_head_kv(int head, int c, const float* 
         for (int j = 0; j < 8; ++j) dst[lane + 32 * j] = vals[j];
     } else {
         const float* vsrc = vin + static_cast<size_t>(c) * kHkv * kHd + hh * kHd;
-        kv_store_head<MODE>(kv, pos, hh, vals, vsrc, lane);
+        kv_store_head<MODE>(kv, kv_pos, hh, vals, vsrc, lane);
     }
 }
 
@@ -290,20 +368,48 @@ __global__ void __launch_bounds__(256) k_attn_prep_kv(const float* qg, const flo
                                                       float eps, float theta_scale) {
     const int head = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (head >= kHq + kHkv) return;
-    attn_prep_head_kv<MODE>(head, blockIdx.y, qg, kin, vin, qw, kw, qout, kv, pos0, eps, theta_scale);
+    const int pos = pos0 + blockIdx.y;
+    attn_prep_head_kv<MODE>(head, blockIdx.y, qg, kin, vin, qw, kw, qout, kv, pos, pos, eps, theta_scale);
 }
 
 // Key/value heads alone (used by mtp_fill). grid T, 32 * Hkv threads.
 template <int MODE>
 __global__ void __launch_bounds__(32 * kHkv) k_attn_keys_kv(const float* kin, const float* vin, const float* kw,
                                                             KvMut kv, int pos0, float eps, float theta_scale) {
-    attn_prep_head_kv<MODE>(kHq + (threadIdx.x >> 5), blockIdx.x, nullptr, kin, vin, nullptr, kw, nullptr, kv, pos0,
+    const int pos = pos0 + blockIdx.x;
+    attn_prep_head_kv<MODE>(kHq + (threadIdx.x >> 5), blockIdx.x, nullptr, kin, vin, nullptr, kw, nullptr, kv, pos, pos,
                             eps, theta_scale);
 }
 
-// Dense causal attention for all KV modes. grid (Hq / kAttnNr, T), 256 threads.
+// Tiered versions: write each token into its packed VRAM block slot (write_slots[(pos >> 2) - b0], sub = pos & 3).
 template <int MODE>
-__global__ void __launch_bounds__(256) k_attn_kv(const float* q, KvView kv, const float* qg, float* y, int pos0) {
+__global__ void __launch_bounds__(256) k_attn_prep_tiered(const float* qg, const float* kin, const float* vin,
+                                                          const float* qw, const float* kw, float* qout,
+                                                          uint8_t* blocks, const int* write_slots, int b0, int pos0,
+                                                          float eps, float theta_scale) {
+    const int head = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (head >= kHq + kHkv) return;
+    const int pos = pos0 + blockIdx.y;
+    KvMut kv{};
+    if (head >= kHq) kv = kv_slot_mut<MODE>(blocks, write_slots[(pos >> 2) - b0]);
+    attn_prep_head_kv<MODE>(head, blockIdx.y, qg, kin, vin, qw, kw, qout, kv, pos, pos & (kIdxPool - 1), eps,
+                            theta_scale);
+}
+
+template <int MODE>
+__global__ void __launch_bounds__(32 * kHkv) k_attn_keys_tiered(const float* kin, const float* vin, const float* kw,
+                                                                uint8_t* blocks, const int* write_slots, int b0,
+                                                                int pos0, float eps, float theta_scale) {
+    const int pos = pos0 + blockIdx.x;
+    const KvMut kv = kv_slot_mut<MODE>(blocks, write_slots[(pos >> 2) - b0]);
+    attn_prep_head_kv<MODE>(kHq + (threadIdx.x >> 5), blockIdx.x, nullptr, kin, vin, nullptr, kw, nullptr, kv, pos,
+                            pos & (kIdxPool - 1), eps, theta_scale);
+}
+
+// Dense causal attention shared body (untiered or tiered dense prefix slots 0..kKvDenseBlocks-1).
+template <int MODE, bool TIERED>
+__device__ __forceinline__ void attn_dense_impl(const float* q, KvView kv, const uint8_t* blocks, const float* qg,
+                                                float* y, int pos0) {
     __shared__ float sm_m[8][kAttnNr];
     __shared__ float sm_l[8][kAttnNr];
     __shared__ float sm_o[8][kAttnNr][kHd];
@@ -327,8 +433,15 @@ __global__ void __launch_bounds__(256) k_attn_kv(const float* q, KvView kv, cons
     }
     for (int t = warp; t < seq; t += 8) {
         float kf[8], vf[8];
-        kv_load_k8<MODE>(kv, t, g, lane, kf);
-        kv_load_v8<MODE>(kv, t, g, lane, vf);
+        if constexpr (TIERED) {
+            const KvView bv = kv_slot_view<MODE>(blocks, t >> 2);
+            const int sub = t & (kIdxPool - 1);
+            kv_load_k8<MODE>(bv, sub, g, lane, kf);
+            kv_load_v8<MODE>(bv, sub, g, lane, vf);
+        } else {
+            kv_load_k8<MODE>(kv, t, g, lane, kf);
+            kv_load_v8<MODE>(kv, t, g, lane, vf);
+        }
         float dots[kAttnNr];
 #pragma unroll
         for (int r = 0; r < kAttnNr; ++r) {
@@ -379,6 +492,18 @@ __global__ void __launch_bounds__(256) k_attn_kv(const float* q, KvView kv, cons
         const float gate = qg[static_cast<size_t>(c) * kHq * 2 * kHd + h * 2 * kHd + kHd + dd];
         y[static_cast<size_t>(c) * kHq * kHd + h * kHd + dd] = __fmul_rn(g_sigmoid(gate), val);
     }
+}
+
+// Dense causal attention for all KV modes. grid (Hq / kAttnNr, T), 256 threads.
+template <int MODE>
+__global__ void __launch_bounds__(256) k_attn_kv(const float* q, KvView kv, const float* qg, float* y, int pos0) {
+    attn_dense_impl<MODE, false>(q, kv, nullptr, qg, y, pos0);
+}
+
+template <int MODE>
+__global__ void __launch_bounds__(256) k_attn_dense_tiered(const float* q, const uint8_t* blocks, const float* qg,
+                                                           float* y, int pos0) {
+    attn_dense_impl<MODE, true>(q, KvView{}, blocks, qg, y, pos0);
 }
 
 // ---- Raw indexer key ring (kIdxRawRing entries per attention layer)
@@ -468,6 +593,32 @@ __global__ void __launch_bounds__(256) k_idx_save_from_ring(const __half* ring, 
         const int d = i % kIdxHd;
         dst[i] = ring[static_cast<size_t>((base + r) & kIdxRawMask) * kIdxHd + d];
     }
+}
+
+static_assert(kv_block_bytes(kKvFp16) % 16 == 0 && kv_block_bytes(kKv8) % 16 == 0 &&
+                  kv_block_bytes(kKvK8V4) % 16 == 0,
+              "tiered KV blocks must be 16-byte aligned for uint4 scatter/gather");
+
+// Copies gridDim.x contiguous blocks from `src` (device staging) into `blocks[slots[i]]`.
+// block_u4 = kv_block_bytes(mode) / 16.
+__global__ void __launch_bounds__(256) k_kv_scatter(const uint8_t* __restrict__ src, uint8_t* __restrict__ blocks,
+                                                    const int* __restrict__ slots, int block_u4) {
+    const int i = blockIdx.x;
+    const size_t stride = static_cast<size_t>(block_u4);
+    const uint4* s = reinterpret_cast<const uint4*>(src) + static_cast<size_t>(i) * stride;
+    uint4* d = reinterpret_cast<uint4*>(blocks) + static_cast<size_t>(slots[i]) * stride;
+    for (int j = threadIdx.x; j < block_u4; j += blockDim.x) d[j] = s[j];
+}
+
+// Copies gridDim.x blocks from `blocks[slots[i]]` contiguously into `dst` (device staging).
+// block_u4 = kv_block_bytes(mode) / 16.
+__global__ void __launch_bounds__(256) k_kv_gather(const uint8_t* __restrict__ blocks, uint8_t* __restrict__ dst,
+                                                   const int* __restrict__ slots, int block_u4) {
+    const int i = blockIdx.x;
+    const size_t stride = static_cast<size_t>(block_u4);
+    const uint4* s = reinterpret_cast<const uint4*>(blocks) + static_cast<size_t>(slots[i]) * stride;
+    uint4* d = reinterpret_cast<uint4*>(dst) + static_cast<size_t>(i) * stride;
+    for (int j = threadIdx.x; j < block_u4; j += blockDim.x) d[j] = s[j];
 }
 
 }  // namespace

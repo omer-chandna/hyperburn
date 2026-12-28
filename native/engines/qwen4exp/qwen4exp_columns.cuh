@@ -116,10 +116,12 @@ __device__ __forceinline__ void half8(const uint4& raw, float* f) {
 }
 
 // SPARSE: the keys are the cells of the column's kIdxTopBlocks blocks in sel, then those after the last whole block;
-// otherwise sel is not read. grid (Hkv, T), 256 threads.
-template <bool SPARSE, int MODE>
-__device__ __forceinline__ void attn_columns_impl(const float* q, KvView kv, const float* qg, const int* sel, float* y,
-                                                  int pos0) {
+// otherwise sel is not read. TIERED: reads packed 4-token blocks from `blocks` using `sel` as VRAM slot indices (and
+// `tail_slots[c]` for the open-block tail when SPARSE; dense blocks 0..kKvDenseBlocks-1 live in slots 0..).
+// grid (Hkv, T), 256 threads.
+template <bool SPARSE, int MODE, bool TIERED>
+__device__ __forceinline__ void attn_columns_impl(const float* q, KvView kv, const uint8_t* blocks, const float* qg,
+                                                  const int* sel, const int* tail_slots, float* y, int pos0) {
     constexpr int H = kAttnHeads, K = kAttnKeys;
     constexpr int kMerged = 4;  // heads whose warps' sums are merged at a time: shared memory has no room for all
     __shared__ float sm_m[8][H];
@@ -134,8 +136,25 @@ __device__ __forceinline__ void attn_columns_impl(const float* q, KvView kv, con
     const int tail = seen & (kIdxPool - 1);  // cells after the last pooled block
     const int n_cells = SPARSE ? kIdxTopK + tail : seen;
     const int* sel_c = sel + static_cast<size_t>(c) * kIdxTopBlocks;
-    const auto tok_at = [&](int u) {
+    [[maybe_unused]] const int tail_slot = (TIERED && SPARSE && tail > 0) ? tail_slots[c] : 0;
+    [[maybe_unused]] const auto tok_at = [&](int u) {
         return SPARSE ? (u < kIdxTopK ? sel_c[u >> 2] * kIdxPool + (u & 3) : seen - tail + (u - kIdxTopK)) : u;
+    };
+    [[maybe_unused]] const auto tiered_at = [&](int u, KvView& out_kv, int& out_sub) {
+        int slot;
+        if constexpr (SPARSE) {
+            if (u < kIdxTopK) {
+                slot = sel_c[u >> 2];
+                out_sub = u & 3;
+            } else {
+                slot = tail_slot;
+                out_sub = u - kIdxTopK;
+            }
+        } else {
+            slot = u >> 2;
+            out_sub = u & 3;
+        }
+        out_kv = kv_slot_view<MODE>(blocks, slot);
     };
     float qr[H][8], acc[H][8], l[H], dots[H * K];
 #pragma unroll
@@ -168,10 +187,18 @@ __device__ __forceinline__ void attn_columns_impl(const float* q, KvView kv, con
         KvValPrefetch<MODE> vraw[K];
 #pragma unroll
         for (int i = 0; i < K; ++i) {
-            const int t = tok_at(u + 8 * i);
-            vraw[i].load(kv, t, g, lane);
             float kf[8];
-            kv_load_k8<MODE>(kv, t, g, lane, kf);
+            if constexpr (TIERED) {
+                KvView bv;
+                int sub;
+                tiered_at(u + 8 * i, bv, sub);
+                vraw[i].load(bv, sub, g, lane);
+                kv_load_k8<MODE>(bv, sub, g, lane, kf);
+            } else {
+                const int t = tok_at(u + 8 * i);
+                vraw[i].load(kv, t, g, lane);
+                kv_load_k8<MODE>(kv, t, g, lane, kf);
+            }
 #pragma unroll
             for (int r = 0; r < H; ++r) dots[r * K + i] = dot(kf, r);
         }
@@ -206,10 +233,18 @@ __device__ __forceinline__ void attn_columns_impl(const float* q, KvView kv, con
     for (int r = 0; r < H; ++r) m[r] = __shfl_sync(0xffffffff, head_max, r * K);
 #pragma unroll 1
     for (; u < n_cells; u += 8) {  // the last keys, one by one
-        const int t = tok_at(u);
         float kf[8], vf[8];
-        kv_load_k8<MODE>(kv, t, g, lane, kf);
-        kv_load_v8<MODE>(kv, t, g, lane, vf);
+        if constexpr (TIERED) {
+            KvView bv;
+            int sub;
+            tiered_at(u, bv, sub);
+            kv_load_k8<MODE>(bv, sub, g, lane, kf);
+            kv_load_v8<MODE>(bv, sub, g, lane, vf);
+        } else {
+            const int t = tok_at(u);
+            kv_load_k8<MODE>(kv, t, g, lane, kf);
+            kv_load_v8<MODE>(kv, t, g, lane, vf);
+        }
 #pragma unroll
         for (int r = 0; r < H; ++r) {
             const float d = akd::qg_warp_sum(dot(kf, r));
@@ -258,7 +293,14 @@ __device__ __forceinline__ void attn_columns_impl(const float* q, KvView kv, con
 template <bool SPARSE, int MODE = kKvFp16>
 __global__ void __launch_bounds__(256) k_attn_columns_kv(const float* q, KvView kv, const float* qg, const int* sel,
                                                          float* y, int pos0) {
-    attn_columns_impl<SPARSE, MODE>(q, kv, qg, sel, y, pos0);
+    attn_columns_impl<SPARSE, MODE, false>(q, kv, nullptr, qg, sel, nullptr, y, pos0);
+}
+
+template <bool SPARSE, int MODE = kKvFp16>
+__global__ void __launch_bounds__(256) k_attn_columns_tiered(const float* q, const uint8_t* blocks, const float* qg,
+                                                             const int* sel_slots, const int* tail_slots, float* y,
+                                                             int pos0) {
+    attn_columns_impl<SPARSE, MODE, true>(q, KvView{}, blocks, qg, sel_slots, tail_slots, y, pos0);
 }
 
 // Legacy fp16 entry point kept for check_ops.cu backward compatibility.
@@ -268,7 +310,7 @@ __global__ void __launch_bounds__(256) k_attn_columns(const float* q, const __ha
     KvView kv{};
     kv.kc = kc;
     kv.vc = vc;
-    attn_columns_impl<SPARSE, kKvFp16>(q, kv, qg, sel, y, pos0);
+    attn_columns_impl<SPARSE, kKvFp16, false>(q, kv, nullptr, qg, sel, nullptr, y, pos0);
 }
 
 }  // namespace

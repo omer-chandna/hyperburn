@@ -507,3 +507,28 @@ fn a_measured_speed_counts_in_place_of_the_estimate() {
     assert_eq!(get(Some(40.0)), rows(&[("c", c)]), "c is fast enough");
     assert_eq!(get(None), rows(&[("c", c), ("a", a), ("b", b)]));
 }
+
+#[test]
+fn qwen4exp_ram_tiered_kv_raises_usable_context_to_256k() {
+    let mut m = model(
+        "qwen4-35b-a3b",
+        256,
+        vec![quant(
+            "UD-Q4_K_M",
+            "Q4_K_M",
+            2_560 * MIB,
+            20 * GIB,
+            11 * GIB,
+        )],
+    );
+    m.engine = "qwen4exp".into();
+    m.kv_bytes_per_token_fp16 = 23_232;
+    m.max_context = 262_144;
+    // Author's 8 GB VRAM / 20 GB free RAM: 256K fits via RAM-tiered KV.
+    let (fit, _, ctx) = plan_preview(&m, &m.quants[0], &budget(7.4, 20));
+    assert_eq!(fit, FitClass::GpuRam);
+    assert_eq!(ctx, 262_144);
+    // With only 4 GB free RAM, 256K KV (~5.7 GiB) does not fit in RAM, so ctx falls back.
+    let (_, _, ctx_low_ram) = plan_preview(&m, &m.quants[0], &budget(7.4, 4));
+    assert!(ctx_low_ram < 262_144, "got {ctx_low_ram}");
+}

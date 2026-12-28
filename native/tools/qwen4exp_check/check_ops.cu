@@ -2792,6 +2792,165 @@ static void check_kv_modes(std::mt19937& rng) {
     CK(cudaFree(dvs4_2));
 }
 
+static void check_kv_tiered(std::mt19937& rng) {
+    using namespace q4x;
+    const float eps = 1e-6f;
+    const float theta_scale = std::pow(1e7f, -2.0f / static_cast<float>(kNRot));
+    const std::vector<float> qw = randn(kHd, rng, 0.3f, 1.0f);
+    const std::vector<float> kw = randn(kHd, rng, 0.3f, 1.0f);
+
+    // 1. Dense tiered (blocks 0..10 in slots 0..10): k_attn_prep_tiered, k_attn_keys_tiered,
+    //    k_attn_dense_tiered, and k_attn_columns_tiered<false, M> must match untiered bitwise.
+    {
+        constexpr int T = 40;
+        constexpr int n_blks = (T + kIdxPool - 1) / kIdxPool;
+        Pool m;
+        const float* dqg = m.to(randn(T * kHq * 2 * kHd, rng));
+        const float* dkin = m.to(randn(T * kHkv * kHd, rng));
+        const float* dvin = m.to(randn(T * kHkv * kHd, rng));
+        const float *dqw = m.to(qw), *dkw = m.to(kw);
+        float *dqf_ref = m.n<float>(T * kHq * kHd), *dqf_got = m.n<float>(T * kHq * kHd);
+        float *dy_ref = m.n<float>(T * kHq * kHd), *dy_t1 = m.n<float>(T * kHq * kHd),
+              *dy_t2 = m.n<float>(T * kHq * kHd);
+        __half *dkc = m.n<__half>(T * kHkv * kHd), *dvc = m.n<__half>(T * kHkv * kHd);
+        int8_t *dkq = m.n<int8_t>(T * kHkv * kHd), *dvq = m.n<int8_t>(T * kHkv * kHd);
+        __half *dks = m.n<__half>(T * kHkv), *dvs = m.n<__half>(T * kHkv);
+        uint32_t* dvq4 = m.n<uint32_t>(T * kHkv * kV4WordsPerHead);
+        __half2* dvs4 = m.n<__half2>(T * kHkv * kV4GroupsPerHead);
+        uint8_t* dblks = m.n<uint8_t>(static_cast<size_t>(n_blks) * kv_block_bytes(kKvFp16));
+        uint8_t* dblks2 = m.n<uint8_t>(static_cast<size_t>(n_blks) * kv_block_bytes(kKvFp16));
+        std::vector<int> wslots(n_blks);
+        std::iota(wslots.begin(), wslots.end(), 0);
+        const int* dws = m.to(wslots);
+
+        auto run_dense = [&](auto mode_tag, const char* name) {
+            constexpr int M = decltype(mode_tag)::value;
+            KvMut kvm{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+            KvView kvv{dkc, dvc, dkq, dks, dvq, dvs, dvq4, dvs4};
+            k_attn_prep_kv<M><<<dim3((kHq + kHkv + 7) / 8, T), 256>>>(dqg, dkin, dvin, dqw, dkw, dqf_ref, kvm, 0, eps,
+                                                                      theta_scale);
+            k_attn_kv<M><<<dim3(kHq / kAttnNr, T), 256>>>(dqf_ref, kvv, dqg, dy_ref, 0);
+
+            k_attn_prep_tiered<M><<<dim3((kHq + kHkv + 7) / 8, T), 256>>>(dqg, dkin, dvin, dqw, dkw, dqf_got, dblks,
+                                                                          dws, 0, 0, eps, theta_scale);
+            k_attn_keys_tiered<M><<<T, kHkv * 32>>>(dkin, dvin, dkw, dblks2, dws, 0, 0, eps, theta_scale);
+            k_attn_dense_tiered<M><<<dim3(kHq / kAttnNr, T), 256>>>(dqf_got, dblks, dqg, dy_t1, 0);
+            k_attn_columns_tiered<false, M><<<dim3(kHkv, T), 256>>>(dqf_got, dblks2, dqg, nullptr, nullptr, dy_t2, 0);
+            CK(cudaGetLastError());
+
+            const auto yref = to_host(dy_ref, T * kHq * kHd);
+            const auto yt1 = to_host(dy_t1, T * kHq * kHd);
+            const auto yt2 = to_host(dy_t2, T * kHq * kHd);
+            expect_bits(std::string("kv tiered ") + name + " dense == untiered", yt1.data(), yref.data(), yref.size());
+            expect_bits(std::string("kv tiered ") + name + " cols+keys == untiered", yt2.data(), yref.data(),
+                        yref.size());
+        };
+        run_dense(std::integral_constant<int, kKvFp16>{}, "fp16");
+        run_dense(std::integral_constant<int, kKv8>{}, "kv8");
+        run_dense(std::integral_constant<int, kKvK8V4>{}, "k8v4");
+    }
+
+    // 2. Sparse tiered with scrambled logical-block -> physical-slot mapping across all mod-4 tails.
+    {
+        constexpr int kSpPos = 2051, kSpT = 4, kSpN = kSpPos + kSpT;
+        constexpr int kNBlks = (kSpN + kIdxPool - 1) / kIdxPool;  // 514 blocks
+        Pool sp;
+        const float* sqg = sp.to(randn(static_cast<size_t>(kSpT) * kHq * 2 * kHd, rng));
+        const float* sq = sp.to(randn(static_cast<size_t>(kSpT) * kHq * kHd, rng));
+        const float* sk = sp.to(randn(static_cast<size_t>(kSpN) * kHkv * kHd, rng));
+        const float* sv = sp.to(randn(static_cast<size_t>(kSpN) * kHkv * kHd, rng));
+        const float* skw = sp.to(kw);
+
+        std::vector<int> blk_to_slot(kNBlks);
+        std::iota(blk_to_slot.begin(), blk_to_slot.end(), 0);
+        std::shuffle(blk_to_slot.begin(), blk_to_slot.end(), rng);
+        const int* dws = sp.to(blk_to_slot);
+
+        std::vector<int> sel(static_cast<size_t>(kSpT) * kIdxTopBlocks);
+        std::vector<int> sel_slots(static_cast<size_t>(kSpT) * kIdxTopBlocks);
+        std::vector<int> tail_slots(kSpT, 0);
+        for (int c = 0; c < kSpT; ++c) {
+            std::vector<int> all((kSpPos + c + 1) / kIdxPool);
+            std::iota(all.begin(), all.end(), 0);
+            std::shuffle(all.begin(), all.end(), rng);
+            std::sort(all.begin(), all.begin() + kIdxTopBlocks);
+            for (int i = 0; i < kIdxTopBlocks; ++i) {
+                const int blk = all[i];
+                sel[static_cast<size_t>(c) * kIdxTopBlocks + i] = blk;
+                sel_slots[static_cast<size_t>(c) * kIdxTopBlocks + i] = blk_to_slot[blk];
+            }
+            const int tail = (kSpPos + c + 1) & (kIdxPool - 1);
+            tail_slots[c] = tail > 0 ? blk_to_slot[(kSpPos + c) >> 2] : 0;
+        }
+        const int* dsel = sp.to(sel);
+        const int* dsel_slots = sp.to(sel_slots);
+        const int* dtail_slots = sp.to(tail_slots);
+
+        __half *skc = sp.n<__half>(kSpN * kHkv * kHd), *svc = sp.n<__half>(kSpN * kHkv * kHd);
+        int8_t *skq = sp.n<int8_t>(kSpN * kHkv * kHd), *svq = sp.n<int8_t>(kSpN * kHkv * kHd);
+        __half *sks = sp.n<__half>(kSpN * kHkv), *svs = sp.n<__half>(kSpN * kHkv);
+        uint32_t* svq4 = sp.n<uint32_t>(kSpN * kHkv * kV4WordsPerHead);
+        __half2* svs4 = sp.n<__half2>(kSpN * kHkv * kV4GroupsPerHead);
+        uint8_t* dblks = sp.n<uint8_t>(static_cast<size_t>(kNBlks) * kv_block_bytes(kKvFp16));
+        float *sy_ref = sp.n<float>(kSpT * kHq * kHd), *sy_got = sp.n<float>(kSpT * kHq * kHd);
+
+        auto run_sparse = [&](auto mode_tag, const char* name) {
+            constexpr int M = decltype(mode_tag)::value;
+            KvMut skvm{skc, svc, skq, sks, svq, svs, svq4, svs4};
+            KvView skvv{skc, svc, skq, sks, svq, svs, svq4, svs4};
+            k_attn_keys_kv<M><<<kSpN, kHkv * 32>>>(sk, sv, skw, skvm, 0, eps, theta_scale);
+            k_attn_columns_kv<true, M><<<dim3(kHkv, kSpT), 256>>>(sq, skvv, sqg, dsel, sy_ref, kSpPos);
+
+            k_attn_keys_tiered<M><<<kSpN, kHkv * 32>>>(sk, sv, skw, dblks, dws, 0, 0, eps, theta_scale);
+            k_attn_columns_tiered<true, M><<<dim3(kHkv, kSpT), 256>>>(sq, dblks, sqg, dsel_slots, dtail_slots, sy_got,
+                                                                      kSpPos);
+            CK(cudaGetLastError());
+            const auto yref = to_host(sy_ref, kSpT * kHq * kHd);
+            const auto ygot = to_host(sy_got, kSpT * kHq * kHd);
+            expect_bits(std::string("kv tiered ") + name + " sparse scrambled == untiered", ygot.data(), yref.data(),
+                        yref.size());
+        };
+        run_sparse(std::integral_constant<int, kKvFp16>{}, "fp16");
+        run_sparse(std::integral_constant<int, kKv8>{}, "kv8");
+        run_sparse(std::integral_constant<int, kKvK8V4>{}, "k8v4");
+
+        // 3. k_kv_gather + k_kv_scatter round-trip bitwise across all 3 block sizes.
+        for (int mode : {kKvFp16, kKv8, kKvK8V4}) {
+            const size_t blk_b = kv_block_bytes(mode);
+            const int blk_u4 = static_cast<int>(blk_b / 16);
+            constexpr int n_test = 17;
+            std::vector<int> slots(kNBlks);
+            std::iota(slots.begin(), slots.end(), 0);
+            std::shuffle(slots.begin(), slots.end(), rng);
+            slots.resize(n_test);
+            const int* dslots = sp.to(slots);
+            std::vector<uint8_t> init_data(static_cast<size_t>(kNBlks) * blk_b);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            for (uint8_t& b : init_data) b = static_cast<uint8_t>(byte_dist(rng));
+            uint8_t* dpool_a = sp.to(init_data);
+            uint8_t* dstage = sp.n<uint8_t>(static_cast<size_t>(n_test) * blk_b);
+            uint8_t* dpool_b = sp.n<uint8_t>(static_cast<size_t>(kNBlks) * blk_b);
+            CK(cudaMemset(dpool_b, 0, static_cast<size_t>(kNBlks) * blk_b));
+            k_kv_gather<<<n_test, 256>>>(dpool_a, dstage, dslots, blk_u4);
+            k_kv_scatter<<<n_test, 256>>>(dstage, dpool_b, dslots, blk_u4);
+            CK(cudaGetLastError());
+            const auto got_b = to_host(dpool_b, static_cast<size_t>(kNBlks) * blk_b);
+            long mism = 0;
+            for (int sl : slots) {
+                for (size_t k = 0; k < blk_b; ++k) {
+                    if (got_b[static_cast<size_t>(sl) * blk_b + k] != init_data[static_cast<size_t>(sl) * blk_b + k]) {
+                        ++mism;
+                    }
+                }
+            }
+            std::printf("%-52s %8zu bytes, bitwise: %ld mismatches\n",
+                        (std::string("kv tiered gather+scatter mode ") + std::to_string(mode)).c_str(),
+                        static_cast<size_t>(n_test) * blk_b, mism);
+            g_bad += mism;
+        }
+    }
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -2837,6 +2996,7 @@ int main() {
     check_draft_keys(rng);
     check_sampling(rng);
     check_kv_modes(rng);
+    check_kv_tiered(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;
