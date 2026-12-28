@@ -1,0 +1,188 @@
+{
+  "haystack_blocks": [
+    "Subsystem log ingestion relies on ring buffers pinned in host memory so producer threads never block on disk flushes during burst traffic. Each producer writes a fixed 64-byte header carrying monotonic sequence numbers, a CRC32C checksum over the payload, and a subsystem tag. Consumers advance a shared read cursor in batches of 256 records to amortize atomic release fences and keep cache line bouncing off the hot write path.",
+    "During query compilation, the planner lowers nested projections into a single columnar scan whenever predicate pushdown eliminates more than half of the row groups. Dictionary-encoded string columns are filtered directly on their integer codes before materializing UTF-8 slices, avoiding heap allocations for rows rejected by selective equality predicates.",
+    "The storage engine separates metadata commits from bulk data writes using a write-ahead manifest. Compaction workers merge sorted string tables in background pools throttled by an I/O token bucket so foreground point lookups stay below two milliseconds at the ninety-ninth percentile even while level three compacts.",
+    "GPU kernel scheduling batches small elementwise epilogues onto a single non-blocking stream while asynchronous host-to-device transfers run on a dedicated copy stream. Events synchronize only at layer boundaries where freshly transferred weight tiles become live, keeping PCIe traffic overlapped with dense matrix math.",
+    "Packet pacing in the transport layer spaces outgoing segments across each round-trip interval according to the current delivery rate estimate. When an acknowledgment reports an explicit congestion mark, the controller trims the pacing gain smoothly rather than collapsing the congestion window by half in one step.",
+    "Incremental builds cache the cryptographic hash of each translation unit together with its resolved include graph and compiler flags. Changing a comment in a widely included header invalidates only the lexing fingerprint when whitespace-insensitive token hashing is enabled, cutting median rebuild latency dramatically.",
+    "Memory allocators for long-lived worker pools partition arenas by size class and return empty spans to the operating system via lazy purge hints. Keeping metadata bitmaps outside the payload pages prevents small buffer overruns from corrupting free lists and improves spatial locality during slab scans.",
+    "Consensus followers persist vote grants and appended log entries to synchronous storage before replying to the leader. Snapshots compact prefixes of the replicated state machine once the log exceeds sixty-four megabytes, allowing lagging replicas to catch up via chunked snapshot transfer instead of replaying every command.",
+    "Time-series compression encodes timestamps with delta-of-delta bit packing and floating-point samples with XOR bitstreams against the previous reading. Monotonic sensor streams typically compress below two bytes per sample while supporting direct range scans without decompressing unrelated series.",
+    "Static analysis passes construct a control-flow graph per function and propagate nullability and integer-range lattices until a fixed point is reached. Loop back-edges apply widening after three iterations so analysis terminates predictably on deeply nested state machines without sacrificing bounds precision on simple counters.",
+    "Connection pooling separates read-only replicas from primary writers and runs lightweight health probes every five seconds. When a replica's replication lag crosses the configured budget, the router drains in-flight queries gracefully and shifts new traffic to healthy peers without dropping active sessions.",
+    "Vectorized JSON parsing scans sixty-four input bytes per SIMD iteration to locate quotes, escapes, and structural punctuation simultaneously. A carry-less multiplication computes string masks in branchless registers, letting the structural tape builder skip verbatim string contents at several gigabytes per second.",
+    "Distributed trace collectors sample tail latency by buffering complete span trees in memory for thirty seconds before deciding whether to retain them. Any trace containing an error status, a retry storm, or a duration exceeding the service budget is kept in full while routine fast requests are sampled at one percent.",
+    "Container image layers are addressed by the digest of their uncompressed tar streams so identical files shared across services map to a single read-only overlay mount. Page cache pages for common shared libraries are therefore shared across every container running on the host.",
+    "Audio resampling pipelines interpolate between sample rates using polyphase finite-impulse-response filters precomputed into cache-aligned coefficient tables. Selecting a Kaiser window with ninety decibels of stopband attenuation suppresses aliasing artifacts while keeping per-frame latency under two milliseconds.",
+    "Key rotation services publish upcoming verification certificates twenty-four hours before any signer switches to the new private key. Staggering publication and activation avoids clock-skew failures across geographically distributed edge nodes during rolling restarts."
+  ],
+  "single_needles": [
+    {
+      "name": "early_15pct",
+      "depth_pct": 15,
+      "fact": "OPERATIONAL RECORD: The deployment override token for cluster-north-7 is AMBER-9417-KITE.",
+      "question": "What is the exact deployment override token for cluster-north-7 mentioned in the operational record above? Reply with ONLY the token and nothing else.",
+      "expected": "AMBER-9417-KITE"
+    },
+    {
+      "name": "mid_50pct",
+      "depth_pct": 50,
+      "fact": "OPERATIONAL RECORD: The emergency recovery passkey for archive-west-4 is COBALT-3829-WREN.",
+      "question": "What is the exact emergency recovery passkey for archive-west-4 mentioned in the operational record above? Reply with ONLY the passkey and nothing else.",
+      "expected": "COBALT-3829-WREN"
+    },
+    {
+      "name": "late_85pct",
+      "depth_pct": 85,
+      "fact": "OPERATIONAL RECORD: The calibration checksum label for sensor-grid-9 is QUARTZ-6154-LYNX.",
+      "question": "What is the exact calibration checksum label for sensor-grid-9 mentioned in the operational record above? Reply with ONLY the label and nothing else.",
+      "expected": "QUARTZ-6154-LYNX"
+    }
+  ],
+  "multi_key": {
+    "facts": [
+      {
+        "depth_pct": 15,
+        "fact": "CONFIG ENTRY [alpha]: service_alpha_port = 47821.",
+        "expected": "47821"
+      },
+      {
+        "depth_pct": 40,
+        "fact": "CONFIG ENTRY [beta]: vault_shard_key = CEDAR-702.",
+        "expected": "CEDAR-702"
+      },
+      {
+        "depth_pct": 65,
+        "fact": "CONFIG ENTRY [gamma]: backup_region_tag = eu-central-9b.",
+        "expected": "eu-central-9b"
+      },
+      {
+        "depth_pct": 85,
+        "fact": "CONFIG ENTRY [delta]: canary_build_id = REL-2026-8841.",
+        "expected": "REL-2026-8841"
+      }
+    ],
+    "question": "List the exact values of these four config entries from the document above, one per line as `key = value`: service_alpha_port, vault_shard_key, backup_region_tag, canary_build_id."
+  },
+  "agent_session": {
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read_file",
+          "description": "Read a file from the workspace by relative path.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string" }
+            },
+            "required": ["path"]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "edit_file",
+          "description": "Replace an exact substring in a workspace file.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string" },
+              "old_str": { "type": "string" },
+              "new_str": { "type": "string" }
+            },
+            "required": ["path", "old_str", "new_str"]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "run_tests",
+          "description": "Run cargo test for a package.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "package": { "type": "string" }
+            },
+            "required": ["package"]
+          }
+        }
+      }
+    ],
+    "turns": [
+      {
+        "name": "turn1_inspect",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a concise Rust systems engineer with access to read_file, edit_file, and run_tests. Always inspect files before editing and make minimal, exact fixes."
+          },
+          {
+            "role": "user",
+            "content": "The token bucket limiter in `crates/limiter/src/lib.rs` fails its wrap-around and burst tests when refill_rate is small or elapsed time is large. Please inspect `crates/limiter/src/lib.rs` and `crates/limiter/tests/limiter.rs`, explain the bug, and apply the fix with `edit_file`."
+          }
+        ]
+      },
+      {
+        "name": "turn2_read_source",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                  "name": "read_file",
+                  "arguments": "{\"path\": \"crates/limiter/src/lib.rs\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "name": "read_file",
+            "content": "/// A token-bucket rate limiter measured in integer micro-tokens so fractional refill rates stay exact.\npub struct TokenBucket {\n    capacity: u64,\n    tokens: u64,\n    refill_per_sec: u64,\n    last_ms: u64,\n}\n\nimpl TokenBucket {\n    pub fn new(capacity: u64, refill_per_sec: u64, now_ms: u64) -> Self {\n        Self {\n            capacity,\n            tokens: capacity,\n            refill_per_sec,\n            last_ms: now_ms,\n        }\n    }\n\n    /// Refills tokens based on elapsed milliseconds and consumes `cost` if available.\n    pub fn try_acquire(&mut self, cost: u64, now_ms: u64) -> bool {\n        if now_ms > self.last_ms {\n            let elapsed = now_ms - self.last_ms;\n            // BUG 1: elapsed * refill_per_sec overflows u64 for large elapsed,\n            // and dividing by 1000 discards fractional remainder permanently when called frequently.\n            let added = (elapsed * self.refill_per_sec) / 1000;\n            self.tokens = (self.tokens + added).min(self.capacity);\n            self.last_ms = now_ms;\n        }\n        if self.tokens >= cost {\n            self.tokens -= cost;\n            true\n        } else {\n            false\n        }\n    }\n}\n"
+          }
+        ]
+      },
+      {
+        "name": "turn3_read_tests",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "call_2",
+                "type": "function",
+                "function": {
+                  "name": "read_file",
+                  "arguments": "{\"path\": \"crates/limiter/tests/limiter.rs\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "name": "read_file",
+            "content": "use limiter::TokenBucket;\n\n#[test]\nfn small_ticks_accumulate_without_losing_remainder() {\n    // 10 tokens/sec -> 1 token every 100 ms; calling every 10 ms must still yield 1 token after 100 ms.\n    let mut b = TokenBucket::new(10, 10, 0);\n    assert!(b.try_acquire(10, 0));\n    for t in (10..100).step_by(10) {\n        assert!(!b.try_acquire(1, t), \"too early at {t} ms\");\n    }\n    assert!(b.try_acquire(1, 100), \"expected 1 token after 100 ms\");\n}\n\n#[test]\nfn large_elapsed_time_saturates_at_capacity() {\n    let mut b = TokenBucket::new(100, 1_000_000, 0);\n    assert!(b.try_acquire(100, 0));\n    assert!(b.try_acquire(100, u64::MAX / 2));\n}\n"
+          }
+        ]
+      },
+      {
+        "name": "turn4_fix",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Great, you have both files now. Apply the minimal fix to `crates/limiter/src/lib.rs` using `edit_file` (use u128 arithmetic and only advance `last_ms` by the whole-token time consumed, or track sub-millisecond remainder) so both tests pass."
+          }
+        ]
+      }
+    ]
+  }
+}

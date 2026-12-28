@@ -27,6 +27,7 @@ tempfile = "3"
 torsion-gguf = { path = "../torsion-gguf" }
 torsion-hw = { path = "../torsion-hw" }
 torsion-plan = { path = "../torsion-plan" }
+torsion-tokenizer = { path = "../torsion-tokenizer" }
 
 [[example]]
 name = "prompt_timing"

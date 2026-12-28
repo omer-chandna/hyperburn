@@ -27,11 +27,11 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-27, M6 in progress)
+## 2. Current Status Snapshot (2026-12-28, M6 in progress)
 
 - **State:** M6 is being built on `feat/m6-speculation-kv-prefill` (no PR yet): design
   `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`, plan `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`.
-  Tasks 1–9, 16, and 17 are done, reviewed and green. Next is **Task 10 (compressed KV cache)**, then Tasks 11–15.
+  Tasks 1–11, 16, and 17 are done, reviewed and green. Next is **Task 12 (KV cache in RAM, 256K)**, then Tasks 13–15.
   Details in Track B, "M6 Detailed Progress".
 - **To resume:** on the author's PC, read `.superpowers/sdd/2026-12-26-m6-speculation-kv-prefill/HANDOFF.md` first (not
   committed, like the ledger `progress.md`, briefs and reports beside it). Without that PC the GPU tests are not
@@ -105,7 +105,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
-| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress: plan Tasks 1–10, 16 and 17 done; 11–15 open | `feat/m6-speculation-kv-prefill` |
+| **M6** | Speculative decoding, prefix cache, `k8v4` tiered KV on `qwen4exp`, perf push → **v1.0** | In progress: plan Tasks 1–11, 16 and 17 done; 12–15 open | `feat/m6-speculation-kv-prefill` |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
 ### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine-v2`)
@@ -162,7 +162,8 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | 8 measure, then tune what is slowest | Done (`docs/perf/2026-12-26-m6.md`; high-res Windows StandIn timer `41.4 -> 56.0 tok/s` Q4_K_M `+35.3%`, `35.0 -> 50.5 tok/s` Q6_K `+44.3%`; wide-pass CPU/copy overlap `150` follow-up `-7.3%` to `487 ms`, `750` `-6.5%`, `6144` warm `-4.8%` to `5.92 s`; `snapshot_slots=4` cost `+0.96%`; `qwen4exp_gpu` 60/60, `torsion-server` 3/3) |
 | 9 sampling (ABI 5) | Done (`torsion_sampling`, `set_sampling`, `native/core/sample_math.h`, `native/cuda/sample.cuh`, `toy`/`qwen35`/`qwen4exp`, `torsion-gguf` `general.sampling.*`, `torsion-server` all 3 APIs; 20,000-draw GPU+CPU chi-squared tests pass; `check_ops` 0 failures; `qwen35_gpu` 18/18 + 9/9 + 1/1; `qwen4exp` sampling/logits/gate/server 3/3) |
 | 10 compressed KV cache (`fp16` / `kv8` / `k8v4`) + raw indexer key ring | Done (`qwen4exp_kv.cuh`, `kv_mode` tunable, 32-entry raw indexer ring + 0..3 open-block keys in snapshots; ctx=32768 VRAM `4090 -> 3741 (kv8) -> 3674 (k8v4)` MiB; `check_ops` 0 failures incl. dense/sparse/keys/edge/ring; `qwen4exp_gpu` dense & sparse 2100-tok chunk/round/restore invariant, pinned hashes & logit gate unchanged, server 3/3) |
-| 11 KV quality suite & default mode, 12 tiered KV in RAM (256K), 13 speed candidates, 14 release workflow, 15 benchmarks | **Next: Task 11** |
+| 11 KV quality suite & default mode | Done (`qwen4exp_kv_quality.rs` + `bench/data/kv_quality.json`; retrieval 4/4 at 32K/128K/256K across modes, agent replay bitwise restore==fresh & valid `edit_file` calls, `kv8` llama spread `0.3778 <= 0.3886`; neither `k8v4` (`r=0.957–0.968`) nor `kv8` (`r=0.972–0.980`) cleared `0.999` due to 256-expert MoE routing floor, so default stays `fp16` per §4.7; `catalog.toml` `kv_bytes_per_token_fp16` updated to `23232`) |
+| 12 tiered KV in RAM (256K), 13 speed candidates, 14 release workflow, 15 benchmarks | **Next: Task 12** |
 
 - **Measured on `UD-Q4_K_M`, `--ctx 32768`:** speculative decoding 61.8 tok/s geomean (thinking on) and 76.5 tok/s (thinking
   off) in the quiet GPU test (plain 43.9 tok/s; goal 75; +37.5% median in alternating bench under desktop bursts; Q6_K +26.8%). A first prompt of 6,144

@@ -2027,6 +2027,7 @@ dependencies = [
  "torsion-hw",
  "torsion-plan",
  "torsion-stream",
+ "torsion-tokenizer",
 ]
 
 [[package]]
