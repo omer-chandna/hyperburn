@@ -28,8 +28,10 @@ constexpr int kProfileKinds = 3;
 constexpr int kLfuAgeDefault = 1024;    // lookups between LFU counter halvings (0 = no aging)
 constexpr std::chrono::seconds kHostWait{5};            // for the GPU, before the call fails
 constexpr std::chrono::seconds kReadLimit{10};          // for any queued read to end, before the call fails
-// How long the caller's thread may sit in the driver before the stand-in serves for it. The GPU gives up after 1 s.
-constexpr std::chrono::milliseconds kPatience{10};
+// How long the caller's thread may sit in the driver before the stand-in serves for it (a normal launch takes ~0.1 ms,
+// while Windows WDDM driver pauses block until the GPU drains queued work). The GPU gives up after 1 s.
+constexpr std::chrono::milliseconds kPatience{1};
+constexpr std::chrono::milliseconds kStandInWait{10};
 
 // Wide passes (qwen4exp_wide.cuh).
 constexpr int kLoan = 256;           // slots of the VRAM cache a prompt's copies go through

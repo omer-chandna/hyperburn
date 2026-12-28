@@ -590,7 +590,7 @@ void serve_instead(Q4Engine& e) {
             const uint64_t number = hp.number(hp.served);
             const auto t0 = std::chrono::steady_clock::now();
             while (hand_load(hy.h->posted) != number) {
-                if (hy.stand_in->wanted() || std::chrono::steady_clock::now() - t0 > kPatience) return TORSION_OK;
+                if (hy.stand_in->wanted() || std::chrono::steady_clock::now() - t0 > kStandInWait) return TORSION_OK;
                 torsion::cpu::cpu_pause();
             }
             if (hy.stand_in->wanted() || gave_up(e)) return TORSION_OK;
