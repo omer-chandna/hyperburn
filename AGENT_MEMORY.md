@@ -35,8 +35,8 @@
   final numbers & v1.0 met/missed table: `docs/perf/2026-12-26-m6.md` §6.
   Details in Track B, "M6 Detailed Progress".
 - **To resume:** on the author's PC, read `.superpowers/sdd/2026-12-26-m6-speculation-kv-prefill/HANDOFF.md` first (not
-  committed, like the ledger `progress.md`, briefs and reports beside it). Without that PC the GPU tests are not
-  at hand: Task 14 (release workflow) is the part that needs them least.
+  committed, like the ledger `progress.md`, briefs and reports beside it). All M6 tasks (1–17) are complete; next
+  decisions are author review of the M6 PR, any follow-up tuning for the remaining v1.0 gaps, and the Hyperburn rename.
 - **Before M6:** M5 and M4 were merged into `main` (PR #14, 2026-12-26); results in `docs/perf/2026-12-25-hybrid-experts.md`.
   The Agent Connect live gates (C1–C4) are still open.
 - **Open PRs:** none.
@@ -156,7 +156,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | --- | --- |
 | 1 wide GPU products, 2 CPU kernels for several columns, 3 prompts in one walk over the experts, 16 faster GPU math | Done |
 | 4 rounds that can be taken back, and stalled steps that run again | Done |
-| 5 snapshots and prompt prefix reuse (4 slots of 63 MiB in pinned RAM) | Done; its speed goals are missed |
+| 5 snapshots and prompt prefix reuse (4 slots of 63 MiB in pinned RAM) | Done (initial prefill targets later met for 6K & 150-tok turns after Tasks 8/17) |
 | 6 the model's draft layer | Done |
 | 7 speculative decoding | Done (`qwen4exp_gpu` 60/60, `torsion-server` 3/3, `qwen35` 18/18 + 8/8; 61.8 tok/s think=on / 76.5 tok/s think=off in quiet GPU test; +37.5% median in alternating bench) |
 | 17 tensor cores for the trunk's products | Done (`1868763..10c5c4e`; 6,144-tok prompt `6.83s -> 5.59s` / `-18.1%`, `1,098.5 tok/s`; 1-col pass `-0.2%` p10 / `-0.8%` p50; logit distance `0.3700 <= 0.3886`; `qwen4exp_gpu` 60/60, `torsion-server` 3/3, `check_ops` & `check_draft` Q4_K_M/Q6_K 0 failures; Torsion's 11 pinned hashes regenerated once in `c31930c`) |
@@ -227,3 +227,14 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     working tree. On that tree `torsion-runtime`'s tests pass (42), and so does the GPU test that rounds with drafts equal
     plain decoding.
   - The author decided to use the GPU's tensor cores for the trunk's products (plan Task 17).
+- **2026-12-27 / 28:**
+  - Completed M6 Tasks 7, 17, 8, 9, 10, 11, 12, 13, 14, and 15 plus independent per-task and whole-branch reviews on
+    `feat/m6-speculation-kv-prefill`.
+  - Delivered speculative decoding (`qwen4exp`), trunk Q8_0 tensor cores (11 pinned hashes regenerated once; logit
+    distance `0.3700 <= 0.3886`), Windows high-res `StandIn` timer + wide-pass CPU/copy overlap, ABI 5 sampling
+    (`temperature`/`top_p`/`top_k`/`seed`), compressed KV (`fp16`/`kv8`/`k8v4`) + KV quality suite (`fp16` default),
+    RAM-tiered 256K KV cache + threshold-filtered `k_idx_topk`, `torsion tune` SMT & wide-pass sweeps, release workflow
+    with bundled cuBLAS runtimes, and `torsion bench --suite coding|agent|long`.
+  - Recorded final same-day benchmarks against `llama.cpp b13259` (incl. `draft-mtp` and `llama-bench`), verified
+    `UD-Q6_K` GPU tests and streaming multi-step tool calls on `torsion serve`, and logged every v1.0 criterion as
+    met/missed/partial in `docs/perf/2026-12-26-m6.md` §6 and `docs/specs/2026-12-12-torsion-design.md` §2.

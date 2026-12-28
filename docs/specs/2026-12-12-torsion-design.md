@@ -93,10 +93,11 @@ the quantization level of the 9B the M2 port is measured on). The same benchmark
 measured speed / latency / fit trade-off between quants on the author's machine.
 
 Measured M6 breakdown (`UD-Q4_K_M`, 2026-12-28, `docs/perf/2026-12-26-m6.md`): plain greedy decode runs at
-~43.9 tok/s (20.8 ms/token: ~16.7 ms GPU net + CPU/handoff overlap), and speculative decoding (MTP + prompt lookup,
-~2.0 drafts/round, 63% acceptance on coding) reaches **57.4 tok/s** geomean in default thinking-on mode (76.5 tok/s
-with thinking off), beating `llama.cpp b13259`'s best (`37.7 tok/s` with `--spec-type draft-mtp`) by `+52.3%`.
-On `UD-Q6_K`, Torsion reaches **50.3 tok/s** vs `llama.cpp b13259`'s `34.9 tok/s` (`+44.1%`).
+~43.9 tok/s (22.8 ms/token on the coding prompts; ~20.8 ms/token on warm 1-column passes, ~16.7 ms GPU net +
+CPU/handoff overlap), and speculative decoding (MTP + prompt lookup, ~2.0 drafts/round, 63% acceptance on coding)
+reaches **57.4 tok/s** geomean in default thinking-on mode (76.5 tok/s with thinking off), beating
+`llama.cpp b13259`'s best (`37.7 tok/s` with `--spec-type draft-mtp`) by `+52.3%`. On `UD-Q6_K`, Torsion reaches
+**50.3 tok/s** vs `llama.cpp b13259`'s `34.9 tok/s` (`+44.1%`).
 
 ### Non-goals (v1)
 
@@ -407,18 +408,18 @@ faster.
 ### 6.8 KV cache and context window
 
 Qwen4 keeps a KV cache in 11 of 41 layers (10 full-attention layers + the MTP layer); the 30 DeltaNet layers have
-fixed-size recurrent state. Confirmed exact layout (`qwen4exp_kv.cuh`, `catalog.toml`): **23,232 bytes/token** in
-`fp16` (2 KV heads × 256 dims × K and V × 11 layers = 22,528 B/tok, plus 640 B/tok of pooled fp16 sparse-indexer
-keys over 4-token blocks across 10 full-attention layers + 64 B/tok indexer score scratch; raw unpooled indexer
-keys live in a fixed 32-entry ring buffer rather than growing with `max_seq`).
+fixed-size recurrent state. Confirmed exact layout (`qwen4exp_kv.cuh`, `catalog.toml`, `torsion-plan`):
+**23,232 bytes/token** in `fp16` (2 KV heads × 256 dims × K and V × 11 layers = 22,528 B/tok, plus 704 B/tok of
+pooled fp16 sparse-indexer keys over 4-token blocks across all 11 attention+MTP layers = 64 B/tok/layer; raw
+unpooled indexer keys live in a fixed 32-entry ring buffer rather than growing with `max_seq`).
 
 **KV precision modes** (measured in Task 11, `docs/perf/2026-12-26-m6.md` §3):
 
 | mode | per token (exact) | status |
 |---|---:|---|
 | `fp16` | ~22.7 KiB (23,232 B) | **default for qwen4exp** (reference; passes all §7 gates) |
-| `kv8`: symmetric int8 K & V (per-head fp16 scale) | ~11.8 KiB | explicit `--kv kv8`; 4/4 retrieval through 256K, `0.3778 <= 0.3886` llama spread; fits 256K in 8 GB VRAM (`-0.9%` decode delta 256K vs 32K) |
-| `k8v4`: symmetric int8 K + asymmetric uint4 V (per-32-dim group) | ~9.1 KiB | explicit `--kv k8v4`; 4/4 retrieval through 256K |
+| `kv8`: symmetric int8 K & V (per-head fp16 scale) | ~11.8 KiB (12,056 B) | explicit `--kv kv8`; 4/4 retrieval through 256K, `0.3778 <= 0.3886` llama spread; fits 256K in 8 GB VRAM (`-0.9%` decode delta 256K vs 32K) |
+| `k8v4`: symmetric int8 K + asymmetric uint4 V (per-32-dim group) | ~9.7 KiB (9,900 B) | explicit `--kv k8v4`; 4/4 retrieval through 256K |
 
 - **Quantization is per token**, so chunk boundaries never change stored values: prefix-cache restores are bitwise
   equal to a fresh run, and decode and verify read identical KV, so speculative output equals the greedy reference
@@ -575,7 +576,7 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
 | M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | logits within llama.cpp's own spread on the 6 prompts (§2); GPU-only expert streaming from pinned RAM |
 | M4 | SSD tier + 2-layer lookahead (built after M5) | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated. Done 2026-12-26: `docs/perf/2026-12-25-hybrid-experts.md` |
 | M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location. Done 2026-12-26: same document |
-| M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8), sampling (ABI 5), release workflow, and performance push on qwen4exp | Built & benchmarked 2026-12-28 (`docs/perf/2026-12-26-m6.md` §6): beats `llama.cpp b13259` by `+52%` decode / `3.6–5.6×` prefill, 6K & 150-tok turns, `qwen35` parity, logit gate, 256K usable & KV quality met; 75 tok/s default thinking-on decode (`57.4`; `76.5` thinking-off), 750-tok follow-up (`1.28–1.30 s`), and 256K `fp16` decode delta (`-26.4%` plain; `-0.9%` with `--kv kv8`) remain open gaps before v1.0 |
+| M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8), sampling (ABI 5), release workflow, and performance push on qwen4exp | Built & benchmarked 2026-12-28 (`docs/perf/2026-12-26-m6.md` §6): beats `llama.cpp b13259` by `+52%` decode / `3.6–5.6×` prefill, 6K & 150-tok turns, `qwen35` parity, logit gate, 256K usable & KV quality met; 75 tok/s default thinking-on decode (`57.4`; `76.5` thinking-off), 750-tok follow-up (`1.28–1.30 s`), 256K `fp16` decode delta (`-26.4%` plain; `-0.9%` with `--kv kv8`), and the interactive OpenCode CLI check (server tool-call loop verified) remain open before v1.0 |
 
 M6's performance push pulls in work until the bar is met. Candidates, each adopted only if measured faster
 (interleaved A/B, bit-identical where it must be):
