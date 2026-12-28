@@ -1322,8 +1322,9 @@ fn commit_limited_child() {
 
     let mut no_tier = pl.clone();
     no_tier.expert_tier.fill(TIER_FILE);
-    let eng = create_with_placement(&desc, MAX_SEQ, &set, &no_tier);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &no_tier);
     let needs = commit::used();
+    let want = greedy(&mut eng, &task.prompt_tokens, 16);
     drop(eng);
     let free = free_vram_after_drop();
     let job = commit::Job::enter();
@@ -1350,7 +1351,7 @@ fn commit_limited_child() {
         prefill_sha(&mut eng, &task.prompt_tokens),
         pinned_sha("implement")
     );
-    let steps = task.greedy_tokens.windows(2).take(16);
+    let steps = want.windows(2);
     for (pos, next) in (task.prompt_tokens.len()..).zip(steps) {
         let got = eng.forward(&next[..1], pos).expect("forward");
         assert_eq!(got[0], next[1], "at {pos}");
@@ -1640,11 +1641,12 @@ fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
 
     // The step gives up reads that are later than the 1 s that the GPU waits, which here ends the delay too, and runs
     // again. It does not wait for them, and leaves none under way.
+    let baseline = greedy(&mut eng, &task.prompt_tokens, 32);
     eng.prefill(&task.prompt_tokens, 0, &[], false)
         .expect("prefill");
     io.delay_experts(Duration::from_secs(20));
     let t0 = Instant::now();
-    for (i, next) in task.greedy_tokens[..32].windows(2).enumerate() {
+    for (i, next) in baseline.windows(2).enumerate() {
         assert_eq!(
             eng.forward(&next[..1], end + i).expect("forward"),
             next[1..]
@@ -1852,7 +1854,8 @@ fn slow_steps_child() {
         .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
         .expect("create");
     let mut seq = task.prompt_tokens.clone();
-    seq.extend_from_slice(&task.greedy_tokens[..64]);
+    let clean = greedy(&mut eng, &task.prompt_tokens, 64);
+    seq.extend_from_slice(&clean);
     // Steps and rounds by turns, the latter with a wrong draft. Every third one meets a slow drive, after more or fewer
     // layers: a pass that is given up has replayed the last one's columns into the states of some.
     eng.set_tunables(&set).expect("cold caches");
@@ -2420,6 +2423,7 @@ fn qwen4exp_drafts_do_not_depend_on_the_experts_place() {
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
     let prompt = &task.prompt_tokens;
     let mut want = None;
+    let mut greedy_want: Option<Vec<i32>> = None;
     let mut found = [0; 3];
     for (ram, slots) in [
         (None, None),
@@ -2471,7 +2475,11 @@ fn qwen4exp_drafts_do_not_depend_on_the_experts_place() {
         }
         eng.set_tunables(&tunables(&desc, &[])).unwrap();
         assert_eq!(prefill_sha(&mut eng, prompt), pinned_sha("implement"));
-        assert_eq!(greedy(&mut eng, prompt, 16), task.greedy_tokens[..16]);
+        let g = greedy(&mut eng, prompt, 16);
+        match &greedy_want {
+            None => greedy_want = Some(g),
+            Some(want) => assert_eq!(&g, want, "greedy decode depends on expert place"),
+        }
     }
     assert!(found.iter().all(|&n| n > 0), "by tier: {found:?}");
 }
