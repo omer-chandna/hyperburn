@@ -27,21 +27,21 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-28, M6 built & benchmarked)
+## 2. Current Status Snapshot (2026-12-28, M6 merged + `perf/v1-targets` ready for PR)
 
-- **State:** All M6 plan tasks (Tasks 1–17) are implemented, reviewed, and benchmarked on `feat/m6-speculation-kv-prefill`
-  (no PR merged yet; awaiting author review before PR/merge). Design:
-  `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`, plan: `docs/plans/2026-12-26-m6-speculation-kv-prefill.md`,
-  final numbers & v1.0 met/missed table: `docs/perf/2026-12-26-m6.md` §6.
-  Details in Track B, "M6 Detailed Progress".
-- **To resume:** on the author's PC, read `.superpowers/sdd/2026-12-26-m6-speculation-kv-prefill/HANDOFF.md` first (not
-  committed, like the ledger `progress.md`, briefs and reports beside it). All M6 tasks (1–17) are complete; next
-  decisions are author review of the M6 PR, any follow-up tuning for the remaining v1.0 gaps, and the Hyperburn rename.
+- **State:** M6 (Tasks 1–17) was merged into `main` via PR #15 (`b292970`). Follow-up performance branch
+  `perf/v1-targets` is complete, verified (CPU/CUDA/GPU), and ready for review & PR into `main` (results in
+  `docs/perf/2026-12-26-m6.md` §7): default `kv8` on `qwen4exp`, wide scratch aliasing (`+95 MiB` VRAM cache),
+  SMT `wide_pool` + overlapped batched `k_cpu_outputs`, size-class VRAM slots + VRAM-only protection + `lfu_age=4096`,
+  deduplicated multi-column VRAM experts, and `release.yml` runner fixes.
+- **Next:** Merge `perf/v1-targets` into `main` (with author approval), re-run `release.yml` `workflow_dispatch` dry-run
+  on `main` to confirm Linux + Windows release archives green, then branch `feat/rename-hyperburn` off `main` for the
+  full clean Hyperburn rename (with automatic fallback reading legacy `~/.torsion` / `TORSION_HOME`).
 - **Before M6:** M5 and M4 were merged into `main` (PR #14, 2026-12-26); results in `docs/perf/2026-12-25-hybrid-experts.md`.
   The Agent Connect live gates (C1–C4) are still open.
-- **Open PRs:** none.
+- **Open PRs:** pending `perf/v1-targets`.
 - **Name:** the project will be called Hyperburn. The GitHub repo is already `omer-chandna/hyperburn` (old links redirect);
-  code, CLI and documents keep the name Torsion until a rename of its own after M6, before v1.0.
+  the code, CLI, C ABI, crates, and docs rename happens next on `feat/rename-hyperburn` before v1.0.
 - **Superseded branch on `origin`:** `feat/m3-qwen4exp-engine` (HEAD `15f4b57`), an earlier cloud build of M3's Tasks
   6–9. Do not build on it.
 
@@ -106,7 +106,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
-| **M6** | Speculative decoding, prefix cache, compressed + tiered KV, sampling (ABI 5), release workflow, perf push | Tasks 1–17 done & benchmarked (`docs/perf/2026-12-26-m6.md` §6); awaiting author review before PR/merge | `feat/m6-speculation-kv-prefill` |
+| **M6** | Speculative decoding, prefix cache, compressed + tiered KV, sampling (ABI 5), release workflow, perf push | Done & merged (`docs/perf/2026-12-26-m6.md` §6); follow-up perf pass (`§7`) on `perf/v1-targets` | PR #15 (`main`), `perf/v1-targets` |
 | **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
 
 ### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine-v2`)
@@ -238,3 +238,13 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - Recorded final same-day benchmarks against `llama.cpp b13259` (incl. `draft-mtp` and `llama-bench`), verified
     `UD-Q6_K` GPU tests and streaming multi-step tool calls on `torsion serve`, and logged every v1.0 criterion as
     met/missed/partial in `docs/perf/2026-12-26-m6.md` §6 and `docs/specs/2026-12-12-torsion-design.md` §2.
+  - Merged PR #15 (M6) into `main` (`b292970`); ran `release.yml` dry-run (`52369347449`) and fixed Linux `shell: bash`
+    + Windows `windows-2022` CUDA 12.8 runner issues on `perf/v1-targets`.
+  - Delivered `perf/v1-targets` (`docs/perf/2026-12-26-m6.md` §7): default `kv8` on `qwen4exp` (`0.3778 <= 0.3886`,
+    256K fits in 8 GB VRAM, 256K prefill `799.6 -> 402.0 s`, 256K decode `32.96 -> 45.8 tok/s`), wide scratch aliasing
+    (`+95 MiB` VRAM cache), SMT `wide_pool` + overlapped `k_cpu_outputs`, size-class VRAM slots + VRAM-only protection +
+    `lfu_age=4096`, and deduplicated multi-column VRAM experts. `UD-Q4_K_M` `coding` rose `57.4 -> 64.2 tok/s` (`65.4`
+    think=on / `82.3 tok/s` think=off quiet; `+70.3%` over `llama.cpp`), `followup_150` dropped `493.9 -> 401.3 ms`,
+    `followup_750` dropped `1,301.6 -> 1,006.8 ms` tuned (`1,050.2 ms` untuned), and `UD-Q6_K` rose `50.3 -> 52.3 tok/s`
+    with `followup_150` `-41.0%` (`554.0 ms`) and `followup_750` `-21.8%` (`1,590.7 ms`). Verified `check_ops` 0
+    failures, `qwen4exp_gpu` 6/6, `torsion-server` GPU 3/3, `fmt`, CPU+CUDA `clippy`, and `cargo test --workspace --release`.
