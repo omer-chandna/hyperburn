@@ -478,6 +478,29 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
         if (std::find(reads.begin(), reads.begin() + n_reads, x) == reads.begin() + n_reads) reads[n_reads++] = x;
         waiting[n_waiting++] = p;
     }
+    // Group VRAM hits by identical weight pointer for T = 2..kGroupMaxCols so fused verify kernels read each
+    // shared expert's weights once across all columns that routed to it.
+    int n_uniq = 0;
+    if (hp.T > 1 && hp.T <= kGroupMaxCols) {
+        for (int p = 0; p < pairs; ++p) {
+            const uint8_t* ptr = h.ptrs[p];
+            if (!ptr) continue;
+            int found = -1;
+            for (int u = 0; u < n_uniq; ++u) {
+                if (h.uniq[u].ptr == ptr && h.uniq[u].n < kGroupMaxCols) {
+                    found = u;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                h.uniq[found].pairs[h.uniq[found].n++] = static_cast<uint8_t>(p);
+            } else {
+                h.uniq[n_uniq] = {ptr, 1, {static_cast<uint8_t>(p), 0, 0, 0}};
+                ++n_uniq;
+            }
+        }
+    }
+    h.n_uniq = n_uniq;
     hand_store(h.table, number);
 
     auto add_jobs = [&](int x, const uint8_t* w) {

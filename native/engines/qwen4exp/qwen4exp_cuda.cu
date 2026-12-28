@@ -296,6 +296,8 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, b
     b->esd = a.take<float>(E * kFf / 32);
     a.off = std::max(a.off, g_end);
     b->pair_ptrs = a.take<const uint8_t*>(kMaxPairs);
+    b->vram_groups = a.take<VramGroup>(kGroupMaxCols * kNUsed);
+    b->n_vram_groups = a.take<int>(1);
     b->hand_idle = a.take<unsigned long long>(2);
     b->predicted = a.take<int>(kMaxLookahead);
     b->rows = a.take<uint8_t>(T * m.embd_row_bytes);
@@ -1254,15 +1256,16 @@ template <int code, int NC>
 void experts_in_launch(const Q4Engine& e, const Layer& L) {
     const Bufs& b = e.b;
     k_experts_in<code, NC><<<kSharedInBlocks + NC * routed_blocks(code, 2, kFf), kFusedThreads, 0, e.stream>>>(
-        b.cur, b.cq, b.cd, L.sh_gate_inp.w, L.sh_gate.w, L.sh_up.w, b.sg, b.gs, b.us, b.pair_ptrs, expert_layout(L).up,
-        b.eg, b.eu);
+        b.cur, b.cq, b.cd, L.sh_gate_inp.w, L.sh_gate.w, L.sh_up.w, b.sg, b.gs, b.us, b.pair_ptrs, b.vram_groups,
+        b.n_vram_groups, expert_layout(L).up, b.eg, b.eu);
 }
 
 template <int code, int NC>
 void experts_down_launch(const Q4Engine& e, const Layer& L) {
     const Bufs& b = e.b;
     k_experts_down<code, NC><<<kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads, 0, e.stream>>>(
-        L.sh_down.w, b.swq, b.swd, b.sh, b.pair_ptrs, expert_layout(L).down, b.esq, b.esd, b.ybuf);
+        L.sh_down.w, b.swq, b.swd, b.sh, b.pair_ptrs, b.vram_groups, b.n_vram_groups, expert_layout(L).down, b.esq,
+        b.esd, b.ybuf);
 }
 
 template <int code, int NC>
@@ -1604,7 +1607,8 @@ ak_status launch_moe_hybrid(Q4Engine& e, const Layer& L, const HybridPass& hp, i
     FusedExperts f;
     const bool fused = fuse && fused_experts_of(L, hp.T, &f);
     if (!fused) TRY(launch_shared_expert(e, L, hp.T));
-    k_hand_table<<<1, kMaxPairs, 0, s>>>(h, b.pair_ptrs, pairs, number, hp.first, b.hand_idle);
+    k_hand_table<<<1, kMaxPairs, 0, s>>>(h, b.pair_ptrs, b.vram_groups, b.n_vram_groups, pairs, number, hp.first,
+                                         b.hand_idle);
     if (fused) {
         launch_fused_experts(e, L, f, hp.T);
     } else {

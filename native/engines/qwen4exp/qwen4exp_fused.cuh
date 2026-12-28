@@ -13,6 +13,7 @@
 
 #include <cstdint>
 
+#include "qwen4exp_hybrid.cuh"
 #include "qwen4exp_ops.cuh"
 #include "qwen4exp_tc.cuh"
 
@@ -20,6 +21,7 @@ namespace q4x {
 
 constexpr int kTrunkCode = akd::kQtQ8_0;
 constexpr int kFusedMaxCols = 4;
+static_assert(kFusedMaxCols == kGroupMaxCols, "VramGroup capacity matches kFusedMaxCols");
 constexpr int kFusedThreads = 128;  // per block of the kernels made of matrix rows
 constexpr int kTrunkRows = kFusedThreads / 32 * akd::qgemv_ll_rows_per_warp(kTrunkCode);  // of such a block
 static_assert(kFf % kTrunkRows == 0 && kD % kTrunkRows == 0, "whole blocks make up the trunk's matrices");
@@ -104,14 +106,137 @@ __global__ void __launch_bounds__(kHcUpThreads) k_hc_up_pre(const float* y, int 
 constexpr int kSharedInBlocks = 1 + 2 * kFf / kTrunkRows;
 constexpr int kSharedDownBlocks = kD / kTrunkRows;
 
-// The shared expert's gate logit (k_fgemv, F32), gate and up (32-value-sum Q8_0), and k_expert_gemv_group<code, 2> of
-// the pairs' gate and up (off1: where up starts in an expert). grid kSharedInBlocks + NC * routed_blocks(code, 2, kFf),
-// kFusedThreads threads.
+// Bit-identical indirect multi-column variant of akd::qgemv_ll_rows_mc: reads each weight block of W once into
+// registers and applies it to nc (1..NC) gathered input columns x_idx[c] writing gathered output slots y_idx[c]
+// at stride `ystride`.
+template <int code, int NC>
+__device__ __forceinline__ void qgemv_ll_rows_gather(const uint8_t* W, const int8_t* xq, const float* xd, float* y,
+                                                     int ystride, int rows, int K, int nc, const int (&x_idx)[NC],
+                                                     const int (&y_idx)[NC]) {
+    using namespace akd;
+    static_assert(code == kQtQ8_0 || code == kQtQ4_K || code == kQtQ5_K || code == kQtQ6_K || code == kQtIQ4_XS,
+                  "q8_1-activation formats only");
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const size_t row_bytes = qt_bytes(code, static_cast<size_t>(K));
+    const int kd = K >> 5;
+    if constexpr (code == kQtQ8_0) {
+        const int t = lane & 3;
+        const int nb = K >> 5;
+        for (int row = warp; row < rows; row += nwarps) {
+            const uint8_t* rowp = W + static_cast<size_t>(row) * row_bytes;
+            float acc[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[c] = 0.f;
+            for (int b = lane >> 2; b < nb; b += 8) {
+                const uint8_t* blk = rowp + b * 34;
+                const int w0 = qg_ld_b2(blk + 2 + t * 8);
+                const int w1 = qg_ld_b2(blk + 6 + t * 8);
+                const float d = qg_half(blk);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    if (c < nc) {
+                        const int xc = x_idx[c];
+                        acc[c] = q8_ll_col(acc[c], w0, w1, d, xq + static_cast<size_t>(xc) * K + b * 32 + t * 8,
+                                           xd[static_cast<size_t>(xc) * kd + b]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float v = qg_warp_sum(acc[c]);
+                if (lane == 0 && c < nc) y[static_cast<size_t>(y_idx[c]) * ystride + row] = v;
+            }
+        }
+    } else {
+        constexpr int bb = qt_block_bytes(code);
+        const int half = lane >> 4;
+        const int sub = lane & 15;
+        const int t = sub & 7;
+        const int nb = K >> 8;
+        for (int base = warp * 2; base < rows; base += nwarps * 2) {
+            const int row = base + half;
+            const bool valid = row < rows;
+            const uint8_t* rowp = W + static_cast<size_t>(valid ? row : base) * row_bytes;
+            float acc[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[c] = 0.f;
+            if (valid) {
+                for (int b = sub >> 3; b < nb; b += 2) {
+                    const uint8_t* blk = rowp + static_cast<size_t>(b) * bb;
+                    const int8_t* xb = xq + b * 256;
+                    const float* db = xd + b * 8;
+                    if constexpr (code == kQtQ4_K || code == kQtQ5_K) {
+                        const Q45kLl L = q45k_ll_lane<code == kQtQ5_K>(blk, t);
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            if (c < nc) {
+                                const int xc = x_idx[c];
+                                acc[c] = q45k_ll_col(acc[c], L, xb + static_cast<size_t>(xc) * K,
+                                                     db + static_cast<size_t>(xc) * kd);
+                            }
+                        }
+                    } else if constexpr (code == kQtQ6_K) {
+                        const Q6kLl L = q6k_ll_lane(blk, t);
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            if (c < nc) {
+                                const int xc = x_idx[c];
+                                acc[c] = q6k_ll_col(acc[c], L, xb + static_cast<size_t>(xc) * K,
+                                                    db + static_cast<size_t>(xc) * kd);
+                            }
+                        }
+                    } else {
+                        const Iq4xsLl L = iq4xs_ll_lane(blk, t);
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            if (c < nc) {
+                                const int xc = x_idx[c];
+                                acc[c] = iq4xs_ll_col(acc[c], L, xb + static_cast<size_t>(xc) * K + 32 * t,
+                                                      db[static_cast<size_t>(xc) * kd + t]);
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float v = acc[c];
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+                if (valid && sub == 0 && c < nc) y[static_cast<size_t>(y_idx[c]) * ystride + row] = v;
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template <int code, int N, int NC>
+__device__ __forceinline__ void expert_group_block_mc(const uint8_t* expert, int bx, size_t off0, size_t off1,
+                                                      const int8_t* xq, const float* xd, float* y0, float* y1, int rows,
+                                                      int K, int nc, const int (&x_idx)[NC], const int (&y_idx)[NC]) {
+    static_assert(N == 1 || N == 2, "gate + up, or one matrix");
+    if (!expert || nc <= 0) return;
+    constexpr int per_block = expert_group_rows(code, N);
+    const int blocks = (rows + per_block - 1) / per_block;
+    const bool second = N == 2 && bx >= blocks;
+    const int row0 = (second ? bx - blocks : bx) * per_block;
+    qgemv_ll_rows_gather<code, NC>(
+        expert + (second ? off1 : off0) + static_cast<size_t>(row0) * akd::qt_bytes(code, static_cast<size_t>(K)), xq,
+        xd, (second ? y1 : y0) + row0, rows, min(per_block, rows - row0), K, nc, x_idx, y_idx);
+}
+
+// The shared expert's gate logit (k_fgemv, F32), gate and up (32-value-sum Q8_0), and routed VRAM experts' gate and up
+// (off1: where up starts in an expert). For NC >= 2, identical VRAM experts shared across columns are deduplicated via
+// `groups[0..*n_groups)` so each expert's weights are read once from VRAM for all columns that chose it.
+// grid kSharedInBlocks + NC * routed_blocks(code, 2, kFf), kFusedThreads threads.
 template <int code, int NC>
 __global__ void __launch_bounds__(kFusedThreads)
     k_experts_in(const float* cur, const int8_t* xq, const float* xd, const uint8_t* sh_gate_inp,
                  const uint8_t* sh_gate, const uint8_t* sh_up, float* sg, float* gs, float* us,
-                 const uint8_t* const* ptrs, size_t off1, float* eg, float* eu) {
+                 const uint8_t* const* ptrs, const VramGroup* groups, const int* n_groups, size_t off1, float* eg,
+                 float* eu) {
     const int b = blockIdx.x;
     if (b == 0) {
         akd::fgemv_rows_mc<akd::kQtF32, NC>(sh_gate_inp, cur, sg, 1, 1, kD, NC);
@@ -121,11 +246,26 @@ __global__ void __launch_bounds__(kFusedThreads)
         const int row0 = up ? row - kFf : row;
         trunk_rows<NC>(up ? sh_up : sh_gate, row0, kD, xq, xd, (up ? us : gs) + row0, kFf);
     } else {
-        constexpr int blocks = routed_blocks(code, 2, kFf) / kNUsed;  // of a pair
-        const int p = (b - kSharedInBlocks) / blocks;
-        const size_t c = static_cast<size_t>(p / kNUsed);
-        expert_group_block<code, 2>(ptrs[p], (b - kSharedInBlocks) % blocks, 0, off1, xq + c * kD, xd + c * (kD / 32),
-                                    eg + static_cast<size_t>(p) * kFf, eu + static_cast<size_t>(p) * kFf, kFf, kD);
+        constexpr int blocks = routed_blocks(code, 2, kFf) / kNUsed;  // of one expert
+        const int u = (b - kSharedInBlocks) / blocks;
+        if constexpr (NC == 1) {
+            const size_t c = static_cast<size_t>(u / kNUsed);
+            expert_group_block<code, 2>(ptrs[u], (b - kSharedInBlocks) % blocks, 0, off1, xq + c * kD,
+                                        xd + c * (kD / 32), eg + static_cast<size_t>(u) * kFf,
+                                        eu + static_cast<size_t>(u) * kFf, kFf, kD);
+        } else {
+            if (u >= *n_groups) return;
+            const VramGroup g = groups[u];
+            int x_idx[NC], y_idx[NC];
+#pragma unroll
+            for (int i = 0; i < NC; ++i) {
+                const int p = i < g.n ? static_cast<int>(g.pairs[i]) : 0;
+                x_idx[i] = p / kNUsed;
+                y_idx[i] = p;
+            }
+            expert_group_block_mc<code, 2, NC>(g.ptr, (b - kSharedInBlocks) % blocks, 0, off1, xq, xd, eg, eu, kFf, kD,
+                                               g.n, x_idx, y_idx);
+        }
     }
 }
 
@@ -146,22 +286,37 @@ __global__ void __launch_bounds__(256)
     swiglu_expert_block(eg + at, eu + at, esq + at, esd + at / 32);
 }
 
-// The down products: 32-value-sum Q8_0 of the shared expert's and k_expert_gemv_group<code, 1> of the pairs' (off:
-// where down starts in an expert). grid kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads threads.
+// The down products: 32-value-sum Q8_0 of the shared expert's and deduplicated routed VRAM experts' (off: where down
+// starts in an expert). grid kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads threads.
 template <int code, int NC>
 __global__ void __launch_bounds__(kFusedThreads)
     k_experts_down(const uint8_t* sh_down, const int8_t* swq, const float* swd, float* sh, const uint8_t* const* ptrs,
-                   size_t off, const int8_t* esq, const float* esd, float* ybuf) {
+                   const VramGroup* groups, const int* n_groups, size_t off, const int8_t* esq, const float* esd,
+                   float* ybuf) {
     const int b = blockIdx.x;
     if (b < kSharedDownBlocks) {
         trunk_rows<NC>(sh_down, b * kTrunkRows, kFf, swq, swd, sh + b * kTrunkRows, kD);
         return;
     }
-    constexpr int blocks = routed_blocks(code, 1, kD) / kNUsed;  // of a pair
-    const int p = (b - kSharedDownBlocks) / blocks;
-    expert_group_block<code, 1>(ptrs[p], (b - kSharedDownBlocks) % blocks, off, 0,
-                                esq + static_cast<size_t>(p) * kFf, esd + static_cast<size_t>(p) * (kFf / 32),
-                                ybuf + static_cast<size_t>(p) * kD, nullptr, kD, kFf);
+    constexpr int blocks = routed_blocks(code, 1, kD) / kNUsed;  // of one expert
+    const int u = (b - kSharedDownBlocks) / blocks;
+    if constexpr (NC == 1) {
+        expert_group_block<code, 1>(ptrs[u], (b - kSharedDownBlocks) % blocks, off, 0,
+                                    esq + static_cast<size_t>(u) * kFf, esd + static_cast<size_t>(u) * (kFf / 32),
+                                    ybuf + static_cast<size_t>(u) * kD, nullptr, kD, kFf);
+    } else {
+        if (u >= *n_groups) return;
+        const VramGroup g = groups[u];
+        int x_idx[NC], y_idx[NC];
+#pragma unroll
+        for (int i = 0; i < NC; ++i) {
+            const int p = i < g.n ? static_cast<int>(g.pairs[i]) : 0;
+            x_idx[i] = p;
+            y_idx[i] = p;
+        }
+        expert_group_block_mc<code, 1, NC>(g.ptr, (b - kSharedDownBlocks) % blocks, off, 0, esq, esd, ybuf, nullptr, kD,
+                                           kFf, g.n, x_idx, y_idx);
+    }
 }
 
 }  // namespace

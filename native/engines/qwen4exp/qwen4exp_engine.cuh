@@ -62,6 +62,8 @@ struct Bufs {
     int8_t *swq, *esq;
     float *swd, *esd;
     const uint8_t** pair_ptrs;  // the current group's weights by pair [kMaxPairs]
+    VramGroup* vram_groups;     // deduplicated VRAM experts for T <= kFusedMaxCols [kGroupMaxCols * kNUsed]
+    int* n_vram_groups;         // device scalar count of vram_groups
     unsigned long long* hand_idle;  // ns spent in the hybrid pass's waits A and B [2]
     int* predicted;  // k_predict's blocks that are done [kMaxLookahead]
     // embedding rows, PLE, QSA indexer scratch, output
