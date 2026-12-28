@@ -259,44 +259,54 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, b
     b->y = a.take<float>(T * kInjRows);
     b->loq = a.take<int8_t>(T * kLow);
     b->lod = a.take<float>(T * kLow / 32);
-    b->g = a.take<float>(T * kDH);
     b->cur = a.take<float>(T * kD);
-    b->qkvz = a.take<float>(T * kQkvz);
     const uint64_t replayed = std::max<uint64_t>(T, 2 * kMaxCols);  // up to kMaxCols come before the pass's own
     b->ba = a.take<float>(replayed * 2 * kHv);
-    b->conv = a.take<float>(replayed * kConvC);
     b->o = a.take<float>(T * kDInner);
     b->oq = a.take<int8_t>(T * kDInner);
     b->od = a.take<float>(T * kDInner / 32);
     b->blk = a.take<float>(T * kD);
     b->rlog = a.take<float>(T * kNExp);
+    b->uses = a.take<int>(kWaveUses);
+    b->tiles = a.take<ExpertTile>(kWaveUses);
+    // Disjoint scratch union 1: qkvz + conv (live in layer_trunk / PLE) vs ybuf (live in MoE and the
+    // draft_input + hc_mix phase of mtp_fill, dead before kin = b->qkvz). Saves ~64 MiB at pf_block = 1024.
+    const uint64_t qkvz_end = align256(T * kQkvz * sizeof(float));
+    const uint64_t trunk_qc_bytes = qkvz_end + align256(replayed * kConvC * sizeof(float));
+    char* slab_qc = a.take<char>(std::max(trunk_qc_bytes, ybuf_bytes(m, bc)));
+    b->qkvz = slab_qc ? reinterpret_cast<float*>(slab_qc) : nullptr;
+    b->conv = slab_qc ? reinterpret_cast<float*>(slab_qc + qkvz_end) : nullptr;
+    b->ybuf = slab_qc ? reinterpret_cast<float*>(slab_qc) : nullptr;
+    // Disjoint scratch union 2: b->g (live in hc_mix / attn_block / PLE) vs MoE per-block/wave buffers
+    // (gs/us/swq/swd/sh/eg/eu/esq/esd, live only in MoE). Saves ~30 MiB at pf_block = 1024.
+    static_assert(kWaveUses >= kMaxPairs);
+    const uint64_t E = kWaveUses;
+    const uint64_t g_start = a.off;
+    b->g = a.take<float>(T * kDH);
+    const uint64_t g_end = a.off;
+    a.off = g_start;
     b->gs = a.take<float>(T * kFf);
     b->us = a.take<float>(T * kFf);
     b->swq = a.take<int8_t>(T * kFf);
     b->swd = a.take<float>(T * kFf / 32);
     b->sh = a.take<float>(T * kD);
-    b->ybuf = a.take<float>(ybuf_bytes(m, bc) / sizeof(float));
-    b->uses = a.take<int>(kWaveUses);
-    b->tiles = a.take<ExpertTile>(kWaveUses);
-    // One column per use of an expert: up to kMaxPairs for a group, up to kWaveUses for a wave.
-    static_assert(kWaveUses >= kMaxPairs);
-    const uint64_t E = kWaveUses;
     b->eg = a.take<float>(E * kFf);
     b->eu = a.take<float>(E * kFf);
     b->esq = a.take<int8_t>(E * kFf);
     b->esd = a.take<float>(E * kFf / 32);
+    a.off = std::max(a.off, g_end);
     b->pair_ptrs = a.take<const uint8_t*>(kMaxPairs);
     b->hand_idle = a.take<unsigned long long>(2);
     b->predicted = a.take<int>(kMaxLookahead);
     b->rows = a.take<uint8_t>(T * m.embd_row_bytes);
     b->ple_raw = a.take<uint8_t>(T * kPleHeads * m.ple_row_bytes);
-    // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers to save ~167 MB VRAM.
+    // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers.
     static_assert(kDInner >= kPleDim + kD, "b->o holds ple_e and ple_val");
     static_assert(kConvC >= kDH, "b->conv holds ple_nv");
-    static_assert(kNUsed * kD >= kDH, "b->ybuf holds ple_gv");
+    static_assert(kQkvz >= kDH, "b->qkvz holds ple_gv without overlapping b->conv");
     b->ple_e = b->o;
     b->ple_val = b->o ? b->o + T * kPleDim : nullptr;
-    b->ple_gv = b->ybuf;
+    b->ple_gv = b->qkvz;
     b->ple_nv = b->conv;
     b->ple_conv_state = a.take<float>(static_cast<uint64_t>(kPleHist) * kDH);
     b->ple_saved = a.take<float>(static_cast<uint64_t>(kMaxCols) * kDH);
