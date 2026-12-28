@@ -1791,15 +1791,15 @@ ak_status draft_pass(Q4Engine& e, const float* h, int32_t token, int pos, bool m
 // Loads the kernels a hybrid pass can launch; shapes: format and row length of the dense matrices. CUDA loads a kernel
 // when it is first used, and that may wait for the GPU to be idle (NVIDIA's "Lazy Loading" guide). While a kernel waits
 // for the host, the GPU never is: the host would sit in the launch until the wait is given up.
-ak_status load_kernels(const Q4Engine& e, const std::set<std::pair<int, int>>& shapes) {
+ak_status load_kernels(const Model& m, const std::set<std::pair<int, int>>& shapes) {
     std::vector<const void*> kernels = {
-        e.m.embd_code == akd::kQtQ5_K ? kernel_of(k_embed<akd::kQtQ5_K>) : kernel_of(k_embed<akd::kQtQ6_K>),
+        m.embd_code == akd::kQtQ5_K ? kernel_of(k_embed<akd::kQtQ5_K>) : kernel_of(k_embed<akd::kQtQ6_K>),
         // PLE
-        e.m.ple_code == akd::kQtIQ4_NL ? kernel_of(k_ple_dequant<akd::kQtIQ4_NL>)
-                                       : kernel_of(k_ple_dequant<akd::kQtQ8_0>),
+        m.ple_code == akd::kQtIQ4_NL ? kernel_of(k_ple_dequant<akd::kQtIQ4_NL>)
+                                     : kernel_of(k_ple_dequant<akd::kQtQ8_0>),
         kernel_of(k_ple_gate_norm), kernel_of(k_ple_conv_add),
         // The draft layer's own
-        e.m.embd_code == akd::kQtQ5_K ? kernel_of(k_mtp_in<akd::kQtQ5_K>) : kernel_of(k_mtp_in<akd::kQtQ6_K>),
+        m.embd_code == akd::kQtQ5_K ? kernel_of(k_mtp_in<akd::kQtQ5_K>) : kernel_of(k_mtp_in<akd::kQtQ6_K>),
         kernel_of(k_attn_keys), kernel_of(k_move_words),
         // Hyper-connections
         kernel_of(k_hc_norm), kernel_of(k_hc_lo), kernel_of(k_hc_pre<false>), kernel_of(k_hc_pre<true>),
@@ -1828,13 +1828,13 @@ ak_status load_kernels(const Q4Engine& e, const std::set<std::pair<int, int>>& s
         }
     }
     // Its input has a column per stream, so up to four times as many as the pass.
-    if (e.m.cfg.draft_layer) {
-        const Mat& in = e.m.draft.eh_proj;
+    if (m.cfg.draft_layer) {
+        const Mat& in = m.draft.eh_proj;
         if (in.code != akd::kQtQ8_0) {
             if (const auto* t = ll_fns(in.code, in.K)) kernels.push_back((*t)[kTileWide].kernel);
         }
     }
-    for (const Layer& L : e.m.layers) {
+    for (const Layer& L : m.layers) {
         ExpertGroup g;
         TRY(expert_group_of(L, &g));
         for (const Launcher<GroupFn>& f : {g.gate_up, g.up, g.down}) {
@@ -2096,8 +2096,34 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     TRY(check_inside(pl->h));
     int dev = 0;
     size_t free_b = 0, total_b = 0;
+    std::set<std::pair<int, int>> shapes;
+    auto collect = [&](const Mat& mm) {
+        if (mm.code >= 0) shapes.insert({mm.code, mm.K});
+    };
+    for (const Layer& L : pl->m.layers) {
+        for (const Mat* mm : {&L.hc_attn_norm, &L.hc_attn_di, &L.hc_attn_up, &L.hc_ffn_norm, &L.hc_ffn_di, &L.hc_ffn_up,
+                              &L.qkvz, &L.ba, &L.conv_w, &L.dt_bias, &L.ssm_a, &L.ssm_norm, &L.ssm_out, &L.q, &L.k, &L.v,
+                              &L.o, &L.q_norm, &L.k_norm, &L.idx_q_proj, &L.idx_k_proj, &L.idx_q_norm, &L.idx_k_norm,
+                              &L.router, &L.sh_gate_inp, &L.sh_gate, &L.sh_up, &L.sh_down}) {
+            collect(*mm);
+        }
+    }
+    for (const Mat* mm : {&pl->m.ple_key, &pl->m.ple_value, &pl->m.ple_norm_key, &pl->m.ple_norm_query,
+                          &pl->m.ple_norm_conv, &pl->m.ple_conv1d, &pl->m.out_hc_norm, &pl->m.out_hc_down,
+                          &pl->m.out_hc_up, &pl->m.output}) {
+        collect(*mm);
+    }
+    if (pl->m.cfg.draft_layer) {
+        const DraftMats& d = pl->m.draft;
+        for (const Mat* mm : {&d.enorm, &d.hnorm, &d.eh_proj, &d.head_norm, &d.head_down, &d.head_up}) collect(*mm);
+    }
     TRY(check_reserve());
     TRY(init_device(&dev, &free_b, &total_b));
+    if (t[kTExpertCompute] != 0) {
+        // Preload hybrid kernels before reading free VRAM so driver code memory is accounted for on the first create.
+        TRY(load_kernels(pl->m, shapes));
+        TRY(ck(cudaMemGetInfo(&free_b, &total_b)));
+    }
     TRY(check_reserve());
     if (pl->total > free_b) {
         return torsion_fail(TORSION_ERR_OOM,
@@ -2130,11 +2156,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     WeightPlan wp;
     TRY(describe(pl->h, &e->m, &wp));
     TRY(load_weights(e.get(), wp));
-    std::set<std::pair<int, int>> shapes;
-    auto bind = [&](Mat& mm) {
-        mm.w = e->wblob + mm.off;
-        shapes.insert({mm.code, mm.K});
-    };
+    auto bind = [&](Mat& mm) { mm.w = e->wblob + mm.off; };
     for (Layer& L : e->m.layers) {
         for (Mat* mm : {&L.hc_attn_norm, &L.hc_attn_di, &L.hc_attn_up, &L.hc_ffn_norm, &L.hc_ffn_di, &L.hc_ffn_up,
                         &L.qkvz, &L.ba, &L.conv_w, &L.dt_bias, &L.ssm_a, &L.ssm_norm, &L.ssm_out, &L.q, &L.k, &L.v,
@@ -2181,7 +2203,6 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
         e->look.h = static_cast<Prediction*>(q);
         TRY(ck(cudaMemsetAsync(e->b.predicted, 0, sizeof(int) * kMaxLookahead, e->stream)));
-        TRY(load_kernels(*e, shapes));
     }
     apply_tunables(*e, t);
     TRY(ck(cudaStreamSynchronize(e->stream)));

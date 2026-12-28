@@ -707,16 +707,16 @@ inline void collect_tc_kernels_k(std::vector<const void*>& out) {
         reinterpret_cast<const void*>(&k_s32_tile<4, 4, K, 1>),
         reinterpret_cast<const void*>(&k_s32_tile<2, 6, K, 1>),
         reinterpret_cast<const void*>(&k_tc_q8_0<K, 2, 2, 1, 4>),
-        reinterpret_cast<const void*>(&k_tc_q8_0<K, 4, 4, 1, 4>),
-        reinterpret_cast<const void*>(&k_tc_q8_0<K, 8, 4, 1, 4>),
-        reinterpret_cast<const void*>(&k_tc_q8_0_2m<K, 8, 4, 1, 2>),
     });
 }
 
-// Kernel pointers for load_kernels so lazy CUDA loading never stalls a hybrid pass.
+// Kernel pointers for load_kernels so lazy CUDA loading never stalls a hybrid pass (T <= kMaxCols = 16; draft_input's
+// eh_proj has K = 4096 and up to 4 * kMaxCols = 64 columns). Wide-only kernels are excluded to avoid loading unused
+// cubin code into the CUDA context before wide passes run.
 inline void collect_tc_kernels(std::vector<const void*>& out) {
     out.push_back(reinterpret_cast<const void*>(&k_gemv_s32<1>));
-    out.push_back(reinterpret_cast<const void*>(&k_hc_mix_tc));
+    out.push_back(reinterpret_cast<const void*>(&k_tc_q8_0<4096, 4, 4, 1, 4>));
+    out.push_back(reinterpret_cast<const void*>(&k_tc_q8_0_2m<4096, 8, 4, 1, 2>));
     collect_tc_kernels_k<256>(out);
     collect_tc_kernels_k<512>(out);
     collect_tc_kernels_k<2048>(out);
