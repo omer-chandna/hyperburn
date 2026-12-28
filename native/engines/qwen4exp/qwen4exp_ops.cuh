@@ -722,6 +722,7 @@ __global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score
     __shared__ int si[kIdxTopBlocks];
     __shared__ float cv[kIdxTopBlocks];
     __shared__ int ci[kIdxTopBlocks];
+    __shared__ int n_cand;
     const int c = blockIdx.x;
     const int tid = threadIdx.x;
     const int n_vis = (pos0 + c + 1) / kIdxPool;
@@ -729,6 +730,7 @@ __global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score
 
     sv[tid] = sc[tid];
     si[tid] = tid;
+    if (tid == 0) n_cand = 0;
     __syncthreads();
     // Bitonic sort (sv, si) descending by idx_better (sv[0] best, sv[511] 512th best).
     for (int k = 2; k <= kIdxTopBlocks; k <<= 1) {
@@ -751,12 +753,9 @@ __global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score
         }
     }
 
-    for (int b0 = kIdxTopBlocks; b0 < n_vis; b0 += kIdxTopBlocks) {
-        const int b = b0 + tid;
-        if (b < n_vis) {
-            cv[tid] = sc[b];
-            ci[tid] = b;
-        } else {
+    auto flush_cand = [&]() {
+        const int nc = n_cand;
+        if (tid >= nc) {
             cv[tid] = -INFINITY;
             ci[tid] = 0x7fffffff;
         }
@@ -799,7 +798,35 @@ __global__ void __launch_bounds__(512) k_idx_topk(const float* scores, int score
             }
             __syncthreads();
         }
+        if (tid == 0) n_cand = 0;
+        __syncthreads();
+    };
+
+    // Threshold-filtered scan: only elements beating the current 512th-best (sv[511], si[511]) enter cv,
+    // cutting bitonic sorts at 256K (65,536 blocks) from 127 down to ~5 while keeping exact bits.
+    for (int b0 = kIdxTopBlocks; b0 < n_vis; b0 += kIdxTopBlocks) {
+        const int b = b0 + tid;
+        const float v = b < n_vis ? sc[b] : -INFINITY;
+        float tv = sv[kIdxTopBlocks - 1];
+        int ti = si[kIdxTopBlocks - 1];
+        bool beats = (b < n_vis) && (isnan(tv) || idx_better(v, b, tv, ti));
+        const int cur_cand = n_cand;
+        const int cnt = __syncthreads_count(beats);
+        if (cnt == 0) continue;
+        if (cur_cand + cnt > kIdxTopBlocks) {
+            flush_cand();
+            tv = sv[kIdxTopBlocks - 1];
+            ti = si[kIdxTopBlocks - 1];
+            beats = (b < n_vis) && (isnan(tv) || idx_better(v, b, tv, ti));
+        }
+        if (beats) {
+            const int dst = atomicAdd(&n_cand, 1);
+            cv[dst] = v;
+            ci[dst] = b;
+        }
+        __syncthreads();
     }
+    if (n_cand > 0) flush_cand();
 
     // Canonical ascending block-index order for sparse attention.
     for (int k = 2; k <= kIdxTopBlocks; k <<= 1) {

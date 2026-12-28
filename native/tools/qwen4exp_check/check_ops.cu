@@ -2951,6 +2951,83 @@ static void check_kv_tiered(std::mt19937& rng) {
     }
 }
 
+// Threshold-filtered k_idx_topk exactness up to 256K (65,536 blocks) across random, ascending, descending,
+// all-tied, -INFINITY, and exact n_cand+cnt==512/513 boundary distributions.
+static void check_idx_topk_long(std::mt19937& rng) {
+    using namespace q4x;
+    constexpr int kMaxVis = 65536;
+    constexpr int kCases = 6;  // random, ascending, descending, all-tied, -inf, boundary (cur_cand+cnt == 512/513)
+    Pool m;
+    std::vector<float> scores(static_cast<size_t>(kCases) * kMaxVis);
+    std::uniform_real_distribution<float> dist(0.0f, 100.0f);
+    for (int i = 0; i < kMaxVis; ++i) {
+        scores[0 * kMaxVis + i] = dist(rng);
+        scores[1 * kMaxVis + i] = static_cast<float>(i) * 0.01f;
+        scores[2 * kMaxVis + i] = static_cast<float>(kMaxVis - i) * 0.01f;
+        scores[3 * kMaxVis + i] = 42.0f;
+        scores[4 * kMaxVis + i] = (i % 97 == 0) ? static_cast<float>(i) : -INFINITY;
+        // Boundary: chunk 0 = 0..511 (thresh 0), chunk 1 has 500 winners (cur_cand=500), chunk 2 has 12 winners
+        // (cur_cand+cnt == 512 exact), chunk 3 has 1 winner (cur_cand+cnt == 513 -> flush).
+        if (i < 512) {
+            scores[5 * kMaxVis + i] = static_cast<float>(i);
+        } else if (i < 1024) {
+            scores[5 * kMaxVis + i] = (i - 512 < 500) ? 1000.0f + static_cast<float>(i) : -1.0f;
+        } else if (i < 1536) {
+            scores[5 * kMaxVis + i] = (i - 1024 < 12) ? 2000.0f + static_cast<float>(i) : -1.0f;
+        } else if (i < 2048) {
+            scores[5 * kMaxVis + i] = (i == 1536) ? 3000.0f : -1.0f;
+        } else {
+            scores[5 * kMaxVis + i] = (i % 37 == 0) ? dist(rng) + 500.0f : -1.0f;
+        }
+    }
+    const float* d_scores = m.to(scores);
+    int* d_sel = m.n<int>(static_cast<size_t>(kCases) * kIdxTopBlocks);
+    for (int n_vis : {513, 1025, 1537, 2048, 8192, kMaxVis}) {
+        const int pos0 = n_vis * kIdxPool - 1;
+        for (int c = 0; c < kCases; ++c) {
+            k_idx_topk<<<1, kIdxTopBlocks>>>(d_scores + static_cast<size_t>(c) * kMaxVis, kMaxVis,
+                                             d_sel + static_cast<size_t>(c) * kIdxTopBlocks, pos0);
+        }
+        CK(cudaGetLastError());
+        const auto got = to_host(d_sel, static_cast<size_t>(kCases) * kIdxTopBlocks);
+        std::vector<int> want(static_cast<size_t>(kCases) * kIdxTopBlocks);
+        for (int c = 0; c < kCases; ++c) {
+            const float* sc = scores.data() + static_cast<size_t>(c) * kMaxVis;
+            std::vector<int> idx(n_vis);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::partial_sort(idx.begin(), idx.begin() + kIdxTopBlocks, idx.end(), [&](int a, int b) {
+                return sc[a] > sc[b] || (sc[a] == sc[b] && a < b);
+            });
+            std::sort(idx.begin(), idx.begin() + kIdxTopBlocks);
+            std::copy_n(idx.begin(), kIdxTopBlocks, want.begin() + static_cast<size_t>(c) * kIdxTopBlocks);
+        }
+        expect_bits("k_idx_topk n_vis=" + std::to_string(n_vis) + " (6 dists)", got.data(), want.data(), want.size());
+    }
+    // Microbenchmark: 64 sparse columns at n_vis = 65536 (256K).
+    std::vector<float> batch(static_cast<size_t>(kIdxBatch) * kMaxVis);
+    for (float& v : batch) v = dist(rng);
+    const float* d_batch = m.to(batch);
+    int* d_bsel = m.n<int>(static_cast<size_t>(kIdxBatch) * kIdxTopBlocks);
+    const int pos_256k = (kMaxVis - kIdxBatch) * kIdxPool;
+    k_idx_topk<<<kIdxBatch, kIdxTopBlocks>>>(d_batch, kMaxVis, d_bsel, pos_256k);
+    CK(cudaDeviceSynchronize());
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    CK(cudaEventRecord(e0));
+    for (int it = 0; it < 20; ++it) {
+        k_idx_topk<<<kIdxBatch, kIdxTopBlocks>>>(d_batch, kMaxVis, d_bsel, pos_256k);
+    }
+    CK(cudaEventRecord(e1));
+    CK(cudaEventSynchronize(e1));
+    float ms = 0.0f;
+    CK(cudaEventElapsedTime(&ms, e0, e1));
+    std::printf("%-52s %.3f ms / 64 cols (%.3f ms / col)\n", "k_idx_topk bench @ 256K (65536 blks)", ms / 20.0f,
+                ms / (20.0f * kIdxBatch));
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+}
+
 int main() {
     std::mt19937 rng(4321);
     {
@@ -2997,6 +3074,7 @@ int main() {
     check_sampling(rng);
     check_kv_modes(rng);
     check_kv_tiered(rng);
+    check_idx_topk_long(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;
