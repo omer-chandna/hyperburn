@@ -54,6 +54,8 @@ jobs:
           mkdir -p "$stage" "$dist"
           cp target/release/torsion "$stage/torsion"
           cp target/release/libtorsion_cuda.so "$stage/libtorsion_cuda.so"
+          cp -L /usr/local/cuda/lib64/libcublas.so.12 "$stage/libcublas.so.12"
+          cp -L /usr/local/cuda/lib64/libcublasLt.so.12 "$stage/libcublasLt.so.12"
           cp LICENSE README.md "$stage/"
           tar -C "$RUNNER_TEMP/stage" -czf "$dist/${STEM}.tar.gz" "$STEM"
           (cd "$dist" && sha256sum "${STEM}.tar.gz" > "${STEM}.tar.gz.sha256")
@@ -68,6 +70,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/dist/${STEM}.tar.gz" -C "$smoke"
           test -x "$smoke/$STEM/torsion"
           test -f "$smoke/$STEM/libtorsion_cuda.so"
+          test -f "$smoke/$STEM/libcublas.so.12"
+          test -f "$smoke/$STEM/libcublasLt.so.12"
+          # Verify libtorsion_cuda.so resolves bundled cuBLAS via $ORIGIN without CUDA_PATH.
+          ldd_out="$(env -u LD_LIBRARY_PATH ldd "$smoke/$STEM/libtorsion_cuda.so")"
+          echo "$ldd_out"
+          echo "$ldd_out" | grep -F "libcublas.so.12 => $smoke/$STEM/libcublas.so.12"
+          echo "$ldd_out" | grep -F "libcublasLt.so.12 => $smoke/$STEM/libcublasLt.so.12"
           TORSION_HOME="$home" "$smoke/$STEM/torsion" --version
           TORSION_HOME="$home" "$smoke/$STEM/torsion" recommend
       - name: Upload Linux archive
@@ -124,6 +133,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
           Copy-Item "target\release\torsion.exe" (Join-Path $stage "torsion.exe")
           Copy-Item "target\release\torsion_cuda.dll" (Join-Path $stage "torsion_cuda.dll")
+          $cudaBin = Join-Path $env:CUDA_PATH "bin"
+          foreach ($lib in @("cublas64_12.dll", "cublasLt64_12.dll")) {
+            $src = Join-Path $cudaBin $lib
+            if (-not (Test-Path $src)) { throw "missing $src" }
+            Copy-Item $src (Join-Path $stage $lib)
+          }
           Copy-Item "LICENSE", "README.md" $stage
           $zip = Join-Path $dist "$stem.zip"
           Compress-Archive -Path $stage -DestinationPath $zip -Force
@@ -142,9 +157,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path $smoke, $homeDir | Out-Null
           Expand-Archive -Path (Join-Path $env:RUNNER_TEMP "dist\$stem.zip") -DestinationPath $smoke -Force
           $exe = Join-Path $smoke "$stem\torsion.exe"
-          $dll = Join-Path $smoke "$stem\torsion_cuda.dll"
-          if (-not (Test-Path $exe)) { throw "missing $exe" }
-          if (-not (Test-Path $dll)) { throw "missing $dll" }
+          foreach ($f in @("torsion.exe", "torsion_cuda.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
+            $p = Join-Path $smoke "$stem\$f"
+            if (-not (Test-Path $p)) { throw "missing $p" }
+          }
           $env:TORSION_HOME = $homeDir
           & $exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

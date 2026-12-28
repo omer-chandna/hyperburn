@@ -4,10 +4,11 @@ an open source inference engine for your pc
 ## Prebuilt releases
 
 Release archives for Windows x64 (`.zip`) and Linux x64 (`.tar.gz`) are published on GitHub Releases
-for tagged versions (`v*`), along with `SHA256SUMS.txt`. Each archive contains the `torsion` binary
-and its CUDA plugin (`torsion_cuda.dll` / `libtorsion_cuda.so`, built for Ampere through Blackwell,
-`sm_80`–`sm_120`). Extract the archive, keep the plugin next to the binary, and verify with
-`torsion --version` and `torsion recommend`.
+for tagged versions (`v*`), along with `SHA256SUMS.txt`. Each archive contains the `torsion` binary,
+its CUDA plugin (`torsion_cuda.dll` / `libtorsion_cuda.so`, built for Ampere through Blackwell,
+`sm_80`–`sm_120`), and the bundled cuBLAS runtime libraries (`cublas64_12.dll` + `cublasLt64_12.dll`
+on Windows; `libcublas.so.12` + `libcublasLt.so.12` on Linux). Extract the archive, keep the plugin
+and runtime libraries next to the binary, and verify with `torsion --version` and `torsion recommend`.
 
 ## Build from source
 
