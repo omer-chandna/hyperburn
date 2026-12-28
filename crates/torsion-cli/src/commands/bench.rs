@@ -39,7 +39,7 @@ pub struct Args {
     /// The benchmark suite (`coding`, `agent`, or `long`).
     #[arg(long, default_value = "coding", value_parser = ["coding", "agent", "long"])]
     suite: String,
-    /// Runs per prompt; the best decode speed counts.
+    /// Runs per prompt; best decode speed (`coding`/`long`) or lowest prompt latency (`agent`) counts.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..))]
     reps: u32,
     /// Write the results (per task speed and generated tokens) to this JSON file.
@@ -143,24 +143,75 @@ struct KvQualityData {
     haystack_blocks: Vec<String>,
 }
 
-/// Encodes deterministic technical prose from `bench/data/kv_quality.json` (cycled if needed)
-/// into at least `target` token ids for the `agent` and `long` suites.
+/// Encodes deterministic technical prose from `bench/data/kv_quality.json` as a single user
+/// message with uniquely numbered sections into `target` token ids for the `agent` and `long`
+/// suites, preserving the chat template's opening and closing tokens without repeating them.
 fn encode_haystack_tokens(gguf: &std::path::Path, target: usize) -> Result<Vec<i32>> {
+    if target == 0 {
+        bail!("haystack target length must be non-zero");
+    }
     let data: KvQualityData =
         serde_json::from_str(KV_QUALITY_DATA).context("the embedded kv_quality haystack")?;
-    let mut text = String::new();
-    for (i, blk) in data.haystack_blocks.iter().enumerate() {
-        text.push_str(&format!("=== Module {:02} ===\n{blk}\n\n", i + 1));
+    if data.haystack_blocks.is_empty() {
+        bail!("embedded kv_quality haystack has no blocks");
     }
-    let msgs = [json!({"role": "user", "content": text})];
-    let base = commands::encode(gguf, std::iter::once(("haystack", msgs.as_slice())))?
-        .into_iter()
-        .next()
-        .context("encoding haystack prompt")?;
-    if base.is_empty() {
+    let build_text = |n_sections: usize| {
+        let mut text = String::new();
+        for s in 0..n_sections {
+            let blk = &data.haystack_blocks[s % data.haystack_blocks.len()];
+            text.push_str(&format!("=== Section {:04} ===\n{blk}\n\n", s + 1));
+        }
+        text
+    };
+    let probe_sections = data.haystack_blocks.len();
+    let probe_msgs = [json!({"role": "user", "content": build_text(probe_sections)})];
+    let empty_msgs = [json!({"role": "user", "content": ""})];
+    let mut encoded = commands::encode(
+        gguf,
+        [
+            ("empty", empty_msgs.as_slice()),
+            ("probe", probe_msgs.as_slice()),
+        ]
+        .into_iter(),
+    )?;
+    let probe = encoded.pop().context("encoding haystack probe")?;
+    let empty = encoded.pop().context("encoding empty user template")?;
+    if probe.is_empty() {
         bail!("haystack prompt encoded to 0 tokens");
     }
-    Ok(base.into_iter().cycle().take(target).collect())
+    // Find the common suffix (assistant generation prompt) shared by the empty and populated
+    // messages so truncation preserves a clean generation boundary at the end of the prompt.
+    let suffix_len = empty
+        .iter()
+        .rev()
+        .zip(probe.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(target.saturating_sub(1));
+    let mut full = probe;
+    if full.len() < target {
+        let body_toks = full.len().saturating_sub(empty.len()).max(1);
+        let need_body = target.saturating_sub(empty.len());
+        let mut n_sections = (need_body * probe_sections).div_ceil(body_toks) + probe_sections;
+        loop {
+            let msgs = [json!({"role": "user", "content": build_text(n_sections)})];
+            full = commands::encode(gguf, std::iter::once(("haystack", msgs.as_slice())))?
+                .into_iter()
+                .next()
+                .context("encoding haystack prompt")?;
+            if full.len() >= target {
+                break;
+            }
+            n_sections = n_sections
+                .saturating_mul(2)
+                .max(n_sections + probe_sections);
+        }
+    }
+    let body_keep = target - suffix_len;
+    let mut out = Vec::with_capacity(target);
+    out.extend_from_slice(&full[..body_keep]);
+    out.extend_from_slice(&full[full.len() - suffix_len..]);
+    Ok(out)
 }
 
 struct AgentReport {
@@ -182,14 +233,21 @@ fn run_agent_suite<E: Engine>(
     n_gen: usize,
     reps: u32,
 ) -> Result<AgentReport> {
-    if first.len() < 4 || delta_150.is_empty() || delta_750.is_empty() {
+    if reps == 0 {
+        bail!("agent suite requires reps >= 1");
+    }
+    if first.len() < 4 || delta_150.len() < 2 || delta_750.is_empty() {
         bail!("agent suite prompts are too short");
     }
     let snap1 = first.len().saturating_sub(4).max(1);
     let mut turn2 = Vec::with_capacity(snap1 + delta_150.len());
     turn2.extend_from_slice(&first[..snap1]);
     turn2.extend_from_slice(delta_150);
-    let snap2 = turn2.len().saturating_sub(4).max(snap1 + 1);
+    let snap2 = turn2
+        .len()
+        .saturating_sub(4)
+        .max(snap1 + 1)
+        .min(turn2.len() - 1);
     let mut turn3 = Vec::with_capacity(snap2 + delta_750.len());
     turn3.extend_from_slice(&turn2[..snap2]);
     turn3.extend_from_slice(delta_750);
@@ -294,6 +352,12 @@ fn run_long_suite<E: Engine>(
     n_gen: usize,
     reps: u32,
 ) -> Result<LongReport> {
+    if reps == 0 {
+        bail!("long suite requires reps >= 1");
+    }
+    if prompt.is_empty() {
+        bail!("long suite prompt is empty");
+    }
     let mut costs = Costs::default();
     let mut runs = Vec::with_capacity(reps as usize);
     for _ in 0..reps {
