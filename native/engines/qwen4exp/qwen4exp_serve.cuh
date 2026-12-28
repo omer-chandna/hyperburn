@@ -334,9 +334,8 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
     };
     std::vector<Copy> copies;  // the last ones of ex.promotions
     copies.reserve(missed.size());
-    int victim = ex.coldest_slot(of.tick);
     for (const Missed& m : missed) {
-        if (victim < 0 || hp.promoted >= budget) break;
+        if (hp.promoted >= budget) break;
         if (ex.promotions.size() >= static_cast<size_t>(e.hy.promote_max)) break;
         const size_t key = ExpertManager::key(layer, m.x);
         if (ex.slot_of[key] >= 0) continue;  // its copy is still under way
@@ -344,6 +343,9 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         const bool staged = !ram || ex.ram.ordinary(key);
         if (staged && stages <= 0) continue;
         if (!ram && m.stage < 0) continue;
+        // A RAM-backed promotion never evicts a VRAM-only expert (which would turn a VRAM hit into an SSD miss).
+        const int victim = ex.coldest_slot(of.tick, eb, ram != nullptr);
+        if (victim < 0) continue;
         if (ex.owner_layer[victim] >= 0) {
             const uint32_t owner = ex.freq[ExpertManager::key(ex.owner_layer[victim], ex.owner_exp[victim])];
             if (ex.freq[key] <= owner + (ram ? kRamPromoteMargin : 0)) continue;
@@ -352,7 +354,7 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         // files into: the CPU is done with those, and their own copies, if any, came first and marked them busy.
         const int stage = !staged ? -1 : ram ? free_stage() : m.stage;
         if (staged && ram) stage_ram(ex, key, eb, stage);
-        uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(victim) * ex.slot_stride;
+        uint8_t* dst = ex.slot_mut(victim);
         const int place = staged ? -1 : ex.ram.place_of[key];
         // First what may throw: whatever is marked below is in `promotions`, where Call::abandon finds it.
         copies.push_back({dst, staged ? ex.h_fstage[stage] : ram, ex.ev_slot_ready[victim]});
@@ -368,7 +370,6 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         }
         ++hp.promoted;
         ++e.hy.promoted;
-        victim = ex.coldest_slot(of.tick);
     }
     if (copies.empty()) return AK_OK;
     // Marked as under way, a copy keeps its slot and its source from everyone until finish_promotions has seen its end.

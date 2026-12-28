@@ -224,29 +224,40 @@ void age_draft_experts(Q4Engine& e, int T) {
     }
 }
 
-// Lends the kLoan slots worth least: at the start of a pass (layer -1), or after `layer` among those of the layers
-// walked and those already on loan.
-void lend_slots(Q4Engine& e, int layer) {
+// Lends the least-worth slots per size class. Short passes (T < 2048) only need a proportional slice of kLoan per
+// class (at least 64), preserving hot decode/prefix experts; long passes (T >= 2048) touch nearly every expert and
+// lend up to min(kLoan, class_slots / 2) per class so split_missing is never slot-starved on smaller classes.
+void lend_slots(Q4Engine& e, int layer, int T) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
     std::vector<std::pair<float, int>> by_worth;
     by_worth.reserve(static_cast<size_t>(ex.n_slots));
-    for (int sl = 0; sl < ex.n_slots; ++sl) {
-        const int owner = ex.owner_layer[sl];
-        if (layer >= 0 && owner > layer && !w.on_loan[sl]) continue;
-        by_worth.emplace_back(owner < 0 ? -1.f : w.worth[ExpertManager::key(owner, ex.owner_exp[sl])], sl);
-        w.on_loan[sl] = 0;
+    for (const uint64_t cap : ex.size_classes) {
+        by_worth.clear();
+        size_t class_slots = 0;
+        for (int sl = 0; sl < ex.n_slots; ++sl) {
+            if (ex.slot_cap[sl] != cap) continue;
+            ++class_slots;
+            const int owner = ex.owner_layer[sl];
+            if (layer >= 0 && owner > layer && !w.on_loan[sl]) continue;
+            by_worth.emplace_back(owner < 0 ? -1.f : w.worth[ExpertManager::key(owner, ex.owner_exp[sl])], sl);
+            w.on_loan[sl] = 0;
+        }
+        const size_t prop =
+            std::max<size_t>(64, static_cast<size_t>(kLoan) * class_slots / std::max(ex.n_slots, 1));
+        const size_t want = T >= 2048 ? std::max(prop, class_slots / 2) : prop;
+        const size_t limit = std::min<size_t>(kLoan, want);
+        const size_t n = std::min(by_worth.size(), limit);
+        std::nth_element(by_worth.begin(), by_worth.begin() + static_cast<std::ptrdiff_t>(n), by_worth.end());
+        for (size_t i = 0; i < n; ++i) w.on_loan[by_worth[i].second] = 1;
     }
-    const size_t n = std::min<size_t>(by_worth.size(), kLoan);
-    std::nth_element(by_worth.begin(), by_worth.begin() + static_cast<std::ptrdiff_t>(n), by_worth.end());
-    for (size_t i = 0; i < n; ++i) w.on_loan[by_worth[i].second] = 1;
 }
 
-// Whether a copy may go to slot sl: it is empty, or on loan and the layer being computed does not need it. steal: even
-// if that layer needs it, for later blocks.
+// Whether a copy for the current layer may go to slot sl: right size class, empty or on loan and unused by this layer.
 bool can_take(const Q4Engine& e, const WidePass& wp, int sl, bool steal) {
     const ExpertManager& ex = e.ex;
     if (ex.slot_pinned[sl]) return false;
+    if (ex.slot_cap[sl] != ex.slot_class(layer_expert_bytes(e.m.layers[wp.at.layer]))) return false;
     const int owner = ex.owner_layer[sl];
     if (owner < 0) return true;
     if (!e.wide.on_loan[sl]) return false;
@@ -343,8 +354,7 @@ ak_status copy_expert(Q4Engine& e, WidePass& wp, int x, int sl) {
     }
     ex.empty_slot(sl);
     if (!wave_ended(w, w.slot_wave[sl])) TRY(ck(cudaStreamWaitEvent(cs, w.ev_wave[w.slot_wave[sl] % kWaves], 0)));
-    TRY(ck(cudaMemcpyAsync(ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride, from, eb, cudaMemcpyHostToDevice,
-                           cs)));
+    TRY(ck(cudaMemcpyAsync(ex.slot_mut(sl), from, eb, cudaMemcpyHostToDevice, cs)));
     if (stage >= 0) TRY(ck(cudaEventRecord(ex.ev_fstage_done[stage], cs)));
     TRY(ck(cudaEventRecord(ex.ev_slot_ready[sl], cs)));
     w.copies.push_back(sl);

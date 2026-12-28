@@ -95,7 +95,7 @@ constexpr int kPfBlockDefault = 1024;
 constexpr int kPfSplitDefault = 1;
 constexpr int kGemvColsDefault = 8;
 constexpr int kExpertComputeDefault = 1;
-constexpr int kPromoteMaxDefault = 64;
+constexpr int kPromoteMaxDefault = 128;
 constexpr int kRamMarginMibDefault = 1908;  // 2 GB, as the planner's
 // Measured on an RTX 4060 with 32 GB of RAM: 2 layers ahead gain no more than 1. Every expert read in vain costs a token
 // about 0.08 ms, so predicting more than kNUsed experts for a layer costs more than it finds.
@@ -1518,14 +1518,14 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
                 continue;
             }
 
-            sl = ex.coldest_slot(UINT64_MAX);
+            sl = ex.coldest_slot(UINT64_MAX, eb);
             if (sl < 0) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no unpinned VRAM expert slot");
             // The victim's weights are about to be overwritten: it is nobody's slot until the copy is enqueued.
             ex.empty_slot(sl);
             ex.slot_pinned[sl] = 1;
             wave_slot[k] = sl;
 
-            uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride;
+            uint8_t* dst = ex.slot_mut(sl);
             // Do not overwrite this VRAM slot until the compute stream finishes any earlier read from it.
             TRY(ck(cudaStreamWaitEvent(cs, ex.ev_slot_used[sl], 0)));
             const uint8_t* ram = ex.ram.find(key);
@@ -2046,7 +2046,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
         TRY(finish_block(b));
         if (layer + 1 < e.m.cfg.n_layers) TRY(launch_trunk(e, wp, tokens, pos0, layer + 1, b));
     }
-    if (!ex.full_preload) lend_slots(e, layer);
+    if (!ex.full_preload) lend_slots(e, layer, T);
     return AK_OK;
 }
 
@@ -2086,7 +2086,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
         for (size_t k = 0; k < w.worth.size(); ++k) {
             w.worth[k] = static_cast<float>(ex.freq[k]) + std::min(0.01f * w.worth[k], 0.5f);
         }
-        lend_slots(e, -1);
+        lend_slots(e, -1, T);
     }
     for (int b = 0; b < n_blocks; ++b) TRY(launch_trunk(e, wp, tokens, pos0, 0, b));
     TRY(submit_ple_rows(e, tokens, T, pos0));

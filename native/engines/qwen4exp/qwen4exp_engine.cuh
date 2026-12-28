@@ -25,7 +25,7 @@
 namespace {
 
 constexpr int kProfileKinds = 3;
-constexpr int kLfuAgeDefault = 1024;    // lookups between LFU counter halvings (0 = no aging)
+constexpr int kLfuAgeDefault = 4096;    // lookups between LFU counter halvings (0 = no aging)
 constexpr std::chrono::seconds kHostWait{5};            // for the GPU, before the call fails
 constexpr std::chrono::seconds kReadLimit{10};          // for any queued read to end, before the call fails
 // How long the caller's thread may sit in the driver before the stand-in serves for it (a normal launch takes ~0.1 ms,
