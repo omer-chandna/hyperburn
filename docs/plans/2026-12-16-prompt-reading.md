@@ -12,10 +12,10 @@ new Q4_K / Q6_K int8 GEMM kernels that unpack weights once per block into shared
 the current kernels' per-output accumulation order and float expressions. A frozen per-prompt sha256 of the prefill
 logits pins bit-identity; a timing example and an interleaved script measure against `llama-bench`.
 
-**Tech Stack:** CUDA C++17 (sm_80+, built via CMake from `crates/torsion-sys/build.rs`), Rust 2024 GPU tests,
+**Tech Stack:** CUDA C++17 (sm_80+, built via CMake from `crates/hyperburn-sys/build.rs`), Rust 2024 GPU tests,
 Python 3 bench scripts, Nsight Compute 2025.1.1 for per-kernel timing.
 
-**Spec:** `docs/specs/2026-12-16-prompt-reading-design.md` (parent: `docs/specs/2026-12-12-torsion-design.md`).
+**Spec:** `docs/specs/2026-12-16-prompt-reading-design.md` (parent: `docs/specs/2026-12-12-hyperburn-design.md`).
 
 ## Global Constraints
 
@@ -30,8 +30,8 @@ Python 3 bench scripts, Nsight Compute 2025.1.1 for per-kernel timing.
 - Tunables keep their names and order (`descriptor_lists_qwen35_and_its_tunables`); new kernel configurations
   extend the `mmq_short` / `mmq_long` ranges, they do not add tunables. Every value in a tunable's range must be
   bit-identical (an autotuner may pick any).
-- Environment: `source .superpowers/sdd/2026-12-14-m2-qwen35-engine/env.sh` (CMake, Ninja, `TORSION_CUDA_PATH`,
-  `TORSION_QWEN35_GGUF`); llama.cpp at `<llama.cpp>/build/bin` with the CUDA runtime's `bin` folder on
+- Environment: `source .superpowers/sdd/2026-12-14-m2-qwen35-engine/env.sh` (CMake, Ninja, `HYPERBURN_CUDA_PATH`,
+  `HYPERBURN_QWEN35_GGUF`); llama.cpp at `<llama.cpp>/build/bin` with the CUDA runtime's `bin` folder on
   PATH; `ncu.exe` from Nsight Compute 2025.1.1.
 - Checks before every commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   the same with `--features cuda`, `cargo test --workspace`. GPU suites per CONTRIBUTING.md
@@ -63,8 +63,8 @@ tunables test).
 
 **Files:**
 - Modify: `bench/data/qwen38_9b_reference.json` (add `prefill_logits_sha256` per task)
-- Modify: `crates/torsion-sys/tests/qwen35_gpu.rs` (two tests)
-- Create: `crates/torsion-sys/examples/prompt_timing.rs`; Modify: `crates/torsion-sys/Cargo.toml` (`[[example]]`
+- Modify: `crates/hyperburn-sys/tests/qwen35_gpu.rs` (two tests)
+- Create: `crates/hyperburn-sys/examples/prompt_timing.rs`; Modify: `crates/hyperburn-sys/Cargo.toml` (`[[example]]`
   with `required-features = ["cuda"]`)
 - Create: `bench/prompt_speed.py`
 - Modify: `CONTRIBUTING.md` (the example and the script, one line each)
@@ -86,13 +86,13 @@ tunables test).
 
 ```rust
 #[test]
-#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN35_GGUF"]
 fn prefill_logits_match_reference() {
     // default tunables: for every task, prefill_sha(prompt) == task.prefill_logits_sha256
 }
 
 #[test]
-#[ignore = "needs an NVIDIA GPU and TORSION_QWEN35_GGUF"]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN35_GGUF"]
 fn prefill_is_bit_identical_across_tunables() {
     // For each override set, a fresh engine; every task's prefill_sha equals the reference.
     // Sets: [("pf_cols", 64), ("mmq_short", v)] for v in the mmq_short range;
@@ -102,11 +102,11 @@ fn prefill_is_bit_identical_across_tunables() {
 }
 ```
 
-- [ ] **Step 3: Run them:** `cargo test --release --features cuda -p torsion-sys --test qwen35_gpu prefill_ --
+- [ ] **Step 3: Run them:** `cargo test --release --features cuda -p hyperburn-sys --test qwen35_gpu prefill_ --
   --ignored --test-threads=1`. Expected: both PASS (the engine already is chunk- and config-exact; if a set fails,
   stop and report: that is a pre-existing exactness bug, not something to freeze).
 
-- [ ] **Step 4: Write `prompt_timing`.** Loads `TORSION_QWEN35_GGUF`; fresh prefill of each reference prompt;
+- [ ] **Step 4: Write `prompt_timing`.** Loads `HYPERBURN_QWEN35_GGUF`; fresh prefill of each reference prompt;
   restored remainders 1, 7, 70 of the "refactor" prompt (prefill with a snapshot at `len - left`, then
   `restore(0)` + `prefill(ids, len - left, &[], false)` timed); flags `--reps N` (default 7) and `--set name=value`
   (repeatable, tunable overrides) so a kernel config can be timed against another.
@@ -114,7 +114,7 @@ fn prefill_is_bit_identical_across_tunables() {
 - [ ] **Step 5: Write `bench/prompt_speed.py`.** Per round, alternating order: `cargo`-built
   `target/release/examples/prompt_timing` and `llama-bench -m <gguf> -p <the six prompt lengths> -n 0 -fa 1 -ngl 99
   -r <reps> -o json`; report per prompt length the median over rounds of tok/s for both and their ratio, the
-  geometric means, and Torsion's restored TTFTs. Exit 0 always (it measures; the perf log records the result).
+  geometric means, and Hyperburn's restored TTFTs. Exit 0 always (it measures; the perf log records the result).
 
 - [ ] **Step 6: Run** `python bench/prompt_speed.py ... --rounds 3` and keep its output for the perf log
   (`docs/perf/2026-12-16-prompt-reading.md`, created here with a "Before" section: the table, the commands, and
@@ -127,7 +127,7 @@ fn prefill_is_bit_identical_across_tunables() {
 
 **Files:**
 - Modify: `native/engines/qwen35/qwen35_cuda.cu` (`prefill`, the chunk-length line; its comment)
-- Test: `crates/torsion-sys/tests/qwen35_gpu.rs` (extend Task 1's override sets)
+- Test: `crates/hyperburn-sys/tests/qwen35_gpu.rs` (extend Task 1's override sets)
 
 **Interfaces:**
 - Consumes: Task 1's tests and `prompt_timing`.
@@ -139,7 +139,7 @@ fn prefill_is_bit_identical_across_tunables() {
   round past the remainder and tails shorter than a tile). Run: PASS today (exactness does not depend on chunking).
 - [ ] **Step 2: Implement `pf_chunk_len`** and use it in `prefill`. Update the "GEMM chunks are balanced" comment to
   say chunks are whole tiles except the last.
-- [ ] **Step 3: Run** the full torsion-sys and torsion-runtime GPU suites: all PASS, including
+- [ ] **Step 3: Run** the full hyperburn-sys and hyperburn-runtime GPU suites: all PASS, including
   `prefill_is_bit_identical_across_tunables` and the restore tests.
 - [ ] **Step 4: Measure** with `prompt_timing` against the Task 1 numbers (same session, back to back). Expected:
   the 2,368-token prompt ~1,318 -> ~1,215 ms; no prompt slower by more than noise (2%).
@@ -151,7 +151,7 @@ fn prefill_is_bit_identical_across_tunables() {
 - Modify: `native/cuda/qgemm.cuh` (new kernel `k_mmq4u<BM, BN, S, GLU>` and its smem-size helper)
 - Modify: `native/engines/qwen35/qwen35_cuda.cu` (`mmq_dispatch`, `glu_launch`, config table comment, the
   `mmq_short` / `mmq_long` tunable ranges)
-- Modify: `crates/torsion-sys/tests/qwen35_gpu.rs` (nothing new: Task 1's test reads the ranges)
+- Modify: `crates/hyperburn-sys/tests/qwen35_gpu.rs` (nothing new: Task 1's test reads the ranges)
 
 **Interfaces:**
 - Consumes: `prefill_splits` (unchanged), `k_quant_x8` outputs (`xq8`, `xd8`, `xsd8`), the existing kernel argument
@@ -191,7 +191,7 @@ order; `rs` computed by today's expression.
 **Files:**
 - Modify: `native/engines/qwen35/qwen35_cuda.cu` (config choice per T; defaults of `mmq_short` / `mmq_long` and
   the T threshold between them if measurements call for it; `pf_chunk_len`'s tile)
-- Modify: `crates/torsion-sys/tests/qwen35_gpu.rs` (defaults in `descriptor_lists_qwen35_and_its_tunables`)
+- Modify: `crates/hyperburn-sys/tests/qwen35_gpu.rs` (defaults in `descriptor_lists_qwen35_and_its_tunables`)
 - Modify: `docs/perf/2026-12-16-prompt-reading.md`, `README.md` if it quotes prompt speed
 
 **Interfaces:** consumes Tasks 2-4.

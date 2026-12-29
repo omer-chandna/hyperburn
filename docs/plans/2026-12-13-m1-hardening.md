@@ -1,4 +1,4 @@
-# Torsion M1 Hardening (deferred review fixes) Implementation Plan
+# Hyperburn M1 Hardening (deferred review fixes) Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -13,7 +13,7 @@ measured H2D, re-deriving the spec targets for the author's PCIe 3.0 x4 link) ar
 
 **Tech Stack:** Rust 2024 (rustc 1.100.1), reqwest 0.12.28 blocking + rustls, C++17/CMake for the native library.
 
-**Spec:** `docs/specs/2026-12-12-torsion-design.md` (with `docs/plans/2026-12-13-m0-m1-foundation.md`, the plan these
+**Spec:** `docs/specs/2026-12-12-hyperburn-design.md` (with `docs/plans/2026-12-13-m0-m1-foundation.md`, the plan these
 fixes complete)
 
 ## Global Constraints
@@ -21,8 +21,8 @@ fixes complete)
 - Platforms: Windows x64 and Linux x64 are the v1 targets; macOS must build and pass CPU tests in CI.
 - Users need the NVIDIA driver only, never the CUDA toolkit: NVIDIA detection loads the driver libraries at runtime.
 - No telemetry. Network access only for downloads the user asked for (`pull`) and the dev-only catalog scan.
-- Config file: `~/.torsion/config.toml` on Linux/macOS, `%APPDATA%\torsion\config.toml` on Windows; `TORSION_HOME`
-  overrides the directory. Models and `hw.json` live in `%LOCALAPPDATA%\torsion` on Windows.
+- Config file: `~/.hyperburn/config.toml` on Linux/macOS, `%APPDATA%\hyperburn\config.toml` on Windows; `HYPERBURN_HOME`
+  overrides the directory. Models and `hw.json` live in `%LOCALAPPDATA%\hyperburn` on Windows.
 - Fit class names exactly: `gpu`, `gpu+ram`, `gpu+ram+ssd`, `doesn't fit`. Free disk space does not affect fit.
 - SDLC: branch `fix/m1-hardening` from `main`; conventional commit messages, one concern per commit; **no AI co-author
   trailers or AI attribution anywhere**.
@@ -35,7 +35,7 @@ fixes complete)
 
 - **A download that stalls mid-file** (dead peer, Wi-Fi drop without a reset): `pull` fails within the read
   timeout with a network error and keeps the `.part`, instead of hanging forever. Test in Task 6.
-- **Two `torsion pull` runs for the same model at once**: the second refuses with a clear "already downloading"
+- **Two `hyperburn pull` runs for the same model at once**: the second refuses with a clear "already downloading"
   error and the first is unaffected. Test in Task 6.
 - **File systems that accept direct I/O at open but reject it at read** (some network and FUSE file systems): the
   benchmark and streaming reads fall back to buffered reads with correct bytes, and the measurement says so. Tests
@@ -50,34 +50,34 @@ fixes complete)
 ### Task 1: Native build hygiene
 
 **Files:**
-- Modify: `crates/torsion-sys/build.rs`, `crates/torsion-sys/Cargo.toml`, `native/CMakeLists.txt`
-- Test: `crates/torsion-sys/src/lib.rs` (unit test)
+- Modify: `crates/hyperburn-sys/build.rs`, `crates/hyperburn-sys/Cargo.toml`, `native/CMakeLists.txt`
+- Test: `crates/hyperburn-sys/src/lib.rs` (unit test)
 
 **Interfaces:**
 - Consumes: nothing new.
-- Produces: unchanged `torsion_sys::native_version()`, which still returns `CARGO_PKG_VERSION` exactly.
+- Produces: unchanged `hyperburn_sys::native_version()`, which still returns `CARGO_PKG_VERSION` exactly.
 
 - [ ] **Step 1: Test.** Add `native_version_is_the_crate_version` asserting
-  `torsion_sys::native_version() == env!("CARGO_PKG_VERSION")` (skip if an equivalent test already exists).
+  `hyperburn_sys::native_version() == env!("CARGO_PKG_VERSION")` (skip if an equivalent test already exists).
 - [ ] **Step 2: Pre-release versions.** CMake's `project(VERSION)` accepts only numeric components, so a Cargo
-  version such as `0.2.0-alpha.1` breaks the build. `build.rs` passes `TORSION_VERSION` =
-  `{CARGO_PKG_VERSION_MAJOR}.{CARGO_PKG_VERSION_MINOR}.{CARGO_PKG_VERSION_PATCH}` and `TORSION_VERSION_FULL` =
-  `CARGO_PKG_VERSION`. `CMakeLists.txt` defaults `TORSION_VERSION_FULL` to `TORSION_VERSION` and uses it for
-  `TORSION_VERSION_STRING`. Verify: `cmake -S native -B <scratch> -G Ninja -DTORSION_VERSION=0.2.0
-  -DTORSION_VERSION_FULL=0.2.0-alpha.1` configures without error.
-- [ ] **Step 3: `links` key.** Add `links = "torsion_native"` to `[package]` in `crates/torsion-sys/Cargo.toml`.
+  version such as `0.2.0-alpha.1` breaks the build. `build.rs` passes `HYPERBURN_VERSION` =
+  `{CARGO_PKG_VERSION_MAJOR}.{CARGO_PKG_VERSION_MINOR}.{CARGO_PKG_VERSION_PATCH}` and `HYPERBURN_VERSION_FULL` =
+  `CARGO_PKG_VERSION`. `CMakeLists.txt` defaults `HYPERBURN_VERSION_FULL` to `HYPERBURN_VERSION` and uses it for
+  `HYPERBURN_VERSION_STRING`. Verify: `cmake -S native -B <scratch> -G Ninja -DHYPERBURN_VERSION=0.2.0
+  -DHYPERBURN_VERSION_FULL=0.2.0-alpha.1` configures without error.
+- [ ] **Step 3: `links` key.** Add `links = "hyperburn_native"` to `[package]` in `crates/hyperburn-sys/Cargo.toml`.
 - [ ] **Step 4: Native debug info.** Replace the forced `.profile("Release")` with: Cargo `PROFILE` `release` →
   `Release`, anything else → `RelWithDebInfo`. Both use the release CRT (`/MD`) on MSVC, so keep the comment that
   explains why `Debug` is never used.
 - [ ] **Step 5: Verify.** `cargo build --workspace` and `cargo build --workspace --release` succeed, and
-  `cargo test -p torsion-sys -p torsion-cli` passes.
+  `cargo test -p hyperburn-sys -p hyperburn-cli` passes.
 - [ ] **Step 6: Commit** each concern separately (`build(sys): ...`).
 
 ### Task 2: GGUF parser and model
 
 **Files:**
-- Modify: `crates/torsion-gguf/src/{reader.rs,model.rs,error.rs,testutil.rs}`
-- Test: `crates/torsion-gguf/tests/{parse.rs,split.rs}`
+- Modify: `crates/hyperburn-gguf/src/{reader.rs,model.rs,error.rs,testutil.rs}`
+- Test: `crates/hyperburn-gguf/tests/{parse.rs,split.rs}`
 
 **Interfaces:**
 - Produces: new `GgufError::DuplicateKey(String)` (message `duplicate metadata key {0}`); `GgufModel::tensor(name)`
@@ -106,7 +106,7 @@ fixes complete)
     and the reader returns `BadAlignment(0)` for it.
   - `builder_rejects_mixed_type_arrays`: `#[should_panic(expected = "one element type")]` on an array holding
     `U32` and `String`.
-- [ ] **Step 2: Run them.** `cargo test -p torsion-gguf`: the new tests fail.
+- [ ] **Step 2: Run them.** `cargo test -p hyperburn-gguf`: the new tests fail.
 - [ ] **Step 3: Implement.**
   - Reader: reject a repeated metadata key with `DuplicateKey`, and a repeated tensor name with `BadTensor`.
   - Model: build a private `HashMap<String, usize>` name index during `open`, and reject a name already in it with
@@ -117,15 +117,15 @@ fixes complete)
   - Testutil: compute the layout with alignment 32 when the declared value is 0 or not a power of two, while still
     writing the declared value. Panic on an array mixing element types with a message containing
     `GGUF arrays hold one element type`.
-- [ ] **Step 4: Verify.** `cargo test -p torsion-gguf -p torsion-fetch -p torsion-catalog` passes.
+- [ ] **Step 4: Verify.** `cargo test -p hyperburn-gguf -p hyperburn-fetch -p hyperburn-catalog` passes.
 - [ ] **Step 5: Commit** (`fix(gguf): ...`, one concern each: duplicates, split naming, model storage and index,
   test builder).
 
 ### Task 3: Direct-I/O reads
 
 **Files:**
-- Modify: `crates/torsion-stream/src/{direct.rs,aligned.rs}`
-- Test: `crates/torsion-stream/tests/direct.rs`, plus unit tests in `direct.rs`
+- Modify: `crates/hyperburn-stream/src/{direct.rs,aligned.rs}`
+- Test: `crates/hyperburn-stream/tests/direct.rs`, plus unit tests in `direct.rs`
 
 **Interfaces:**
 - Produces: `AlignedBuf::try_new(len: usize) -> io::Result<AlignedBuf>`, which gives `ErrorKind::OutOfMemory` when
@@ -140,7 +140,7 @@ fixes complete)
   - Unit test `einval_at_read_time_falls_back_to_buffered`: through a `#[cfg(test)]` seam, make the first direct
     read fail with EINVAL (Unix) / OS error 87 (Windows). The bytes returned are still correct, `is_direct()` is
     then false, and later reads succeed.
-- [ ] **Step 2: Run them.** `cargo test -p torsion-stream`: they fail or abort.
+- [ ] **Step 2: Run them.** `cargo test -p hyperburn-stream`: they fail or abort.
 - [ ] **Step 3: Implement.**
   - `DirectFile` keeps its path. When a direct read fails with EINVAL / `ERROR_INVALID_PARAMETER` (87), it opens
     the path once without direct I/O (`OnceLock<File>`), retries the read there, and serves every later read from
@@ -148,14 +148,14 @@ fixes complete)
   - `offset + done` uses `checked_add`; overflow → `InvalidInput("read offset overflows")`.
   - `read_range` clamps `len` to `self.len().saturating_sub(offset)` before sizing `scratch`, returns an empty
     slice without allocating when `offset >= len`, and grows `scratch` through `try_new`.
-- [ ] **Step 4: Verify.** `cargo test -p torsion-stream -p torsion-hw` passes.
+- [ ] **Step 4: Verify.** `cargo test -p hyperburn-stream -p hyperburn-hw` passes.
 - [ ] **Step 5: Commit** (`fix(stream): ...`).
 
 ### Task 4: Hardware detection
 
 **Files:**
-- Modify: `crates/torsion-hw/src/{profile.rs,lib.rs,nvidia.rs,cpu.rs}`
-- Test: `crates/torsion-hw/tests/{detect.rs,dll_search.rs}`
+- Modify: `crates/hyperburn-hw/src/{profile.rs,lib.rs,nvidia.rs,cpu.rs}`
+- Test: `crates/hyperburn-hw/tests/{detect.rs,dll_search.rs}`
 
 **Interfaces:**
 - Produces: `NvidiaApi::devices(&self) -> Result<Vec<Result<GpuInfo, HwError>>, HwError>`. The outer error means
@@ -172,7 +172,7 @@ fixes complete)
   - x86 unit test in `cpu.rs` `features_respect_os_support`: every feature `arch_info` reports is also reported by
     `std::arch::is_x86_feature_detected!` for the same name (map `avx512_vnni`→`avx512vnni`,
     `avx512_bf16`→`avx512bf16`; skip `amx_int8`).
-- [ ] **Step 2: Run them.** `cargo test -p torsion-hw`: compile or assertion failures.
+- [ ] **Step 2: Run them.** `cargo test -p hyperburn-hw`: compile or assertion failures.
 - [ ] **Step 3: Implement.**
   - Per-device errors: `DriverNvidia::devices` returns them per device. `detect_with` lists the good devices and
     turns each bad one into a note `NVIDIA GPU skipped: <error>`.
@@ -188,15 +188,15 @@ fixes complete)
   - `dll_search.rs`: remove a stale planted `nvcuda.dll` at test start instead of asserting, and delete the planted
     file in a `Drop` guard so a panic cannot leave it behind.
 - [ ] **Step 4: Verify.** `cargo test --workspace` passes. On the author's machine,
-  `cargo run -p torsion-cli -- hw` still lists the RTX 4060 and the same CPU features as before (`avx2 fma f16c
+  `cargo run -p hyperburn-cli -- hw` still lists the RTX 4060 and the same CPU features as before (`avx2 fma f16c
   avx512f avx512bw avx512vl avx512_vnni avx512_bf16`).
 - [ ] **Step 5: Commit** (`fix(hw): ...`, one concern each).
 
 ### Task 5: Measurements and measurement cache
 
 **Files:**
-- Modify: `crates/torsion-hw/src/{measure.rs,cache.rs,nvidia.rs,lib.rs}`, `crates/torsion-cli/src/commands/{hw.rs,mod.rs}`
-- Test: `crates/torsion-hw/tests/measure.rs`, `crates/torsion-cli/tests/cli.rs`
+- Modify: `crates/hyperburn-hw/src/{measure.rs,cache.rs,nvidia.rs,lib.rs}`, `crates/hyperburn-cli/src/commands/{hw.rs,mod.rs}`
+- Test: `crates/hyperburn-hw/tests/measure.rs`, `crates/hyperburn-cli/tests/cli.rs`
 
 **Interfaces:**
 - Produces:
@@ -209,7 +209,7 @@ fixes complete)
   - `measure_disk(dir: &Path, opts: &MeasureOptions) -> io::Result<DiskMeasurement>`.
   - `measure_ram(threads: usize, opts: &MeasureOptions) -> f64`.
   - `DiskMeasurement` gains `#[serde(default)] pub direct: bool`.
-  - All of these are re-exported from `torsion_hw`.
+  - All of these are re-exported from `hyperburn_hw`.
 
 - [ ] **Step 1: Write the failing tests** (every test passes small `MeasureOptions`: 0.2 s, 64 MiB disk, 16 MiB RAM).
   - `disk_measurement_records_direct_io`: `measure_disk` on a temp dir → `direct == DirectFile::open(..).is_direct()`
@@ -222,27 +222,27 @@ fixes complete)
   - `corrupt_cache_is_replaced`: cache file containing `not json` → measures, then the cache parses.
   - `cache_write_failure_keeps_the_measurements`: cache path whose parent is a regular file → `Ok(Measured)` with
     `cache_warning.is_some()`.
-  - `stale_bench_file_is_cleaned_up`: a pre-existing `.torsion-bench.tmp` in the dir → after `measure_disk` no
-    `.torsion-bench*` file remains.
+  - `stale_bench_file_is_cleaned_up`: a pre-existing `.hyperburn-bench.tmp` in the dir → after `measure_disk` no
+    `.hyperburn-bench*` file remains.
   - CLI `hw_measure_warns_when_cache_cannot_be_saved` (only if a test hook makes it reachable without a GPU;
     otherwise cover it with the library test above and say so in the report).
 - [ ] **Step 2: Run them.** They fail to compile or fail.
 - [ ] **Step 3: Implement.**
-  - `direct` is true only when every reader handle reports `is_direct()` after the runs. `torsion hw` prints
+  - `direct` is true only when every reader handle reports `is_direct()` after the runs. `hyperburn hw` prints
     `(buffered read, page cache may inflate this)` after the disk line when it is false.
   - `load_cached(cache: &Path, profile: &HardwareProfile, models_dir: &Path) -> Option<Measurements>`: a cached
     disk figure whose `path` is not under `models_dir` is dropped (`disk: None`, `disk_error: Some("measured for
-    another folder; run `torsion hw --measure`")`), so `recommend` never uses another drive's speed after
+    another folder; run `hyperburn hw --measure`")`), so `recommend` never uses another drive's speed after
     `paths.models_dir` changes. Update the CLI caller.
-  - Cache hit without `force` (`torsion hw --measure` always forces today; the library path must still be right):
+  - Cache hit without `force` (`hyperburn hw --measure` always forces today; the library path must still be right):
     re-measure only the disk (when `disk` is `None` or its path is not under `models_dir`) and any profile GPU
     missing from `gpus`, then rewrite the cache when anything changed.
-  - A failed cache write → `cache_warning = Some("could not save measurements to <path>: <error>")`. `torsion hw
+  - A failed cache write → `cache_warning = Some("could not save measurements to <path>: <error>")`. `hyperburn hw
     --measure` prints it as `warning: ...` on stderr.
   - Make the cache temp file name unique: `<name>.<pid>.<nanos>.<counter>.tmp`, with a process-wide `AtomicU64`.
   - `measure_ram`: a panicking copy thread re-raises its panic (`resume_unwind`) instead of counting 0 bytes.
     `timed_threads` joins every thread and then returns the first error.
-  - Bench file: remove a leftover `.torsion-bench.tmp` before writing, and delete the bench file as soon as every
+  - Bench file: remove a leftover `.hyperburn-bench.tmp` before writing, and delete the bench file as soon as every
     reader handle is open. On Unix that unlinks it. On Windows `DirectFile` handles share delete access (std's
     default share mode), so the file becomes delete-pending and disappears when the handles close, even if the
     process is killed. Keep the `TempFile` guard for the write phase.
@@ -250,21 +250,21 @@ fixes complete)
     (`fn release(self) -> Result<(), HwError>`, checking each `CUresult`). `Drop` stays as the error-path cleanup,
     with a comment that it cannot report failures.
   - Update the CLI call sites, with the CLI passing `MeasureOptions::default()`.
-- [ ] **Step 4: Verify.** `cargo test --workspace` passes. On the author's machine, `cargo run -p torsion-cli --
-  hw --measure --force` prints `Disk:` with a GB/s figure and leaves no `.torsion-bench*` file in the models dir.
+- [ ] **Step 4: Verify.** `cargo test --workspace` passes. On the author's machine, `cargo run -p hyperburn-cli --
+  hw --measure --force` prints `Disk:` with a GB/s figure and leaves no `.hyperburn-bench*` file in the models dir.
 - [ ] **Step 5: Commit** (`fix(hw): ...` / `test(hw): ...`, one concern each).
 
 ### Task 6: Download robustness
 
 **Files:**
-- Modify: `crates/torsion-fetch/src/{download.rs,lib.rs}`, `crates/torsion-cli/src/commands/pull.rs`
-- Test: `crates/torsion-fetch/tests/download.rs`
+- Modify: `crates/hyperburn-fetch/src/{download.rs,lib.rs}`, `crates/hyperburn-cli/src/commands/pull.rs`
+- Test: `crates/hyperburn-fetch/tests/download.rs`
 
 **Interfaces:**
 - Produces:
   - `Downloader::with_read_timeout(self, Duration) -> Self`; the default is 60 s.
   - `Progress::Rehashing { done: u64, total: u64 }`.
-  - `FetchError::Busy(PathBuf)`, with the message `another torsion pull is downloading {path}`.
+  - `FetchError::Busy(PathBuf)`, with the message `another hyperburn pull is downloading {path}`.
 
 - [ ] **Step 1: Write the failing tests** (local `tiny_http` servers as today).
   - `stalled_server_times_out_and_keeps_the_part`: the server sends headers and 1 KiB, then sleeps 5 s. With
@@ -300,15 +300,15 @@ fixes complete)
     after success (best effort).
   - `check_space`: when everything is already present, return `Ok` without asking for free space.
     `remaining_bytes` counts a part longer than `size` as 0 progress.
-- [ ] **Step 4: Verify.** `cargo test -p torsion-fetch -p torsion-cli` passes.
+- [ ] **Step 4: Verify.** `cargo test -p hyperburn-fetch -p hyperburn-cli` passes.
 - [ ] **Step 5: Commit** (`fix(fetch): ...`, one concern each). Record in the report that the stall timeout
   supersedes the M0+M1 ruling that disabled reqwest's timeout.
 
 ### Task 7: Hugging Face listing, URLs and token scope
 
 **Files:**
-- Modify: `crates/torsion-fetch/src/{hf.rs,download.rs}`
-- Test: `crates/torsion-fetch/tests/download.rs`
+- Modify: `crates/hyperburn-fetch/src/{hf.rs,download.rs}`
+- Test: `crates/hyperburn-fetch/tests/download.rs`
 
 **Interfaces:**
 - Produces: `HfFile::url` percent-encodes. `hf_tree` follows pagination. Tokens are scoped to the endpoint's exact
@@ -330,21 +330,21 @@ fixes complete)
   only. Compare scheme, host and port (`port_or_known_default`) to attach the token. In `check_segments`, reject
   reserved device names (`CON PRN AUX NUL COM1-COM9 LPT1-LPT9`, case-insensitive, with or without an extension) and
   segments ending in `.` or a space.
-- [ ] **Step 4: Verify.** `cargo test -p torsion-fetch -p torsion-catalog` passes.
+- [ ] **Step 4: Verify.** `cargo test -p hyperburn-fetch -p hyperburn-catalog` passes.
 - [ ] **Step 5: Commit** (`fix(fetch): ...`, one concern each).
 
 ### Task 8: Model discovery and shared environment helpers
 
 **Files:**
-- Create: `crates/torsion-fetch/src/env.rs`
-- Modify: `crates/torsion-fetch/src/{discover.rs,download.rs,lib.rs}`, `crates/torsion-cli/src/commands/mod.rs`
-- Test: `crates/torsion-fetch/tests/discover.rs`
+- Create: `crates/hyperburn-fetch/src/env.rs`
+- Modify: `crates/hyperburn-fetch/src/{discover.rs,download.rs,lib.rs}`, `crates/hyperburn-cli/src/commands/mod.rs`
+- Test: `crates/hyperburn-fetch/tests/discover.rs`
 
 **Interfaces:**
 - Produces:
-  - `torsion_fetch::env_path(key: &str) -> Option<PathBuf>`: unset or empty → `None`.
-  - `torsion_fetch::hf_home() -> Option<PathBuf>`: `HF_HOME`, else `~/.cache/huggingface`.
-  - `DiscoveryRoots::from_env(torsion_models: &Path, home: Option<&Path>, env: &dyn Fn(&str) -> Option<PathBuf>)
+  - `hyperburn_fetch::env_path(key: &str) -> Option<PathBuf>`: unset or empty → `None`.
+  - `hyperburn_fetch::hf_home() -> Option<PathBuf>`: `HF_HOME`, else `~/.cache/huggingface`.
+  - `DiscoveryRoots::from_env(hyperburn_models: &Path, home: Option<&Path>, env: &dyn Fn(&str) -> Option<PathBuf>)
     -> DiscoveryRoots`. `default_for_user` calls it with the real environment.
 
 - [ ] **Step 1: Write the failing tests.**
@@ -375,10 +375,10 @@ fixes complete)
 
 **Files:**
 - Modify:
-  - `crates/torsion-catalog/src/{scan.rs,estimate.rs,recommend.rs,schema.rs,lib.rs}`
-  - `crates/torsion-cli/src/commands/{recommend.rs,mod.rs}`
+  - `crates/hyperburn-catalog/src/{scan.rs,estimate.rs,recommend.rs,schema.rs,lib.rs}`
+  - `crates/hyperburn-cli/src/commands/{recommend.rs,mod.rs}`
   - `CONTRIBUTING.md`
-- Test: `crates/torsion-catalog/tests/{catalog.rs,recommend.rs}`, unit tests in `scan.rs`
+- Test: `crates/hyperburn-catalog/tests/{catalog.rs,recommend.rs}`, unit tests in `scan.rs`
 
 **Interfaces:**
 - Produces:
@@ -418,7 +418,7 @@ fixes complete)
     with `strip_suffix` / `rsplit_once` on char boundaries), and reject an empty `sha256`.
   - `find` trims the id.
   - Add field docs on `Filters`, `Budget` and `Placement`.
-  - `CONTRIBUTING.md`: `TORSION_DISK_FREE` affects download space checks only.
+  - `CONTRIBUTING.md`: `HYPERBURN_DISK_FREE` affects download space checks only.
 - [ ] **Step 4: Verify.** `cargo test --workspace` passes.
 - [ ] **Step 5: Commit** (`fix(catalog): ...`, `test(catalog): ...`, `docs: ...`).
 
@@ -426,9 +426,9 @@ fixes complete)
 
 **Files:**
 - Modify:
-  - `crates/torsion-cli/src/{config.rs,commands/mod.rs,commands/recommend.rs,commands/pull.rs,commands/models.rs,commands/config.rs}`
-  - `crates/torsion-hw/src/profile.rs`
-- Test: `crates/torsion-cli/tests/cli.rs`, unit tests in `config.rs` and `models.rs`
+  - `crates/hyperburn-cli/src/{config.rs,commands/mod.rs,commands/recommend.rs,commands/pull.rs,commands/models.rs,commands/config.rs}`
+  - `crates/hyperburn-hw/src/profile.rs`
+- Test: `crates/hyperburn-cli/tests/cli.rs`, unit tests in `config.rs` and `models.rs`
 
 **Interfaces:**
 - Produces:

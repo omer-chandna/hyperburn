@@ -2,20 +2,20 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Ship `torsion connect claude-code`. Claude Code keeps its main conversation on the user's Anthropic login,
-and Torsion serves the `torsion-coder` subagent's requests from a local model and forwards everything else to
+**Goal:** Ship `hyperburn connect claude-code`. Claude Code keeps its main conversation on the user's Anthropic login,
+and Hyperburn serves the `hyperburn-coder` subagent's requests from a local model and forwards everything else to
 Anthropic unchanged.
 
 **Architecture:**
 - **Engine output.** The engine thread stops formatting OpenAI chunks and sends format-neutral messages (started,
   text delta, done, fail, count). Each front door renders them in its own wire format.
-- **Front door.** A new `anthropic.rs` in `torsion-server` translates Anthropic Messages requests into the existing
+- **Front door.** A new `anthropic.rs` in `hyperburn-server` translates Anthropic Messages requests into the existing
   internal `ChatRequest` and renders the neutral messages as Messages JSON or SSE.
-- **Forwarding.** A new `proxy.rs` forwards every request whose `model` is not local, and every path Torsion does
+- **Forwarding.** A new `proxy.rs` forwards every request whose `model` is not local, and every path Hyperburn does
   not serve, to Anthropic byte for byte. It does this only while `claude-code` is connected and only on a loopback
   bind.
-- **CLI.** `torsion-cli` gains the `claude-code` connect target, the feature-loss prompt, two `connect.*` config keys,
-  and the wiring that tells `torsion serve` to forward.
+- **CLI.** `hyperburn-cli` gains the `claude-code` connect target, the feature-loss prompt, two `connect.*` config keys,
+  and the wiring that tells `hyperburn serve` to forward.
 
 **Tech Stack:** Rust 2024, axum 0.8, tokio, reqwest 0.12 (`default-features = false`, features `rustls-tls`,
 `stream`: no decompression, so bytes pass unchanged), serde_json. Tests use the CPU toy engine (`tests/common`),
@@ -36,13 +36,13 @@ Claude Code findings in §10. It builds on C1 (PR #4, merged), whose plan is
   - Never allowlist `anthropic-beta` values.
   - Never log, print or store headers, prompts or completions of forwarded traffic. `proxy.rs` has no
     `eprintln!`/`println!`.
-- Forwarding happens only when (a) `torsion serve` was given an upstream (the CLI does this only while a
+- Forwarding happens only when (a) `hyperburn serve` was given an upstream (the CLI does this only while a
   `claude-code` connection exists, per the spec §3 amendment) and (b) the server is bound to a loopback address.
   Otherwise a non-local model gets an Anthropic-format error, never a forward.
 - A frontier request never waits for the engine thread. The route decision uses the cached model list and never
   triggers a disk rescan.
 - The 2 MiB body limit applies to requests served locally. Forwarded bodies pass at any size.
-- Chat Completions behaviour is unchanged: every existing test in `crates/torsion-server/tests/api.rs` passes
+- Chat Completions behaviour is unchanged: every existing test in `crates/hyperburn-server/tests/api.rs` passes
   unmodified after each task.
 - Connect inherits every C1 rule: conflicts are refused unless `--force`; undo is byte-identical; symlinks and
   file modes are kept; paths may contain spaces and non-ASCII letters.
@@ -52,8 +52,8 @@ Claude Code findings in §10. It builds on C1 (PR #4, merged), whose plan is
 1. **Subscription login headers.** `Authorization: Bearer …`, two separate `anthropic-beta` header lines, and a
    query string (`?beta=true`) must reach the upstream exactly as sent: every value, in order. Owned by Task 4:
    `forwarded_request_is_byte_identical`.
-2. **`torsion serve` started before `torsion connect claude-code`.** Its upstream is off, so the main
-   conversation's first request must get a clear Anthropic-format error saying to restart `torsion serve`, not a
+2. **`hyperburn serve` started before `hyperburn connect claude-code`.** Its upstream is off, so the main
+   conversation's first request must get a clear Anthropic-format error saying to restart `hyperburn serve`, not a
    generic 404 or a silent local attempt. Owned by Task 4: `a_claude_model_without_an_upstream_says_to_restart`.
 3. **The client leaves mid-stream** (Esc in Claude Code). The upstream connection must be dropped, not read to the
    end. Owned by Task 4: `client_disconnect_drops_the_upstream`.
@@ -72,10 +72,10 @@ Claude Code findings in §10. It builds on C1 (PR #4, merged), whose plan is
 A refactor with no change in behaviour, so that a second front door can render the engine's output.
 
 **Files:**
-- Modify: `crates/torsion-server/src/model.rs` (`Msg`, `Out`, `Worker::chat`)
-- Modify: `crates/torsion-server/src/openai.rs` (OpenAI rendering of `Msg`)
-- Modify: `crates/torsion-server/src/app.rs` (`chat` handler)
-- Modify: `crates/torsion-server/src/parse.rs` (`Delta` becomes `pub(crate)` if it is not already)
+- Modify: `crates/hyperburn-server/src/model.rs` (`Msg`, `Out`, `Worker::chat`)
+- Modify: `crates/hyperburn-server/src/openai.rs` (OpenAI rendering of `Msg`)
+- Modify: `crates/hyperburn-server/src/app.rs` (`chat` handler)
+- Modify: `crates/hyperburn-server/src/parse.rs` (`Delta` becomes `pub(crate)` if it is not already)
 
 **Interfaces:**
 - Produces, in `model.rs`:
@@ -108,22 +108,22 @@ pub(crate) enum Msg {
   to `tests/api.rs`. Reuse `prompt_giving_tool_call` and request `stream: true` with
   `stream_options.include_usage`. Assert the sequence of chunk kinds: `role`, any `content`, `tool_calls` (index 0),
   `finish_reason: "tool_calls"`, `usage`, `[DONE]`.
-- [ ] **Step 2: Run it.** `cargo test -p torsion-server --test api stream_with_tool_call_keeps_chunk_order`.
+- [ ] **Step 2: Run it.** `cargo test -p hyperburn-server --test api stream_with_tool_call_keeps_chunk_order`.
   Expected: PASS. It pins today's behaviour.
 - [ ] **Step 3: Implement.** Do the `Msg` refactor, `openai_events`, and `stop_sequence` (set where the stop scan
   finds `hit`).
-- [ ] **Step 4: Verify.** `cargo test -p torsion-server`. Expected: every test passes, with `tests/api.rs`
+- [ ] **Step 4: Verify.** `cargo test -p hyperburn-server`. Expected: every test passes, with `tests/api.rs`
   unmodified apart from Step 1's test.
 - [ ] **Step 5: Commit.** `refactor(server): the engine thread sends format-neutral output`
 
 ### Task 2: Anthropic Messages front door, non-streaming
 
 **Files:**
-- Create: `crates/torsion-server/src/anthropic.rs`
-- Modify: `crates/torsion-server/src/openai.rs` (`ChatRequest` internal fields)
-- Modify: `crates/torsion-server/src/model.rs` (output clamp, count-only)
-- Modify: `crates/torsion-server/src/app.rs` (routes), `crates/torsion-server/src/lib.rs` (docs)
-- Create: `crates/torsion-server/tests/anthropic.rs` (unit fixtures go in `anthropic.rs`'s own `mod tests`)
+- Create: `crates/hyperburn-server/src/anthropic.rs`
+- Modify: `crates/hyperburn-server/src/openai.rs` (`ChatRequest` internal fields)
+- Modify: `crates/hyperburn-server/src/model.rs` (output clamp, count-only)
+- Modify: `crates/hyperburn-server/src/app.rs` (routes), `crates/hyperburn-server/src/lib.rs` (docs)
+- Create: `crates/hyperburn-server/tests/anthropic.rs` (unit fixtures go in `anthropic.rs`'s own `mod tests`)
 
 **Interfaces:**
 - Consumes: Task 1's `Msg`, `Completion.stop_sequence`.
@@ -182,7 +182,7 @@ pub(crate) enum Msg {
 #[test] fn message_json_shapes_text_tool_use_and_stop_reasons()
 ```
 
-  The fixture `crates/torsion-server/tests/fixtures/claude_code_coder.json` is a coder request in the shape
+  The fixture `crates/hyperburn-server/tests/fixtures/claude_code_coder.json` is a coder request in the shape
   spec §10 records: `system` as blocks with `cache_control`, roughly 5 tools, `thinking`, `metadata`,
   `output_config`, `context_management`, and an assistant turn with `thinking` + `text` + `tool_use`. It is
   followed by a user turn whose `tool_result` has string content, a second with block content including an image,
@@ -203,17 +203,17 @@ pub(crate) enum Msg {
 #[tokio::test] async fn unknown_model_is_an_anthropic_404()
 ```
 
-- [ ] **Step 3: Run.** `cargo test -p torsion-server anthropic`. Expected: FAIL (`anthropic` module missing).
+- [ ] **Step 3: Run.** `cargo test -p hyperburn-server anthropic`. Expected: FAIL (`anthropic` module missing).
 - [ ] **Step 4: Implement** `to_chat`, `message_json`, `AnthropicError`, the clamp, `count_only` and the two
   routes. Non-streaming `messages` waits for `Msg::Done`, as `chat` does.
-- [ ] **Step 5: Verify.** `cargo test -p torsion-server`. Expected: all pass.
+- [ ] **Step 5: Verify.** `cargo test -p hyperburn-server`. Expected: all pass.
 - [ ] **Step 6: Commit.** `feat(server): Anthropic Messages front door for local models`
 
 ### Task 3: Streaming Messages
 
 **Files:**
-- Modify: `crates/torsion-server/src/anthropic.rs`, `crates/torsion-server/src/app.rs`
-- Modify: `crates/torsion-server/tests/anthropic.rs`
+- Modify: `crates/hyperburn-server/src/anthropic.rs`, `crates/hyperburn-server/src/app.rs`
+- Modify: `crates/hyperburn-server/tests/anthropic.rs`
 
 **Interfaces:**
 - Consumes: Task 1's `Msg`; Task 2's `message_json` decisions (ids, `stop_reason`, usage).
@@ -252,23 +252,23 @@ pub(crate) enum Msg {
     // does); a second, queued streaming request receives `event: ping` before its message_start
 ```
 
-- [ ] **Step 2: Run.** `cargo test -p torsion-server sse` and `… --test anthropic stream`. Expected: FAIL.
+- [ ] **Step 2: Run.** `cargo test -p hyperburn-server sse` and `… --test anthropic stream`. Expected: FAIL.
 - [ ] **Step 3: Implement** `SseState`, the ping wrapper and `ServerConfig::ping_every`.
-- [ ] **Step 4: Verify.** `cargo test -p torsion-server`. Expected: all pass.
+- [ ] **Step 4: Verify.** `cargo test -p hyperburn-server`. Expected: all pass.
 - [ ] **Step 5: Commit.** `feat(server): streaming Anthropic Messages`
 
 ### Task 4: Routing and pass-through
 
 **Files:**
-- Create: `crates/torsion-server/src/proxy.rs`
+- Create: `crates/hyperburn-server/src/proxy.rs`
 - Modify:
-  - `crates/torsion-server/Cargo.toml`: add `reqwest = { version = "0.12", default-features = false, features =
+  - `crates/hyperburn-server/Cargo.toml`: add `reqwest = { version = "0.12", default-features = false, features =
     ["rustls-tls", "stream"] }` and `http = "1"` if needed; dev-dependency `tiny_http = "0.12"`.
-  - `crates/torsion-server/src/model.rs`: `ServerConfig.upstream`, `Route` and `ModelSource::route`.
-  - `crates/torsion-server/src/app.rs`: messages routing, fallback, `/v1/models`, body limits.
-  - `crates/torsion-server/src/lib.rs`: exports and docs.
-  - `crates/torsion-cli/src/model_source.rs`: a `route` override.
-- Create: `crates/torsion-server/tests/proxy.rs`
+  - `crates/hyperburn-server/src/model.rs`: `ServerConfig.upstream`, `Route` and `ModelSource::route`.
+  - `crates/hyperburn-server/src/app.rs`: messages routing, fallback, `/v1/models`, body limits.
+  - `crates/hyperburn-server/src/lib.rs`: exports and docs.
+  - `crates/hyperburn-cli/src/model_source.rs`: a `route` override.
+- Create: `crates/hyperburn-server/tests/proxy.rs`
 
 **Interfaces:**
 - Produces:
@@ -290,9 +290,9 @@ pub(crate) enum Msg {
     - `Local` → Tasks 2–3.
     - `Upstream` with `upstream` set and a loopback bind → `forward`.
     - `Upstream` with `upstream` set but a non-loopback bind → 403 `permission_error`: "forwarding to Anthropic is
-      off because torsion serve is not on a loopback address".
-    - `Upstream` with no upstream → 404 `not_found_error`: "`{model}` is not a model torsion serve runs, and
-      forwarding to Anthropic is off: run `torsion connect claude-code`, then restart `torsion serve`".
+      off because hyperburn serve is not on a loopback address".
+    - `Upstream` with no upstream → 404 `not_found_error`: "`{model}` is not a model hyperburn serve runs, and
+      forwarding to Anthropic is off: run `hyperburn connect claude-code`, then restart `hyperburn serve`".
 - Fallback: with an upstream and a loopback bind, any other path or method is forwarded (for example
   `HEAD /api/hello`). Otherwise it is today's 404. Chat Completions stays local-only.
 - `GET /v1/models` with an upstream and an `anthropic-version` request header returns the Anthropic list shape:
@@ -332,27 +332,27 @@ pub(crate) enum Msg {
 #[tokio::test] async fn a_large_local_request_is_413()             // toy-a with a 3 MiB body → request_too_large
 ```
 
-  In `crates/torsion-cli/src/model_source.rs` `mod tests`: `route_uses_the_cached_list_and_never_rescans`. It
+  In `crates/hyperburn-cli/src/model_source.rs` `mod tests`: `route_uses_the_cached_list_and_never_rescans`. It
   counts `scan` calls: `route("claude-opus-5-5")` is `Upstream`, a cached name is `Local`, and the count is
   unchanged.
 
-- [ ] **Step 2: Run.** `cargo test -p torsion-server --test proxy` and `cargo test -p torsion-cli route_`.
+- [ ] **Step 2: Run.** `cargo test -p hyperburn-server --test proxy` and `cargo test -p hyperburn-cli route_`.
   Expected: FAIL.
 - [ ] **Step 3: Implement** `proxy.rs`, `Route`, `ServerConfig.upstream`, and the handler and fallback changes. The
   startup line in `serve_until` adds `, forwarding other models to <upstream>` when an upstream is set.
 - [ ] **Step 4: Verify.** `cargo test --workspace`. Expected: all pass.
 - [ ] **Step 5: Commit.** `feat(server): forward Claude Code's own traffic to Anthropic unchanged`
 
-### Task 5: `torsion connect claude-code`, the feature-loss prompt, and serve wiring
+### Task 5: `hyperburn connect claude-code`, the feature-loss prompt, and serve wiring
 
 **Files:**
-- Create: `crates/torsion-cli/src/connect/claude_code.rs`
+- Create: `crates/hyperburn-cli/src/connect/claude_code.rs`
 - Modify:
-  - `crates/torsion-cli/src/connect/mod.rs` (the `Scope::User.claude` field)
-  - `crates/torsion-cli/src/commands/connect.rs` (agent `claude-code`, `--yes`, the prompt, output)
-  - `crates/torsion-cli/src/config.rs` (keys `connect.accept_feature_loss`, `connect.anthropic_upstream`)
-  - `crates/torsion-cli/src/commands/serve.rs` (upstream decision)
-  - `crates/torsion-cli/tests/cli.rs`
+  - `crates/hyperburn-cli/src/connect/mod.rs` (the `Scope::User.claude` field)
+  - `crates/hyperburn-cli/src/commands/connect.rs` (agent `claude-code`, `--yes`, the prompt, output)
+  - `crates/hyperburn-cli/src/config.rs` (keys `connect.accept_feature_loss`, `connect.anthropic_upstream`)
+  - `crates/hyperburn-cli/src/commands/serve.rs` (upstream decision)
+  - `crates/hyperburn-cli/tests/cli.rs`
   - `README.md`
   - `docs/specs/2026-12-16-agent-connect-design.md` (§5.9 table, §10 note on the too-long `M`)
   - `docs/perf/2026-12-agent-connect-live-checklist.md` (the C2 part: restart serve after connect)
@@ -369,8 +369,8 @@ pub(crate) enum Msg {
     - `JsonMember` `["env","ANTHROPIC_BASE_URL"]` = `"http://127.0.0.1:{port}"` and
       `["env","CLAUDE_CODE_MAX_CONTEXT_TOKENS"]` = `"{ctx}"` (both strings). They go in `claude/settings.json`
       (user) or `dir/.claude/settings.local.json` (project: the file Claude Code reads and that is not committed).
-    - `File` `agents/torsion-coder.md`, under `claude/` or `dir/.claude/`, holding:
-      `---\nname: torsion-coder\ndescription: <JSON string of DESCRIPTION.trim_end()>\nmodel: <JSON string of
+    - `File` `agents/hyperburn-coder.md`, under `claude/` or `dir/.claude/`, holding:
+      `---\nname: hyperburn-coder\ndescription: <JSON string of DESCRIPTION.trim_end()>\nmodel: <JSON string of
       model>\ndisallowedTools: Agent\n---\n\n<SYSTEM>`.
     - `Block` `DELEGATION` → `claude/CLAUDE.md` (user) or `dir/CLAUDE.md` (project). A block another agent wrote in
       the same file (OpenCode falls back to `~/.claude/CLAUDE.md`) is left as it is: each agent's block is
@@ -395,19 +395,19 @@ pub(crate) enum Msg {
     continue; `No` → stop with "stopped; nothing was changed".
   - Else stop: "Claude Code loses the features above behind a gateway; rerun with --yes to accept".
 - After `Applied`:
-  - print `Claude models pass through to Anthropic unchanged. Keep torsion serve running while you use Claude
+  - print `Claude models pass through to Anthropic unchanged. Keep hyperburn serve running while you use Claude
     Code.`;
-  - if a server answers on the port, also print `restart torsion serve so it starts forwarding`.
-- A conflict on `ANTHROPIC_BASE_URL` adds: `to keep that gateway, set it as Torsion's upstream: torsion config set
+  - if a server answers on the port, also print `restart hyperburn serve so it starts forwarding`.
+- A conflict on `ANTHROPIC_BASE_URL` adds: `to keep that gateway, set it as Hyperburn's upstream: hyperburn config set
   connect.anthropic_upstream <url>`.
-- `torsion serve` passes `upstream_for(...)`. When it is `Some` and `--host` is not loopback, it prints a warning
+- `hyperburn serve` passes `upstream_for(...)`. When it is `Some` and `--host` is not loopback, it prints a warning
   that forwarding is off.
 
 - [ ] **Step 1: Write the failing tests.**
 
 ```rust
 // connect/claude_code.rs mod tests
-#[test] fn user_scope_files()        // settings.json, agents/torsion-coder.md, CLAUDE.md under claude dir; values as above
+#[test] fn user_scope_files()        // settings.json, agents/hyperburn-coder.md, CLAUDE.md under claude dir; values as above
 #[test] fn project_scope_uses_settings_local()
 #[test] fn agent_file_frontmatter()  // name, quoted description == DESCRIPTION.trim_end(), quoted model, disallowedTools: Agent
 #[test] fn ask_reads_yes_no_always_and_defaults_to_no()  // "y\n" "yes\n" "a\n" "\n" "" "maybe\n"
@@ -424,25 +424,25 @@ pub(crate) enum Msg {
 #[test] fn status_lists_both_agents()
 ```
 
-- [ ] **Step 2: Run.** `cargo test -p torsion-cli claude` and `cargo test -p torsion-cli --test cli claude`.
+- [ ] **Step 2: Run.** `cargo test -p hyperburn-cli claude` and `cargo test -p hyperburn-cli --test cli claude`.
   Expected: FAIL.
 - [ ] **Step 3: Implement** everything in Interfaces.
 - [ ] **Step 4: README.** Add a "Connect Claude Code" section beside OpenCode's, covering:
   - what it writes;
   - that Claude models are forwarded to Anthropic unchanged, and only while connected;
-  - that `torsion serve` must be running and restarted after connect;
+  - that `hyperburn serve` must be running and restarted after connect;
   - `connect.anthropic_upstream` for corporate gateways;
   - the feature list and `--yes`;
   - undo.
 - [ ] **Step 5: Spec and checklist.**
   - Spec §5.9 gets the `LOST` table with its checked version.
   - Spec §5.4 records that `M` in the too-long message is `ctx − 1024`.
-  - The checklist's C2 part adds "restart `torsion serve` after connect" and a step to confirm the coder's
+  - The checklist's C2 part adds "restart `hyperburn serve` after connect" and a step to confirm the coder's
     `disallowedTools` hides `Agent`.
 - [ ] **Step 6: Verify.** `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings &&
   cargo test --workspace`. Expected: all pass.
-- [ ] **Step 7: Commit and open the PR.** Commit `feat(cli): torsion connect claude-code, with the feature-loss
-  prompt`, push, and open a PR into `main` titled "Agent connect C2: Claude Code through Torsion". Wait for green
+- [ ] **Step 7: Commit and open the PR.** Commit `feat(cli): hyperburn connect claude-code, with the feature-loss
+  prompt`, push, and open a PR into `main` titled "Agent connect C2: Claude Code through Hyperburn". Wait for green
   CI.
 
 ### Task 6: C2 live gate (author's machine)
@@ -451,7 +451,7 @@ pub(crate) enum Msg {
 - Modify: `docs/perf/2026-12-agent-connect-live-checklist.md` (results)
 
 - [ ] **Step 1:** The author runs the checklist's C2 part on a subscription login:
-  - `torsion connect claude-code`, then restart `torsion serve`;
+  - `hyperburn connect claude-code`, then restart `hyperburn serve`;
   - a plain question with no coder;
   - the success-criteria task;
   - `--undo` and the baseline run.
@@ -461,4 +461,4 @@ pub(crate) enum Msg {
   (spec §10 c).
 - [ ] **Step 2:** If frontier output did not drop by at least half, record why and propose changes to
   `assets/coder/` texts or a `SubagentStop` review hook (spec §5.5) before C3.
-- [ ] **Step 3: Commit** `docs(perf): C2 live run of torsion connect claude-code`.
+- [ ] **Step 3: Commit** `docs(perf): C2 live run of hyperburn connect claude-code`.

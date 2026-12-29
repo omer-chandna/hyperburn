@@ -4208,7 +4208,7 @@ fn qwen4exp_prompt_passes_keep_the_vram_cache() {
 #[cfg(feature = "cuda")]
 const TEACHER_FORCED_FLOOR: [usize; 6] = [57, 61, 58, 60, 61, 59];
 
-/// The M3 gate (docs/specs/2026-12-12-torsion-design.md §2): along the frozen reference's tokens on
+/// The M3 gate (docs/specs/2026-12-12-hyperburn-design.md §2): along the frozen reference's tokens on
 /// the six coding prompts, Hyperburn's logits are no farther from llama.cpp's reference configuration
 /// than llama.cpp's two farthest recorded configurations are from each other.
 #[cfg(feature = "cuda")]

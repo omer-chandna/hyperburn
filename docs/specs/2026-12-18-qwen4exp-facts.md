@@ -1,6 +1,6 @@
 # qwen4exp: reference facts for the M3 port (2026-12-18)
 
-What an engineer porting Qwen4 35B-A3B (`qwen4exp`) to CUDA needs, read from the two GGUF files Torsion's catalog
+What an engineer porting Qwen4 35B-A3B (`qwen4exp`) to CUDA needs, read from the two GGUF files Hyperburn's catalog
 points to and from the llama.cpp build that is the reference for the M3 gate. Supersedes the qwen4exp facts in the
 design (§6.8, §6.11), which were read from the Q6_K header alone; corrections to the design are marked **[corrects
 §x]**.
@@ -10,10 +10,10 @@ design (§6.8, §6.11), which were read from the Q6_K header alone; corrections 
   `$LLAMA_CPP` (the source tree; `$LLAMA_CPP_BIN` is its `build/bin`). Citations without a directory are under its
   `src/`: `qwen4exp.cpp` is `src/models/qwen4exp.cpp`. `ggml-cuda/...` is `ggml/src/ggml-cuda/...`.
 - The GGUF headers (metadata and the full tensor table; no tensor data read) of
-  `%LOCALAPPDATA%/torsion/models/unsloth__Qwen4-35B-A3B-GGUF/UD-{Q4_K_M,Q6_K}/Qwen4-35B-A3B-UD-*-0000{1,2}-of-00002.gguf`
-  (the folder `torsion pull` uses: `crates/torsion-cli/src/paths.rs`). Both files: GGUF v3, 70 metadata keys,
+  `%LOCALAPPDATA%/hyperburn/models/unsloth__Qwen4-35B-A3B-GGUF/UD-{Q4_K_M,Q6_K}/Qwen4-35B-A3B-UD-*-0000{1,2}-of-00002.gguf`
+  (the folder `hyperburn pull` uses: `crates/hyperburn-cli/src/paths.rs`). Both files: GGUF v3, 70 metadata keys,
   912 tensors (911 in shard 1, `per_layer_token_embd.weight` alone in shard 2), alignment 32.
-- Torsion at `1cb8966` (`feat/m2-qwen35-engine`).
+- Hyperburn at `1cb8966` (`feat/m2-qwen35-engine`).
 - Not consulted: the Hugging Face `transformers` implementation (no checkout available offline). What is known of
   it comes from llama.cpp's comments, quoted where relevant.
 
@@ -322,11 +322,11 @@ y     = RMSNorm(o per value head, 128) · ssm_norm  ⊙  σ(z)     # SIGMOID, no
 out   = ssm_out · y                # Q8_0 [4096 → 2048]
 ```
 
-**Difference from Qwen3.5's GDN (llama.cpp `models/qwen35.cpp`) and from Torsion's `qwen35` engine:** the only
+**Difference from Qwen3.5's GDN (llama.cpp `models/qwen35.cpp`) and from Hyperburn's `qwen35` engine:** the only
 numerical difference is the output gate, `σ(z)` instead of `silu(z)` (`qwen4exp.cpp:728` vs `qwen35.cpp:292`;
-Torsion `k_gated_norm` computes `zz * sigmoidf(zz)`, `native/engines/qwen35/qwen35_cuda.cu:775`). The delta rule,
+Hyperburn `k_gated_norm` computes `zz * sigmoidf(zz)`, `native/engines/qwen35/qwen35_cuda.cu:775`). The delta rule,
 conv, l2 norm, decay and beta are the same shared code. Layout differences for the loader: merged `[qkv | z]` and
-`[beta | alpha]` matrices (Torsion's qwen35 loads separate `attn_qkv`, `attn_gate`, `ssm_alpha`, `ssm_beta`:
+`[beta | alpha]` matrices (Hyperburn's qwen35 loads separate `attn_qkv`, `attn_gate`, `ssm_alpha`, `ssm_beta`:
 `qwen35_cuda.cu:2811-2814`; note the merged order is beta first); hidden 2048 instead of 4096. Head counts
 (16 key / 32 value heads of 128) and conv width 8192 are those of Qwen3.8 9B.
 
@@ -348,7 +348,7 @@ out = attn_output · y                # [4096 → 2048]
 ```
 
 For text, IMROPE with equal t/h/w positions is plain NeoX RoPE over the first 64 dims (`ggml-cuda/rope.cu:204-216,
-294`; `ggml.h:1758`): the same rotation as Torsion's qwen35 `k_attn_prep` ("NeoX RoPE on the first n_rot dims").
+294`; `ggml.h:1758`): the same rotation as Hyperburn's qwen35 `k_attn_prep` ("NeoX RoPE on the first n_rot dims").
 
 **Indexer keys, every token, every QSA layer** (`build_qsa_sel`, `qwen4exp.cpp:899-1056`):
 
@@ -474,7 +474,7 @@ So an entry depends on tokens and residuals up to its own position only, and h o
 recurrent state. The entries that a chain of drafts writes with h_next are provisional: the verify batch writes those
 positions again with the trunk's h.
 
-Differences from the qwen35 MTP Torsion runs today: h is the pre-head, 8192-wide HC residual (not the final-normed
+Differences from the qwen35 MTP Hyperburn runs today: h is the pre-head, 8192-wide HC residual (not the final-normed
 hidden), the MTP block has 256 routed experts + a shared expert, and drafts chain through the MTP's residual, not
 its normed output. In llama.cpp the MTP layer's KV and indexer cache live in a separate draft context
 (`llama-model.cpp:3501-3508`).
@@ -520,8 +520,8 @@ past rank 2050 (borderline block picks can differ from llama.cpp).
 ```
 
 (`llama-vocab.cpp:419-424`). `ignore_merges`: if a pre-tokenized word (in its byte-level encoded form) is itself a
-vocabulary token, it becomes that token without running BPE merges (`llama-vocab.cpp:763-766`). Torsion's
-`PreKind::parse` accepts only `qwen2` and `qwen35` (`crates/torsion-tokenizer/src/pretok.rs:24-33`), and its BPE has
+vocabulary token, it becomes that token without running BPE merges (`llama-vocab.cpp:763-766`). Hyperburn's
+`PreKind::parse` accepts only `qwen2` and `qwen35` (`crates/hyperburn-tokenizer/src/pretok.rs:24-33`), and its BPE has
 no ignore-merges step: both are needed.
 
 Special tokens (token_type 3): 248044 `<|endoftext|>`, 248045 `<|im_start|>`, 248046 `<|im_end|>`, 248058/248059
@@ -543,24 +543,24 @@ vision/audio/fim tokens, and `[PAD248077]`…`[PAD248319]` (276 in all). No BOS 
   arguments must be a mapping. Tool results: `<|im_start|>tool\n{content}\n<|im_end|>\n` (a `tool` role, not
   Qwen3.5's user-wrapped `<tool_response>`), reordered by `tool_call_id` when every id resolves.
 
-Torsion's minijinja environment (`crates/torsion-tokenizer/src/template.rs`), checked with a scratch build against
+Hyperburn's minijinja environment (`crates/hyperburn-tokenizer/src/template.rs`), checked with a scratch build against
 the real file:
 1. Fails to compile: `unknown statement generation` (template line 200). Fix: render `{% generation %}` as its body,
    as `bench/llama_baseline.py:84-105` does.
 2. With that tag removed, rendering fails: `map has no method named get` (line 129). The template calls
    `.get(key[, default])` on dicts; the unknown-method callback only handles strings (`template.rs:160-189`).
-3. With a dict `.get` added, everything else works in minijinja 2.24 with Torsion's features (namespace attribute
+3. With a dict `.get` added, everything else works in minijinja 2.24 with Hyperburn's features (namespace attribute
    sets, `sort(attribute=)`, `items`, `default(x, true)`, `is boolean/mapping/iterable`), for the default mode,
    `enable_thinking: false`, multi-turn with `reasoning_content`, and tools with a tool result.
 4. `render` takes no template kwargs (`enable_thinking`, `reasoning_effort`); the default mode needs none.
-5. Runtime follow-up (not M3-gating): `torsion-runtime/src/prefix.rs::snap_points` keys on Qwen3.5's message
+5. Runtime follow-up (not M3-gating): `hyperburn-runtime/src/prefix.rs::snap_points` keys on Qwen3.5's message
    boundaries; Qwen4 tool results start with `<|im_start|>tool`.
 
 ---
 
 ## 6. Quant types: needed vs. supported
 
-| Type | Where (Q4_K_M) | Where (Q6_K) | Torsion CUDA today |
+| Type | Where (Q4_K_M) | Where (Q6_K) | Hyperburn CUDA today |
 |---|---|---|---|
 | Q8_0 | all trunk dense matrices, `output` | same + all of layer 40 | GEMV (dp4a); prefill GEMM only via dequant + cuBLAS (`qwen35_cuda.cu:1927-1934`), not the int8 tensor-core path |
 | Q4_K | experts gate/up 8-31 | — | GEMV + int8 GEMM (`k_mmq4u`) |
@@ -572,13 +572,13 @@ the real file:
 | F16 | `ple_conv1d` (128 KB; can be widened at load) | same | none for weights |
 | F32 | routers [2048 → 256], shared gates, norms, conv, ssm_* | same | norms / conv only; no F32 GEMV |
 
-(Torsion's types: `qcode`, `tensor_bytes` at `qwen35_cuda.cu:244-266`; `qgemv.cuh:291`; `qgemm.cuh:5`.)
-`torsion-gguf` already knows every type's block size, including IQ4_XS, IQ4_NL, Q5_K and BF16
-(`crates/torsion-gguf/src/types.rs:55-72`). Spec §6.6's CPU expert kernel list (Q4_K/Q5_K/Q6_K/Q8_0) needs IQ4_XS
+(Hyperburn's types: `qcode`, `tensor_bytes` at `qwen35_cuda.cu:244-266`; `qgemv.cuh:291`; `qgemm.cuh:5`.)
+`hyperburn-gguf` already knows every type's block size, including IQ4_XS, IQ4_NL, Q5_K and BF16
+(`crates/hyperburn-gguf/src/types.rs:55-72`). Spec §6.6's CPU expert kernel list (Q4_K/Q5_K/Q6_K/Q8_0) needs IQ4_XS
 added for Q4_K_M's layers 0-7.
 
 llama.cpp's arithmetic per type (for matching): quantized weights take q8_1 activations (MMVQ/MMQ), the int8
-activation scheme Torsion's qwen35 already reproduces; IQ4_XS dots look up `kvalues_iq4nl` int8 values and use
+activation scheme Hyperburn's qwen35 already reproduces; IQ4_XS dots look up `kvalues_iq4nl` int8 values and use
 dp4a the same way. F32 and BF16 weights take f32 activations at decode; in prefill (cuBLAS) BF16 weights run with
 BF16 compute on sm_80+ (`ggml-cuda/ggml-cuda.cu:2137-2160`), so llama.cpp rounds the activations feeding the
 indexer and PLE projections to bf16 in prompt batches but not at decode.
@@ -587,7 +587,7 @@ indexer and PLE projections to bf16 in prompt batches but not at decode.
 
 ## 7. Reuse from qwen35
 
-- Engine ABI shape: prefill / forward / round / commit / snapshot / restore (`native/include/torsion/engine.h`).
+- Engine ABI shape: prefill / forward / round / commit / snapshot / restore (`native/include/hyperburn/engine.h`).
 - Q8_0 / Q4_K / Q6_K dp4a GEMVs with per-column summation order (`native/cuda/qgemv.cuh`).
 - Q4_K / Q6_K int8 tensor-core prefill GEMMs (`native/cuda/qgemm.cuh`, `k_mmq4u`, `k_mmq6u`).
 - Q8_1 activation quantization fused into norms (`k_norm`, `quant32`).
@@ -597,8 +597,8 @@ indexer and PLE projections to bf16 in prompt batches but not at decode.
 - Split-key fp16 attention and kv8 kernels, once instantiated for GQA ratio 8.
 - SiLU·mul + quantize (`k_silu_quant`), argmax, CUDA-graph capture per shape, profile buckets.
 - Pinned host `token_embd` with one row per token (`k_embed`, after adding Q5_K rows).
-- Rust side: `torsion-gguf` split-model view (`GgufModel`), `torsion-stream` direct-I/O reader, `torsion-runtime`
-  greedy reference and speculative loop, `torsion-tokenizer` BPE and template, `bench/llama_match.py`.
+- Rust side: `hyperburn-gguf` split-model view (`GgufModel`), `hyperburn-stream` direct-I/O reader, `hyperburn-runtime`
+  greedy reference and speculative loop, `hyperburn-tokenizer` BPE and template, `bench/llama_match.py`.
 
 ## 8. New for qwen4exp
 
@@ -625,13 +625,13 @@ indexer and PLE projections to bf16 in prompt batches but not at decode.
    experts on the CPU (K-quant dots against q8_K activations) and prompt batches of ≥ 32 tokens compute them on
    the GPU (q8_1) after copying them. A 64-token match against one llama.cpp configuration may fail against
    another. Measure llama.cpp against itself (all-GPU on a bigger card vs `--n-cpu-moe 35`) before judging
-   Torsion, and fix the reference configuration in `bench/llama_match.py`'s notes.
+   Hyperburn, and fix the reference configuration in `bench/llama_match.py`'s notes.
 3. **Memory for M3 on the author's machine.** M3 has VRAM + RAM tiers only. Q4_K_M needs 20.15 GB of trunk experts
    (+0.55 GB MTP) plus an 11.5 GB n-gram table; about 15 GB of RAM was free on 2026-12-14, and Windows (WDDM) limits
    on pinning ~20 GB are untested. The n-gram table is read 16 rows per token, so reading it with direct I/O from
    the start (not pinning it) keeps M3 from needing 32 GB of RAM for it. On the author's 8 GB card M3 can only pass
    if RAM holds every expert outside the VRAM cache; the bigger card the author plans to use relaxes this.
-4. **Every trunk dense matrix is Q8_0**, which Torsion's int8 GEMM does not cover; prefill today would go through
+4. **Every trunk dense matrix is Q8_0**, which Hyperburn's int8 GEMM does not cover; prefill today would go through
    dequant + cuBLAS (fp16), whose arithmetic differs from the dp4a decode path. Speculative == greedy and
    prefix-cache == fresh need prefill to use decode's arithmetic, as the qwen35 int8 path does.
 5. **No recent-token window in QSA.** Spec §6.8's KV tiering assumed "the recent tail" stays hot; the tail is only

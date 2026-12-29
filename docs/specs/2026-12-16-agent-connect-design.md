@@ -1,37 +1,37 @@
-# Torsion: agent connect and the local coder
+# Hyperburn: agent connect and the local coder
 
 Status: for the author's approval · 2026-12-16
 
-Extends `docs/specs/2026-12-12-torsion-design.md` (the main spec). Section numbers like "main §2" point there.
+Extends `docs/specs/2026-12-12-hyperburn-design.md` (the main spec). Section numbers like "main §2" point there.
 
 ## 1. Intent
 
 Two features, one goal: let people keep frontier-level results from their coding agent while most of the tokens
-that agent generates come from a model running on their own PC through Torsion.
+that agent generates come from a model running on their own PC through Hyperburn.
 
-1. **One-command connect.** `torsion connect <agent>` points an existing coding agent at `torsion serve`, the way
+1. **One-command connect.** `hyperburn connect <agent>` points an existing coding agent at `hyperburn serve`, the way
    Magnitude's one-click connect does: no hand-edited config files.
 2. **Frontier plans, local codes.** The agent's main conversation stays on a frontier model (Claude Opus/Sonnet,
-   GPT): it talks to the user, plans, and reviews. Substantial implementation work is handed to a `torsion-coder`
-   subagent that runs on a local model through Torsion and uses the agent's own tools (read, edit, shell). The
+   GPT): it talks to the user, plans, and reviews. Substantial implementation work is handed to a `hyperburn-coder`
+   subagent that runs on a local model through Hyperburn and uses the agent's own tools (read, edit, shell). The
    frontier model reviews the coder's diff before accepting it.
 
 Agents: **Claude Code** (primary), **OpenCode**, and **OpenAI Codex CLI** (added in C4, 2026-12-21, using the same pass-through gateway pattern under `/codex/*`).
 
 Why: frontier output tokens are the expensive part of agentic coding and most of them are code. Moving the
 writing to local hardware cuts frontier spend and usage-limit burn, while planning and review keep frontier
-judgment. It also gives Torsion's speed work (main §2) a reason to exist inside the agents people already use.
+judgment. It also gives Hyperburn's speed work (main §2) a reason to exist inside the agents people already use.
 
-The user works in the agent they already use (Claude Code first). Torsion stays a background server: no Torsion
+The user works in the agent they already use (Claude Code first). Hyperburn stays a background server: no Hyperburn
 IDE, chat UI or agent of its own.
 
 ## 2. Goals, non-goals, anti-goals
 
 ### Goals
 
-1. `torsion connect claude-code | opencode | codex` writes that agent's config (backup first) and installs the
-   `torsion-coder` subagent and a marked delegation block in the agent's global instructions (5.5);
-   `torsion connect <agent> --undo` restores the backup; `torsion connect --status`
+1. `hyperburn connect claude-code | opencode | codex` writes that agent's config (backup first) and installs the
+   `hyperburn-coder` subagent and a marked delegation block in the agent's global instructions (5.5);
+   `hyperburn connect <agent> --undo` restores the backup; `hyperburn connect --status`
    shows what is connected.
 2. In each agent, the main conversation keeps working on the user's existing frontier login, **including
    subscription logins** (Claude Pro/Max, ChatGPT Plus/Pro/Team), unchanged in billing and, apart from features
@@ -41,27 +41,27 @@ IDE, chat UI or agent of its own.
    with a self-contained task, the way it would to a cheaper-model subagent. Tiny edits it makes itself.
 4. Review is part of the protocol: the frontier model reviews the coder's diff; it sends work back with specific
    notes up to twice, then fixes the rest itself.
-5. Coders run **one at a time** (Torsion holds one conversation's state; see 5.6).
-6. `torsion usage` reports tokens generated locally against tokens sent to and received from frontier providers.
+5. Coders run **one at a time** (Hyperburn holds one conversation's state; see 5.6).
+6. `hyperburn usage` reports tokens generated locally against tokens sent to and received from frontier providers.
 
 ### Non-goals (this design)
 
 - ~~**Codex.**~~ *(Amended 2026-12-21 — moved into scope as C4, `docs/plans/2026-12-21-c4-connect-codex.md`.)*
   Originally deferred because Codex subagents inherit `model_provider` from the parent session; C4 uses the same
   pass-through gateway pattern built for Claude Code, mounted independently under `/codex/*` over the OpenAI
-  Responses API so `claude-code`, `opencode`, and `codex` coexist on one `torsion serve`.
-- A Torsion IDE, GUI, chat client or agent loop of its own (rejected approach 2, section 4).
-- Running Torsion as an OS service that starts at login (worth doing later; see 9).
+  Responses API so `claude-code`, `opencode`, and `codex` coexist on one `hyperburn serve`.
+- A Hyperburn IDE, GUI, chat client or agent loop of its own (rejected approach 2, section 4).
+- Running Hyperburn as an OS service that starts at login (worth doing later; see 9).
 - Parallel coders, i.e. holding several conversations' KV state at once (see 5.6).
-- Editor extensions without per-subagent models (Continue, Cline, ...): `torsion connect` may later switch them
+- Editor extensions without per-subagent models (Continue, Cline, ...): `hyperburn connect` may later switch them
   wholesale to a local model, but the frontier/local split does not apply to them.
 - Choosing which frontier model the user runs, or pricing their usage in currency.
 
 ### Anti-goals (failure even if it "works")
 
-- Torsion breaking, slowing or altering the user's frontier traffic: dropped or rewritten headers, buffered
+- Hyperburn breaking, slowing or altering the user's frontier traffic: dropped or rewritten headers, buffered
   streams, a frontier request waiting behind local generation, changed error bodies.
-- Torsion storing, logging or printing credentials, prompts or completions of pass-through traffic.
+- Hyperburn storing, logging or printing credentials, prompts or completions of pass-through traffic.
 - A connect that leaves an agent's config in a state `--undo` cannot restore, or that silently overwrites the
   user's own settings.
 - The coder shipping unreviewed work: a local result reaches the user's tree only through the agent's normal
@@ -70,13 +70,13 @@ IDE, chat UI or agent of its own.
 ### Success criteria
 
 - In Claude Code, OpenCode, and Codex on the author's machine: a multi-file task where the frontier model
-  delegates to `torsion-coder`, the coder edits files and runs tests with the agent's tools, the frontier model
+  delegates to `hyperburn-coder`, the coder edits files and runs tests with the agent's tools, the frontier model
   reviews and accepts (or sends back once) — with the main conversation on a subscription login.
 - Frontier output tokens for the task drop by at least half against a baseline run of the same task with the
-  coder disconnected (same agent, same frontier model, same settings), as reported by `torsion usage` and the
+  coder disconnected (same agent, same frontier model, same settings), as reported by `hyperburn usage` and the
   agent's own usage display. (Builder's call: a counterfactual run, because frontier output also holds planning,
   thinking and review tokens that no local model replaces, so "local > frontier" would not measure delegation.)
-- Pass-through adds no visible latency: time to first byte through Torsion within 20 ms of direct, streams
+- Pass-through adds no visible latency: time to first byte through Hyperburn within 20 ms of direct, streams
   arriving chunk by chunk (measured with a local fake upstream in tests, and by eye in the live run).
 - Connect → undo on each agent leaves its config byte-identical to before.
 
@@ -84,38 +84,38 @@ IDE, chat UI or agent of its own.
 
 - Everything in main §3 holds (Rust host, feature branches, PRs, CI green; commits carry no AI co-author
   trailers).
-- **Amendment to main §2 "Phoning home":** Torsion may open network connections for (a) model downloads the user
+- **Amendment to main §2 "Phoning home":** Hyperburn may open network connections for (a) model downloads the user
   asked for and (b) **forwarding a connected agent's own frontier requests**, only to that agent's provider
   (Anthropic for Claude Code; OpenAI / ChatGPT for Codex), only while the user has connected that
   agent, adding nothing and storing nothing but token counts. Still no telemetry.
 - Each agent fixes how a subagent can reach a different model (researched 2026-12-16; Codex updated 2026-12-21):
   - **Claude Code**: a subagent's `model` field takes an alias or a full model ID; base URL and provider are
     global per session (no per-subagent endpoint). So all of Claude Code's traffic goes to `ANTHROPIC_BASE_URL`,
-    and Torsion must serve local model IDs and forward everything else to Anthropic. Claude Code's gateway
+    and Hyperburn must serve local model IDs and forward everything else to Anthropic. Claude Code's gateway
     protocol requires forwarding `anthropic-version`, `anthropic-beta` and `Authorization` unchanged (subscription
     logins depend on it), forwarding error bodies unmodified, and streaming without buffering.
   - **OpenCode**: agents are Markdown files (`~/.config/opencode/agents/<name>.md`) with `mode: subagent` and
     `model: provider/model`; a subagent may use a different provider than the primary agent. So OpenCode needs no
-    pass-through: Torsion is just one more provider. OpenCode's docs on main describe a V2 provider format
+    pass-through: Hyperburn is just one more provider. OpenCode's docs on main describe a V2 provider format
     (`providers.<id>.package` / `settings.baseURL`), but the current release (1.19.6) runs the V1 format
     (`provider.<id>.npm` / `options.baseURL`), which V2 also reads; connect writes V1 (§10).
   - **Codex**: subagent roles (`~/.codex/agents/<name>.toml`) may override `model` but inherit the parent session's
-    `model_provider`. `[model_providers.torsion]` in `~/.codex/config.toml` points Codex at
+    `model_provider`. `[model_providers.hyperburn]` in `~/.codex/config.toml` points Codex at
     `http://127.0.0.1:<port>/codex` with `wire_api = "responses"`, `requires_openai_auth = true`, and
-    `supports_websockets = false`; Torsion serves local models via the Responses API and forwards everything else
+    `supports_websockets = false`; Hyperburn serves local models via the Responses API and forwards everything else
     to `https://chatgpt.com/backend-api/codex` (default) or `https://api.openai.com/v1` (`--api-key`), keeping
     `Authorization` and `ChatGPT-Account-ID` untouched.
-- Torsion's server runs one generation at a time on one engine thread (main §2 non-goal "serving many users").
+- Hyperburn's server runs one generation at a time on one engine thread (main §2 non-goal "serving many users").
 
 ## 4. Approaches considered — **chosen: 1**
 
 | | Approach | Trade-off |
 |---|---|---|
-| **1** | **Torsion as the agent's gateway**: Torsion serves the agent's API format for local models and forwards every other request to the real provider. Connect writes the agent's settings and a coder subagent definition. | The coder is a real subagent in the user's agent: its tools, permission prompts, transcript and review flow. Costs: Torsion carries frontier traffic (spec amendment, section 3), and the agent fails if Torsion is not running. |
-| 2 | Torsion as an MCP tool ("implement this task") running its own coding loop on the local model | No frontier traffic through Torsion, agent works without Torsion. But Torsion must build its own file and shell tools; the coder's edits bypass the agent's permission prompts and transcript. That is a second agent hidden inside a tool — what the author does not want. |
-| 3 | A third-party router (e.g. claude-code-router) in front of Torsion | Less code, but a second program to install and keep working; "one command" becomes two installs. |
+| **1** | **Hyperburn as the agent's gateway**: Hyperburn serves the agent's API format for local models and forwards every other request to the real provider. Connect writes the agent's settings and a coder subagent definition. | The coder is a real subagent in the user's agent: its tools, permission prompts, transcript and review flow. Costs: Hyperburn carries frontier traffic (spec amendment, section 3), and the agent fails if Hyperburn is not running. |
+| 2 | Hyperburn as an MCP tool ("implement this task") running its own coding loop on the local model | No frontier traffic through Hyperburn, agent works without Hyperburn. But Hyperburn must build its own file and shell tools; the coder's edits bypass the agent's permission prompts and transcript. That is a second agent hidden inside a tool — what the author does not want. |
+| 3 | A third-party router (e.g. claude-code-router) in front of Hyperburn | Less code, but a second program to install and keep working; "one command" becomes two installs. |
 
-Chosen by the author on 2026-12-16. For OpenCode, approach 1 degenerates to "Torsion is a provider": no
+Chosen by the author on 2026-12-16. For OpenCode, approach 1 degenerates to "Hyperburn is a provider": no
 forwarding is needed (section 3).
 
 ## 5. Design
@@ -123,57 +123,57 @@ forwarding is needed (section 3).
 ### 5.1 What the user sees
 
 ```
-$ torsion connect claude-code
-  model for torsion-coder: qwen35-9b:q4_k_m   (change with --model)
+$ hyperburn connect claude-code
+  model for hyperburn-coder: qwen35-9b:q4_k_m   (change with --model)
   ✓ ~/.claude/settings.json: env ANTHROPIC_BASE_URL=http://127.0.0.1:8090, CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768
-  ✓ ~/.claude/agents/torsion-coder.md
-  ✓ ~/.claude/CLAUDE.md: added the torsion delegation block
-  ✓ backup: ~/.torsion/connect/claude-code/2026-12-16T22-41-07/
-  Claude models pass through to Anthropic unchanged. Keep `torsion serve` running while you use Claude Code.
-  Undo: torsion connect claude-code --undo
+  ✓ ~/.claude/agents/hyperburn-coder.md
+  ✓ ~/.claude/CLAUDE.md: added the hyperburn delegation block
+  ✓ backup: ~/.hyperburn/connect/claude-code/2026-12-16T22-41-07/
+  Claude models pass through to Anthropic unchanged. Keep `hyperburn serve` running while you use Claude Code.
+  Undo: hyperburn connect claude-code --undo
 
-$ torsion connect --status
+$ hyperburn connect --status
   AGENT        CONNECTED   CODER MODEL          SERVER
   claude-code  yes         qwen35-9b:q4_k_m     running on 127.0.0.1:8090
   opencode     no
   codex        no
 
-$ torsion usage --since 7d
+$ hyperburn usage --since 7d
   AGENT        LOCAL OUT  LOCAL IN  LOCAL CACHED  FRONTIER OUT  FRONTIER IN  FRONTIER CACHED
   claude-code  412,880    185,400   2.9M          96,204        142,100      2.3M
 ```
 
-- `--model <name>`: the local model for the coder (a name from `torsion models` or a catalog id). Default: the
-  only model an engine in this build runs; with none, connect stops and says what to `torsion pull`; with several,
+- `--model <name>`: the local model for the coder (a name from `hyperburn models` or a catalog id). Default: the
+  only model an engine in this build runs; with none, connect stops and says what to `hyperburn pull`; with several,
   it lists them and asks for `--model`.
 - `--project`: write the agent's project-level config in the current directory instead of the user-level one.
-- `--port`, `--ctx`: what `torsion serve` uses. Both commands default to config `serve.port` / `serve.ctx`, then
+- `--port`, `--ctx`: what `hyperburn serve` uses. Both commands default to config `serve.port` / `serve.ctx`, then
   8090 / 32768, so they agree unless one is overridden.
-- Connect checks that a `torsion serve` answers on that port and warns (does not fail) if not.
+- Connect checks that a `hyperburn serve` answers on that port and warns (does not fail) if not.
 
 ### 5.2 Wiring per agent
 
 | | Claude Code | OpenCode | Codex |
 |---|---|---|---|
-| API Torsion serves locally | Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) | OpenAI Chat Completions (exists) | OpenAI Responses (`/codex/responses`, `/v1/responses`) |
-| Frontier traffic | forwarded by Torsion to `https://api.anthropic.com` | direct from OpenCode; Torsion never sees it | forwarded by Torsion to `https://chatgpt.com/backend-api/codex` (or `https://api.openai.com/v1` with `--api-key`) |
-| Settings written | `~/.claude/settings.json` `env`: `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (= `--ctx`) | `~/.config/opencode/opencode.json(c)`: `provider.torsion` (V1 shape, read by OpenCode 1 and 2: `npm: @ai-sdk/openai-compatible`, `options.baseURL`, the model with `limit.context`/`limit.output`; see 10) | `~/.codex/config.toml`: `model_provider = "torsion"` and `[model_providers.torsion]` (`base_url = "http://127.0.0.1:<port>/codex"`, `wire_api = "responses"`, `requires_openai_auth = true`, `supports_websockets = false`) |
-| Coder definition | `~/.claude/agents/torsion-coder.md` (`model: <local id>`, description, system prompt) | `~/.config/opencode/agents/torsion-coder.md` (`mode: subagent`, `model: torsion/<local id>`) | `~/.codex/agents/torsion-coder.toml` (`name`, `description`, `model = "<local id>"`, `developer_instructions`) |
+| API Hyperburn serves locally | Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) | OpenAI Chat Completions (exists) | OpenAI Responses (`/codex/responses`, `/v1/responses`) |
+| Frontier traffic | forwarded by Hyperburn to `https://api.anthropic.com` | direct from OpenCode; Hyperburn never sees it | forwarded by Hyperburn to `https://chatgpt.com/backend-api/codex` (or `https://api.openai.com/v1` with `--api-key`) |
+| Settings written | `~/.claude/settings.json` `env`: `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (= `--ctx`) | `~/.config/opencode/opencode.json(c)`: `provider.hyperburn` (V1 shape, read by OpenCode 1 and 2: `npm: @ai-sdk/openai-compatible`, `options.baseURL`, the model with `limit.context`/`limit.output`; see 10) | `~/.codex/config.toml`: `model_provider = "hyperburn"` and `[model_providers.hyperburn]` (`base_url = "http://127.0.0.1:<port>/codex"`, `wire_api = "responses"`, `requires_openai_auth = true`, `supports_websockets = false`) |
+| Coder definition | `~/.claude/agents/hyperburn-coder.md` (`model: <local id>`, description, system prompt) | `~/.config/opencode/agents/hyperburn-coder.md` (`mode: subagent`, `model: hyperburn/<local id>`) | `~/.codex/agents/hyperburn-coder.toml` (`name`, `description`, `model = "<local id>"`, `developer_instructions`) |
 | Delegation block | `~/.claude/CLAUDE.md` | `~/.config/opencode/AGENTS.md` | `~/.codex/AGENTS.md` |
 
-The local model id the agent sends is Torsion's model name (as `torsion models` prints it, or the catalog id).
+The local model id the agent sends is Hyperburn's model name (as `hyperburn models` prints it, or the catalog id).
 Routing (5.3) needs no special prefix, because frontier model names never resolve to a local model.
 
 ### 5.3 Server: front doors, routing, pass-through
 
-`torsion-server` gains an Anthropic Messages front door next to Chat Completions. It translates its wire format into the
+`hyperburn-server` gains an Anthropic Messages front door next to Chat Completions. It translates its wire format into the
 existing internal request (OpenAI-shaped `messages` + `tools`, the shape `ChatTemplate::render` and the
 engine thread already take) and translates the engine's events back. The engine thread, tokenizer, prefix cache
 and tool-call parser are unchanged and shared.
 
 **Routing** (Messages only; Chat Completions stays local-only): the request body's `model` is resolved with `ModelSource::resolve`.
 If it resolves, the request is served locally. If the name is not a local model, the request is forwarded
-upstream. Resolution errors other than "no such model" (ambiguous name, unusable model) are answered by Torsion
+upstream. Resolution errors other than "no such model" (ambiguous name, unusable model) are answered by Hyperburn
 as today, in Anthropic's error format. Resolution must not touch the engine thread (it runs on the HTTP
 side, against the same model list), so a forwarded request never waits for local generation. It must not trigger
 the disk rescan `ModelSource::resolve` does on a miss today (every frontier request is a miss): the front door
@@ -186,18 +186,18 @@ requests only; forwarded bodies pass at any size.
   `Host`. Never allowlist `anthropic-beta` values.
 - Stream the response back as it arrives: status, headers (except hop-by-hop) and body chunks, no buffering,
   `ping` events and error bodies untouched.
-- Other paths the agent sends to the base URL that Torsion does not serve (e.g. Claude Code's `HEAD /api/hello`)
+- Other paths the agent sends to the base URL that Hyperburn does not serve (e.g. Claude Code's `HEAD /api/hello`)
   are forwarded too; `GET /v1/models` answers with the local list merged ahead of the upstream list (upstream
   failure → local list only).
 - Never log headers or bodies. Record token counts only (5.7).
-- Forwarding is refused (403 in Anthropic's error format) when `torsion serve` is bound to a non-loopback address,
-  so Torsion is never an open relay on a LAN.
+- Forwarding is refused (403 in Anthropic's error format) when `hyperburn serve` is bound to a non-loopback address,
+  so Hyperburn is never an open relay on a LAN.
 - The upstream base URL defaults to `https://api.anthropic.com`, overridable in config
   (`connect.anthropic_upstream`) for users behind a corporate gateway.
 - Upstream connection errors become a 502 in Anthropic's error format with `x-should-retry: true`.
 
 Forwarded requests run on the async HTTP side with their own HTTPS client (reqwest with rustls, already in the
-workspace via `torsion-fetch`), concurrently with each other and with local generation.
+workspace via `hyperburn-fetch`), concurrently with each other and with local generation.
 
 ### 5.4 Translation
 
@@ -238,26 +238,26 @@ workspace via `torsion-fetch`), concurrently with each other and with local gene
 
 ### 5.5 The coder subagent
 
-One canonical text lives in the repo (`crates/torsion-cli/assets/coder/`), rendered into each agent's format.
+One canonical text lives in the repo (`crates/hyperburn-cli/assets/coder/`), rendered into each agent's format.
 
 **Description** (what the frontier model reads when deciding to delegate):
 
-> Local implementation agent running on the user's own GPU through Torsion; its tokens are free. Use it
+> Local implementation agent running on the user's own GPU through Hyperburn; its tokens are free. Use it
 > proactively for any substantial implementation: writing or changing more than a few lines, new files,
 > refactors, writing tests, fixing failing tests. Give it a self-contained task, as you would a junior engineer
 > who has not seen this conversation: the goal, the files and functions involved, constraints and conventions to
-> follow, and how to check the result (the exact test or command). Run one torsion-coder at a time, never in
+> follow, and how to check the result (the exact test or command). Run one hyperburn-coder at a time, never in
 > parallel. When it returns, review its changes (read the diff) before you accept them or report them as done. If
 > they fall short, send it back with specific, concrete notes; after two rounds, finish the work yourself. Make
 > one- or two-line edits yourself instead of delegating.
 
 **Delegation block** (approved by the author, 2026-12-16): frontier models often ignore a custom subagent's
 description and skip reviews nothing reminds them of, so connect also appends a short block to the agent's global
-instructions file (table in 5.2), between `<!-- torsion-connect:begin <agent> -->` and
-`<!-- torsion-connect:end <agent> -->` markers. OpenCode reads a folder's `CLAUDE.md` only when it has no
+instructions file (table in 5.2), between `<!-- hyperburn-connect:begin <agent> -->` and
+`<!-- hyperburn-connect:end <agent> -->` markers. OpenCode reads a folder's `CLAUDE.md` only when it has no
 `AGENTS.md` (and `~/.claude/CLAUDE.md` when there is no global `AGENTS.md`), so connect never creates an
 `AGENTS.md` that would hide one: the block goes into the file OpenCode already reads. It states the same protocol as the description in imperative form: delegate substantial implementation
-to `torsion-coder` by default, one at a time, with a self-contained task; review its diff before accepting or
+to `hyperburn-coder` by default, one at a time, with a self-contained task; review its diff before accepting or
 reporting done; send back with notes at most twice, then finish yourself; do small edits yourself. With
 `--project`, the block goes into the project's `CLAUDE.md` / `AGENTS.md` instead. (Builder's call: no
 review-reminder hook for now; add a Claude Code `SubagentStop` hook only if the live run shows reviews skipped.)
@@ -278,11 +278,11 @@ its task text. Holding several conversations at once is a later engine change, n
 
 ### 5.7 Usage accounting
 
-Torsion appends one JSON line per completed request to `usage.jsonl` in the data directory (beside `connect/`,
-under `TORSION_HOME` or the platform data dir) via a non-blocking writer thread. Each record has eight keys:
+Hyperburn appends one JSON line per completed request to `usage.jsonl` in the data directory (beside `connect/`,
+under `HYPERBURN_HOME` or the platform data dir) via a non-blocking writer thread. Each record has eight keys:
 `ts` (Unix seconds), `agent` (`claude-code`, `opencode`, or `other`), `model`, `served` (`local` or `upstream`),
 `input`, `cache_read`, `cache_write`, and `output`. Messages requests are attributed to `claude-code`; Chat
-Completions requests are attributed to `opencode` via `X-Torsion-Agent: opencode` (written into OpenCode's
+Completions requests are attributed to `opencode` via `X-Hyperburn-Agent: opencode` (written into OpenCode's
 provider `options.headers` by connect) or an `opencode` `User-Agent`, else `other`.
 
 For forwarded `/v1/messages` responses, counts are tapped as chunks stream past (`message_start` and
@@ -290,16 +290,16 @@ For forwarded `/v1/messages` responses, counts are tapped as chunks stream past 
 `deflate`, `br`) are decoded into a side copy while the client receives the original bytes unchanged. Anthropic's
 `input_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens` map to `input`, `cache_read` and
 `cache_write`; responses with no usage (errors, unsupported encodings, `count_tokens`) record nothing. No prompts,
-completions, headers or credentials are stored. `torsion usage [--since <dur>] [--models] [--json]` sums the log
+completions, headers or credentials are stored. `hyperburn usage [--since <dur>] [--models] [--json]` sums the log
 (splitting `IN` = uncached input + cache writes from `CACHED` = cache reads). OpenCode's frontier traffic does not
-pass through Torsion, so its frontier columns stay `-` (documented).
+pass through Hyperburn, so its frontier columns stay `-` (documented).
 
 ### 5.8 Config editing, backup and undo
 
 - One backup per connection (agent + scope), in `<data>/connect/<key>/`: the first connect copies each file it
   will touch and records whether it existed; later connects add files not yet recorded and update the SHA-256 of
-  what Torsion wrote. `--undo` returns every file to its state before the first connect (files that did not exist
-  are deleted) — but only where the current file still matches the SHA-256 Torsion wrote; a file the user changed
+  what Hyperburn wrote. `--undo` returns every file to its state before the first connect (files that did not exist
+  are deleted) — but only where the current file still matches the SHA-256 Hyperburn wrote; a file the user changed
   since is left alone and reported, so later user edits are never lost.
 - Edits are minimal and structural: JSON via a parse–modify–write that keeps key order; JSONC (OpenCode) via an
   edit that preserves comments, or if the builder finds no reliable way, connect prints the snippet and asks the
@@ -315,18 +315,18 @@ pass through Torsion, so its frontier columns stay `-` (documented).
 ### 5.9 Claude Code features that change behind a gateway
 
 Claude Code turns some first-party features off by default when `ANTHROPIC_BASE_URL` is not Anthropic's (MCP
-tool search is the known example; the spike, section 7, lists them all). Torsion forwards everything unchanged,
+tool search is the known example; the spike, section 7, lists them all). Hyperburn forwards everything unchanged,
 so where Claude Code has a setting that turns a feature back on, connect sets it in the same `env` block. For
 features it cannot restore, connect (approved by the author, 2026-12-16):
 
 ```
-  ! Claude Code turns these off when it talks to a gateway, and Torsion cannot turn them back on:
+  ! Claude Code turns these off when it talks to a gateway, and Hyperburn cannot turn them back on:
       - <feature>: <what the user loses>
   Continue without them? [y]es / [n]o / [a]lways (don't ask again): _
 ```
 
 - `n` (the default) stops without changing anything. `y` continues. `a` continues and stores
-  `connect.accept_feature_loss = true` in Torsion's config, so later connects only print the list.
+  `connect.accept_feature_loss = true` in Hyperburn's config, so later connects only print the list.
 - `--yes` answers `y` for scripts; without a terminal and without `--yes`, connect stops with the list and says
   to rerun with `--yes`.
 - The list lives in one table in the connect code (`claude_code::LOST`), with the Claude Code version each entry
@@ -341,12 +341,12 @@ features it cannot restore, connect (approved by the author, 2026-12-16):
 - **Translation**: fixture pairs for the Messages front door (request JSON → internal messages/tools; engine event sequences →
   response JSON and exact SSE byte streams), including tool use, tool results with images, stop reasons, the
   too-long error. Each test shown to fail on a broken mapping (main §3).
-- **Routing and pass-through**: a fake upstream (`tiny_http`, as in `torsion-fetch` tests) asserts headers and
+- **Routing and pass-through**: a fake upstream (`tiny_http`, as in `hyperburn-fetch` tests) asserts headers and
   body arrive byte-identical (including `anthropic-beta`, `Authorization`), that a slow streamed response reaches
   the client chunk by chunk before it ends, that error statuses and bodies pass unchanged, that a forwarded
   request completes while a local generation is in progress (fake engine hook), that a non-loopback bind refuses
   forwarding, and that nothing is logged.
-- **Connect**: on a temp `HOME` / `TORSION_HOME` for each agent: fresh install, existing configs with comments
+- **Connect**: on a temp `HOME` / `HYPERBURN_HOME` for each agent: fresh install, existing configs with comments
   and unrelated keys, conflicting values (refused without `--force`), idempotence, connect → undo byte-identical,
   undo after a user edit refuses.
 - **Usage**: counts extracted from recorded upstream streams; summing and `--since`.
@@ -359,18 +359,18 @@ A track alongside the engine milestones M3–M6, branch per phase, PR each, CI g
 
 | Phase | Work | Done when |
 |---|---|---|
-| C0 | **Spike** (throwaway). Protocol checks run in a dev container with a fake gateway that scripts both the main model and the coder (no GPU or Anthropic account needed): (a) Claude Code accepts a non-Claude model id in a subagent's `model` and sends it to `ANTHROPIC_BASE_URL`; `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to that subagent and not to the main model; the too-long wording that triggers compaction; the `max_tokens` it sends the coder; which Claude Code features change when `ANTHROPIC_BASE_URL` is not Anthropic's (e.g. MCP tool search) and which env settings restore them when Torsion forwards everything. (b) OpenCode: a subagent on a `torsion/…` model under a primary agent on another provider. A checklist then goes to the author for the live run on their machine (GPU, subscription login). | Findings written into this spec; open points in section 9 closed or re-scoped |
-| C1 | `torsion connect opencode` (+ README's OpenCode section updated to the current format), backup/undo, `--status` | Success-criteria task passes in OpenCode |
-| C2 | Anthropic Messages front door, routing, pass-through, `torsion connect claude-code` | Success-criteria task passes in Claude Code on a subscription login |
-| C3 | Usage accounting and `torsion usage` | Counts match the agents' own reports within 1% for a recorded session |
-| C4 | OpenAI Responses API front door, `/codex/*` pass-through + Responses usage tap, `torsion connect codex` (`docs/plans/2026-12-21-c4-connect-codex.md`) | C4.0 protocol spike recorded in §10 and success-criteria task passes in Codex on a subscription login |
+| C0 | **Spike** (throwaway). Protocol checks run in a dev container with a fake gateway that scripts both the main model and the coder (no GPU or Anthropic account needed): (a) Claude Code accepts a non-Claude model id in a subagent's `model` and sends it to `ANTHROPIC_BASE_URL`; `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to that subagent and not to the main model; the too-long wording that triggers compaction; the `max_tokens` it sends the coder; which Claude Code features change when `ANTHROPIC_BASE_URL` is not Anthropic's (e.g. MCP tool search) and which env settings restore them when Hyperburn forwards everything. (b) OpenCode: a subagent on a `hyperburn/…` model under a primary agent on another provider. A checklist then goes to the author for the live run on their machine (GPU, subscription login). | Findings written into this spec; open points in section 9 closed or re-scoped |
+| C1 | `hyperburn connect opencode` (+ README's OpenCode section updated to the current format), backup/undo, `--status` | Success-criteria task passes in OpenCode |
+| C2 | Anthropic Messages front door, routing, pass-through, `hyperburn connect claude-code` | Success-criteria task passes in Claude Code on a subscription login |
+| C3 | Usage accounting and `hyperburn usage` | Counts match the agents' own reports within 1% for a recorded session |
+| C4 | OpenAI Responses API front door, `/codex/*` pass-through + Responses usage tap, `hyperburn connect codex` (`docs/plans/2026-12-21-c4-connect-codex.md`) | C4.0 protocol spike recorded in §10 and success-criteria task passes in Codex on a subscription login |
 
 The coder's quality depends on the local model. Until `qwen4exp` lands (M3+), the only engine is `qwen35`; C1–C2
 are built and tested against it.
 
 ## 8. Decided by the author
 
-- Approach 1 (2026-12-16). Claude Code is the primary host; no Torsion IDE.
+- Approach 1 (2026-12-16). Claude Code is the primary host; no Hyperburn IDE.
 - Agents: Claude Code and OpenCode; Codex dropped because its subagents cannot use another provider.
 - Default-on delegation of substantial work, written like a delegation to a cheaper-model subagent.
 - One coder at a time.
@@ -385,17 +385,17 @@ are built and tested against it.
   ids in subagents, in which case the fallback is remapping the `haiku` alias with
   `ANTHROPIC_DEFAULT_HAIKU_MODEL` and accepting that Claude Code's background haiku calls run locally), update
   this spec before building.
-- Crate layout: whether the front doors live in `torsion-server` modules (`anthropic.rs`,
-  `proxy.rs`) or a new crate; the connect writers in `torsion-cli` (`commands/connect.rs`, one module per agent).
+- Crate layout: whether the front doors live in `hyperburn-server` modules (`anthropic.rs`,
+  `proxy.rs`) or a new crate; the connect writers in `hyperburn-cli` (`commands/connect.rs`, one module per agent).
 - Exact SSE event sequences, checked against each agent's real parser in the spike.
 - The JSONC editing method for OpenCode.
-- How `torsion serve` learns the config override for the upstream (config file keys, flags).
-- A later, separate design: running `torsion serve` as a login service so connected agents never find it down.
+- How `hyperburn serve` learns the config override for the upstream (config file keys, flags).
+- A later, separate design: running `hyperburn serve` as a login service so connected agents never find it down.
 
 ## 10. Spike findings (C0, 2026-12-16)
 
 Run in a dev container against fake servers that log every request (path, method, header names, `model`, token
-limits, tool names) and script the frontier model to delegate once to `torsion-coder`. No GPU, no real account.
+limits, tool names) and script the frontier model to delegate once to `hyperburn-coder`. No GPU, no real account.
 
 ### OpenCode 1.19.6 (`opencode-ai` on npm, the current release)
 
@@ -404,13 +404,13 @@ limits, tool names) and script the frontier model to delegate once to `torsion-c
   kind=unsupported action="Omitted native setting that cannot be represented in V1"` and the provider is missing.
   The V1 shape (`provider.<id>.npm = "@ai-sdk/openai-compatible"`, `options.baseURL`, `models.<id>.limit`) works,
   and OpenCode's V2 migration guide says V2 reads V1 config unchanged. **So connect writes the V1 shape**
-  (`provider.torsion`), which the README already documents; section 5.2's V2 keys are superseded.
-- A subagent file `~/.config/opencode/agents/torsion-coder.md` with `mode: subagent` and
-  `model: torsion/qwen35-9b:q4_k_m` (a `:` in the model id is fine) routes the coder's requests to the Torsion
+  (`provider.hyperburn`), which the README already documents; section 5.2's V2 keys are superseded.
+- A subagent file `~/.config/opencode/agents/hyperburn-coder.md` with `mode: subagent` and
+  `model: hyperburn/qwen35-9b:q4_k_m` (a `:` in the model id is fine) routes the coder's requests to the Hyperburn
   provider while the primary agent stays on its own provider: the primary's requests reached the "frontier"
-  server, the coder's (`x-opencode-parent-session-id` set) reached the "torsion" server with
+  server, the coder's (`x-opencode-parent-session-id` set) reached the "hyperburn" server with
   `model: qwen35-9b:q4_k_m`.
-- No API key or `env` entry is needed for the Torsion provider.
+- No API key or `env` entry is needed for the Hyperburn provider.
 - The coder's `max_tokens` is the model's `limit.output` (8192 sent for `limit.output = 8192`); the primary sent
   32000. So for OpenCode, `limit.output` alone keeps prompt + output inside `--ctx` as long as
   `limit.context` = `--ctx`.
@@ -426,7 +426,7 @@ limits, tool names) and script the frontier model to delegate once to `torsion-c
 ### Claude Code 2.1.350
 
 - **(a) A non-Claude model id in a subagent works.** `model: qwen35-9b:q4_k_m` in
-  `~/.claude/agents/torsion-coder.md` sends that subagent's requests to `ANTHROPIC_BASE_URL` with
+  `~/.claude/agents/hyperburn-coder.md` sends that subagent's requests to `ANTHROPIC_BASE_URL` with
   `"model": "qwen35-9b:q4_k_m"`; the main conversation's requests keep `claude-opus-5-5`. The `haiku` fallback is
   not needed.
 - **(b) The coder is sent `max_tokens: 32000`** (the main model: 128000), with or without
@@ -448,7 +448,7 @@ limits, tool names) and script the frontier model to delegate once to `torsion-c
   Bodies carry `thinking`, `output_config`, `context_management`, `metadata`, `cache_control` blocks, which the
   Messages front door must accept and ignore for local models.
 - **Subagents run in the background by default** ("Async agent launched successfully"): the main model can
-  continue, and can launch a second coder before the first ends. Torsion's queue serializes them; the delegation
+  continue, and can launch a second coder before the first ends. Hyperburn's queue serializes them; the delegation
   block's "one at a time" rule matters more than expected.
 - **The coder is offered the `Agent` tool** (and `Skill`, `ToolSearch`). The C2 agent file should drop `Agent`
   from the coder's tools (`disallowedTools`), so it cannot start subagents of its own.
@@ -462,32 +462,32 @@ limits, tool names) and script the frontier model to delegate once to `torsion-c
 
 ## 11. Simulation findings: real clients, fake upstreams (2026-12-21)
 
-The real Claude Code 2.1.354 and Codex CLI 0.179.0 binaries ran in a dev container against the real `torsion serve`
-built from `main`, after `torsion connect claude-code` / `torsion connect codex` wrote their files into a fake home.
-Fake frontier servers stood in for Anthropic and ChatGPT/OpenAI, scripted to delegate once to `torsion-coder` and then
+The real Claude Code 2.1.354 and Codex CLI 0.179.0 binaries ran in a dev container against the real `hyperburn serve`
+built from `main`, after `hyperburn connect claude-code` / `hyperburn connect codex` wrote their files into a fake home.
+Fake frontier servers stood in for Anthropic and ChatGPT/OpenAI, scripted to delegate once to `hyperburn-coder` and then
 review. A TLS stand-in answered the vendors' account hosts, and logging relays recorded every request in front of
-Torsion. The local model was a 4 KB toy GGUF (byte-level tokenizer) on the CPU toy engine, its vocabulary check
+Hyperburn. The local model was a 4 KB toy GGUF (byte-level tokenizer) on the CPU toy engine, its vocabulary check
 widened in a throwaway build. So these runs prove routing, request shapes and accounting, not model quality, the
 real vendor backends or real logins. The live gates still stand.
 
 ### Claude Code 2.1.354 (OAuth token login)
 
-- **End to end works:** main turn → `Agent(subagent_type: torsion-coder)` → the coder's `POST /v1/messages` reached
-  Torsion with `model: toy-coder` and was served locally → task notification → the main model's review turn.
+- **End to end works:** main turn → `Agent(subagent_type: hyperburn-coder)` → the coder's `POST /v1/messages` reached
+  Hyperburn with `model: toy-coder` and was served locally → task notification → the main model's review turn.
   `usage.jsonl` held `claude-code` rows `served: upstream` and `served: local`. The second local request showed a
   prefix-cache hit (11,069 of 11,080 prompt tokens cached).
 - **Subscription headers pass through unchanged:** Claude Code sends `Authorization: Bearer sk-ant-oat01-…` and an
-  `anthropic-beta` list including `oauth-2025-04-20` to the custom base URL. Torsion forwarded every header except
+  `anthropic-beta` list including `oauth-2025-04-20` to the custom base URL. Hyperburn forwarded every header except
   `connection` byte for byte (`host` rewritten). Whether Anthropic accepts an OAuth token arriving through a
   gateway is still the C2 live gate.
 - **Claude Code also calls `api.anthropic.com` directly** with the OAuth token, whatever the base URL: bootstrap,
   plugin directory, eval and event logging. If those calls fail it **fails closed** at turn setup ("Claude couldn't
-  load your organization's settings"). Torsion does not sit in that path. A user whose network blocks
-  `api.anthropic.com` cannot use a subscription login behind Torsion either.
+  load your organization's settings"). Hyperburn does not sit in that path. A user whose network blocks
+  `api.anthropic.com` cannot use a subscription login behind Hyperburn either.
 - **Bug found and fixed (71dd314):** Claude Code now sends subagents a `role: "system"` message after the first user
   turn (deferred tools list, environment block). The Messages front door answered 400 `unknown message role
   system`. Claude Code then retried "with optional API features off" (plain mode), dropping the coder's
-  environment block and deferred tools. Torsion now folds system messages before the first turn into the system
+  environment block and deferred tools. Hyperburn now folds system messages before the first turn into the system
   prompt and turns later ones into `<system-reminder>` user turns. That keeps templates that allow only a leading
   system message working. The Responses front door does the same for Codex `developer` messages.
 - `disallowedTools: Agent` works: the coder was offered `Bash, Edit, Read, Skill, ToolSearch,
@@ -502,21 +502,21 @@ real vendor backends or real logins. The live gates still stand.
   `x-codex-exclude: tools`, no top-level `tools`; the tools arrive as an `additional_tools` input item of
   `namespace` groups (`functions`: `exec` (custom, JavaScript "code mode"), `wait`, ...; `collaboration`:
   `spawn_agent`, `wait_agent`, `send_message`, `followup_task`, ...). The bundled catalog marks every listed model
-  `tool_mode: code_mode_only`, `multi_agent_version: v2`, `prefer_websockets: true`. Forwarded unchanged; Torsion
+  `tool_mode: code_mode_only`, `multi_agent_version: v2`, `prefer_websockets: true`. Forwarded unchanged; Hyperburn
   never parses these.
-- **Subagent routing works:** `spawn_agent` lists the role as "torsion-coder: … This role's model is set to
-  `toy-coder` and cannot be changed". A `spawn_agent(agent_type: "torsion-coder")` call (namespace
+- **Subagent routing works:** `spawn_agent` lists the role as "hyperburn-coder: … This role's model is set to
+  `toy-coder` and cannot be changed". A `spawn_agent(agent_type: "hyperburn-coder")` call (namespace
   `collaboration`) made Codex send the coder's turn to `POST /codex/responses` with `model: toy-coder` and header
   `x-openai-subagent`, served locally. `wait_agent` returned its result to the main model. Usage rows: `codex`
   `served: local` and `served: upstream`. Same with API key login (`Bearer sk-…`, no `ChatGPT-Account-ID`, no
   `/models` fetch, frontier turns to `{upstream}/responses`).
 - **Headers pass through unchanged** (ChatGPT login): `Authorization: Bearer <JWT>`, `ChatGPT-Account-ID`,
   `originator`, `session-id`, `thread-id`, `x-codex-*`. Only `host` changes.
-- **The coder's request** (now `crates/torsion-server/tests/fixtures/codex_coder.json`, trimmed) is plain Responses:
+- **The coder's request** (now `crates/hyperburn-server/tests/fixtures/codex_coder.json`, trimmed) is plain Responses:
   real `tools` (`exec_command`, `write_stdin`, MCP resource tools, `view_image`, three `namespace` groups, a hosted
   `web_search`), no `apply_patch` (a model missing from the catalog gets generic settings), and input = parent's
   GPT base instructions (~18 KB) + a `<model_switch>` developer message (~19 KB) + multi-agent role text + AGENTS.md
-  + the task. Expect a ~10K-token fixed prefix on a real tokenizer. Torsion drops the `namespace` groups
+  + the task. Expect a ~10K-token fixed prefix on a real tokenizer. Hyperburn drops the `namespace` groups
   (`message_user`, `goals`, `image_gen`) and hosted `web_search`; the coder keeps the shell tools.
 - **Bug found and fixed (e4d874f):** the task arrives as an `agent_message` input item ("Message Type: NEW_TASK …
   Payload:" + an `encrypted_content` part holding the spawn `message`). The Responses front door ignored the item,

@@ -1,6 +1,6 @@
 # Baselines on the author's machine (2026-12-14)
 
-Before Torsion generates a token, these are the numbers it is measured against:
+Before Hyperburn generates a token, these are the numbers it is measured against:
 
 - **Qwen3.8 9B (`qwen35`):** qwen-coder-kernel's numbers, which the M2 port must match within 3%.
 - **Qwen4 35B-A3B at Q4_K_M:** llama.cpp's best configuration, which v1.0 must beat (spec §2). The target was
@@ -9,7 +9,7 @@ Before Torsion generates a token, these are the numbers it is measured against:
 
 **Machine:**
 - NVIDIA GeForce RTX 4060 8 GB, driver 621.40, on an ASRock A620I Lightning WiFi (BIOS 1.28).
-  - `torsion hw --measure` measures 3.3 GB/s pinned host→GPU and 251 GB/s device→device.
+  - `hyperburn hw --measure` measures 3.3 GB/s pinned host→GPU and 251 GB/s device→device.
   - The card supports PCIe 4.0 x8, but its link runs at **PCIe 3.0 x4**: NVML reports the host side's maximum as
     gen 3 and the current width as 4. 3.3 GB/s is what a 3.0 x4 link delivers.
 - Ryzen 5 7600X (AVX-512 VNNI).
@@ -70,10 +70,10 @@ Plain greedy through llama-server is 41.4 tok/s, against 44.8 through llama-comp
 qwen-coder-kernel is 3.3× llama.cpp's greedy decode and 1.8× its best speculative configuration. The M2 gate is the
 first column within 3%: a geometric mean of at least 141.6 tok/s, with every token equal to the frozen reference.
 
-## Qwen4 35B-A3B UD-Q6_K: what Torsion has to beat
+## Qwen4 35B-A3B UD-Q6_K: what Hyperburn has to beat
 
 **Model:**
-- `torsion pull qwen4-35b-a3b:q6_k`: Unsloth `UD-Q6_K`, two shards of 29.2 GB and 21.8 GB (50.9 GB).
+- `hyperburn pull qwen4-35b-a3b:q6_k`: Unsloth `UD-Q6_K`, two shards of 29.2 GB and 21.8 GB (50.9 GB).
 - The download took 27 minutes at about 31 MB/s and was hash-verified.
 
 **llama.cpp version:**
@@ -95,7 +95,7 @@ Two workarounds were needed to build `b13259` against the user-local CUDA 12.8 t
 **Template:**
 - Qwen4's chat template defaults to thinking on, with "Reasoning effort is set to high." as an extra system message.
   That is why every prompt is 10 tokens longer than the 9B's.
-- It uses Hugging Face's `{% generation %}` block. `bench/llama_baseline.py` renders that as its body; Torsion's
+- It uses Hugging Face's `{% generation %}` block. `bench/llama_baseline.py` renders that as its body; Hyperburn's
   template engine will need the same in M3.
 - The default mode is the gate. Thinking off is reported too, per spec §2.
 
@@ -186,20 +186,20 @@ of the page cache):
 - Speculation only pays off here if verifying is cheap. With experts outside VRAM, a verify pass must be planned
   around which experts the drafted columns will need. That is the "expert-aware draft policy" in the spec's M6 list.
 
-### Summary: the bar for Torsion on this machine
+### Summary: the bar for Hyperburn on this machine
 
-| | llama.cpp b13259, best configuration | Torsion v1.0 target (spec §2, now judged at Q4_K_M) |
+| | llama.cpp b13259, best configuration | Hyperburn v1.0 target (spec §2, now judged at Q4_K_M) |
 |---|---:|---:|
 | Decode, coding benchmark, geomean (thinking on) | **27.9 tok/s** (greedy, `--n-cpu-moe 35`) | ≥ 75 tok/s |
 | Decode, thinking off | 27.6 tok/s | reported |
 | Reading a 2.4K-token prompt from cold | 83 s (32 tok/s) | 6K tokens in ≤ 6 s |
 
 Takeaways:
-1. **Decode at 27.9 tok/s is 2.5× the `torsion recommend` estimate for this model** ("~11 tok/s*"), even through
+1. **Decode at 27.9 tok/s is 2.5× the `hyperburn recommend` estimate for this model** ("~11 tok/s*"), even through
    mmap paging. The estimator is too pessimistic for a machine whose page cache can hold a large share of the
    experts. Spec §9 requires checking the estimator against measured numbers; this is the first such number.
 2. **The 75 tok/s target is 2.7× llama.cpp's best.** llama.cpp's own speculative decoding makes it slower on this
-   model and card, so the gap must come from what Torsion adds:
+   model and card, so the gap must come from what Hyperburn adds:
    - expert caching across columns and tokens;
    - lookahead prefetch over a direct-I/O SSD tier instead of page faults;
    - speculative verify that fetches each expert once for all columns (spec §6.5);
@@ -211,7 +211,7 @@ Takeaways:
      this link at all.
    - At PCIe 4.0 x8 (about 13 GB/s) a pass takes about 2 s.
 4. **PCIe matters for prompts, not for decode.** At decode llama.cpp computes CPU-side experts on the CPU and never
-   copies them. For Torsion's GPU-side expert path, the link limits a cold expert (~2.4 MB) to about 0.7 ms. That
+   copies them. For Hyperburn's GPU-side expert path, the link limits a cold expert (~2.4 MB) to about 0.7 ms. That
    makes the VRAM cache's hit rate and the CPU compute path (M5) decisive. The M3/M4 plans should be built from these
    measurements, as the earlier hardware finding already said.
 5. **Three things on this machine hold back every engine,** and none needs code:
@@ -224,8 +224,8 @@ Takeaways:
 Same benchmark and llama.cpp build (b13259), on `qwen4-35b-a3b:q4_k_m` from the catalog: 35.2 GB in two shards.
 - **Size:** 2.6 GB dense weights, 20.7 GB of experts (26.1 GB at Q6) and an 11.9 GB n-gram table (22.2 GB at Q6).
   Unsloth's dynamic quantization keeps some experts above 4 bits, so the experts shrink by only 21%.
-- **Download:** Hugging Face served about 2 MB/s per connection that day, so `torsion pull` alone would have taken
-  about 5 hours. The shards were fetched with 16 parallel range requests (29 MB/s, 20 minutes), and `torsion pull`
+- **Download:** Hugging Face served about 2 MB/s per connection that day, so `hyperburn pull` alone would have taken
+  about 5 hours. The shards were fetched with 16 parallel range requests (29 MB/s, 20 minutes), and `hyperburn pull`
   then verified both against the catalog's SHA-256.
 
 | Configuration | write tests | refactor | explain | add comments | implement | to python | **geomean** |
@@ -250,7 +250,7 @@ Same benchmark and llama.cpp build (b13259), on `qwen4-35b-a3b:q4_k_m` from the 
 |---|---:|---:|
 | llama.cpp, greedy | 44.8 (5d4c8ee, `llama-completion`) | 31.5 (b13259, `llama-server`) |
 | llama.cpp, best speculative | 80.6 (MTP + n-gram) | 28.8 (MTP + n-gram) |
-| qwen-coder-kernel / Torsion target | 146.0 (M2 must match) | ≥ 75 (spec §2) |
+| qwen-coder-kernel / Hyperburn target | 146.0 (M2 must match) | ≥ 75 (spec §2) |
 
 Qwen4 reads 3B active parameters per token against the 9B's 9B, so with every weight in VRAM it would be the faster
 model. On this card, 35 of its 40 expert layers sit in RAM, so llama.cpp runs it at 70% of the 9B's greedy speed.
