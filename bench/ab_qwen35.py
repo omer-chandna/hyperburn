@@ -105,7 +105,7 @@ def main() -> None:
     env = dict(os.environ)
 
     qck_runs: list[dict] = []
-    tor_runs: list[dict] = []
+    hb_runs: list[dict] = []
     for r in range(args.rounds):
         order = ["qck", "hyperburn"] if r % 2 == 0 else ["hyperburn", "qck"]
         for side in order:
@@ -113,13 +113,13 @@ def main() -> None:
             if side == "qck":
                 qck_runs.append(run_qck(args.python, qck_dir, args.ctx, args.reps, out_dir / f"qck_{r}.json", env))
             else:
-                tor_runs.append(run_hyperburn(exe, args.model, args.reps, out_dir / f"hyperburn_{r}.json", env))
-            runs = qck_runs if side == "qck" else tor_runs
+                hb_runs.append(run_hyperburn(exe, args.model, args.reps, out_dir / f"hyperburn_{r}.json", env))
+            runs = qck_runs if side == "qck" else hb_runs
             g = geomean([t["tps"] for t in runs[-1].values()])
             print(f"round {r + 1}/{args.rounds} {side:8s} geomean {g:7.1f} tok/s ({time.time() - t0:.0f} s)", flush=True)
 
     names = list(reference)
-    for runs, who in ((qck_runs, "qwen-coder-kernel"), (tor_runs, "hyperburn")):
+    for runs, who in ((qck_runs, "qwen-coder-kernel"), (hb_runs, "hyperburn")):
         for run in runs:
             if sorted(run) != sorted(names):
                 die(f"{who} reported tasks {sorted(run)}, expected {sorted(names)}")
@@ -128,15 +128,15 @@ def main() -> None:
     all_equal = True
     for n in names:
         q = statistics.median(run[n]["tps"] for run in qck_runs)
-        t = statistics.median(run[n]["tps"] for run in tor_runs)
-        vs_qck = all(run[n]["tokens"] == qrun[n]["tokens"] for run in tor_runs for qrun in qck_runs)
-        vs_ref = all(run[n]["tokens"] == reference[n] for run in tor_runs)
+        t = statistics.median(run[n]["tps"] for run in hb_runs)
+        vs_qck = all(run[n]["tokens"] == qrun[n]["tokens"] for run in hb_runs for qrun in qck_runs)
+        vs_ref = all(run[n]["tokens"] == reference[n] for run in hb_runs)
         qck_ref = all(run[n]["tokens"] == qck_reference[n] for run in qck_runs)
         equal = vs_ref and qck_ref
         all_equal &= equal
         rows.append({"task": n, "qck": q, "hyperburn": t, "ratio": t / q, "tokens_equal_qck": vs_qck,
                      "tokens_equal_reference": vs_ref, "qck_equals_reference": qck_ref,
-                     "qck_all": [run[n]["tps"] for run in qck_runs], "hyperburn_all": [run[n]["tps"] for run in tor_runs]})
+                     "qck_all": [run[n]["tps"] for run in qck_runs], "hyperburn_all": [run[n]["tps"] for run in hb_runs]})
     gq = geomean([r["qck"] for r in rows])
     gt = geomean([r["hyperburn"] for r in rows])
     ratio = gt / gq

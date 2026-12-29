@@ -75,7 +75,7 @@ pub fn remaining_bytes(file: &HfFile, dest_dir: &Path) -> u64 {
 pub fn disk_free(dir: &Path) -> io::Result<u64> {
     if let Some(v) = ["HYPERBURN_DISK_FREE", "TORSION_DISK_FREE"]
         .iter()
-        .find_map(|name| std::env::var(name).ok())
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
         .and_then(|v| v.trim().parse::<u64>().ok())
     {
         return Ok(v);

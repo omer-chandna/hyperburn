@@ -71,6 +71,7 @@ impl Env {
             .env("HF_HUB_CACHE", self.empty_dir("env-hf-hub"))
             .env_remove("HYPERBURN_HW_PROFILE")
             .env_remove("HYPERBURN_CATALOG")
+            .env_remove("HYPERBURN_AGENT_HOME")
             .env_remove("TORSION_HOME")
             .env_remove("TORSION_HW_PROFILE")
             .env_remove("TORSION_CATALOG")

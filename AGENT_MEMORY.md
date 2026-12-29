@@ -89,10 +89,10 @@ under multi-agent v2's opt-in rule, Codex compaction for the local model (it no 
 Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 1. **C1 (OpenCode):** run the multi-file task with coder connected vs. baseline (`--undo`), confirm frontier output drops ≥ 50% and undo is byte-identical.
 2. **C2 (Claude Code):** run on a subscription login; verify `Authorization` pass-through, `disallowedTools: Agent`, `/context` unaffected by `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, compaction behavior, and ≥ 50% frontier output drop.
-3. **C3 (`torsion usage`):** compare `torsion usage --since 1h --models` against Claude Code's `/cost` (must match within 1% per model) and verify OpenCode coder attribution (`X-Torsion-Agent: opencode`).
+3. **C3 (`hyperburn usage`):** compare `hyperburn usage --since 1h --models` against Claude Code's `/cost` (must match within 1% per model) and verify OpenCode coder attribution (`X-Hyperburn-Agent: opencode`).
 4. **C4 (OpenAI Codex CLI — C4.0 spike + live gate):**
-   - C4.0 leftovers the container sim (spec §11) could not answer: against the real ChatGPT backend, confirm the `torsion-coder` task payload (`agent_message` → `encrypted_content`) is plaintext, that a real model delegates under multi-agent v2's opt-in rule, how Codex compacts the local coder (try `model_context_window` / `model_auto_compact_token_limit` in the role file), and any `supports_websockets = false` feature loss.
-   - Run `torsion connect codex` (ChatGPT login) and restart `torsion serve`; verify transparent pass-through (`Authorization` + `ChatGPT-Account-ID`), native `torsion-coder` subagent delegation + `/subagents` steering, ≥ 50% frontier output drop in `torsion usage --since 1h --models`, byte-identical `--undo`, and simultaneous coexistence with `claude-code`.
+   - C4.0 leftovers the container sim (spec §11) could not answer: against the real ChatGPT backend, confirm the `hyperburn-coder` task payload (`agent_message` → `encrypted_content`) is plaintext, that a real model delegates under multi-agent v2's opt-in rule, how Codex compacts the local coder (try `model_context_window` / `model_auto_compact_token_limit` in the role file), and any `supports_websockets = false` feature loss.
+   - Run `hyperburn connect codex` (ChatGPT login) and restart `hyperburn serve`; verify transparent pass-through (`Authorization` + `ChatGPT-Account-ID`), native `hyperburn-coder` subagent delegation + `/subagents` steering, ≥ 50% frontier output drop in `hyperburn usage --since 1h --models`, byte-identical `--undo`, and simultaneous coexistence with `claude-code`.
 
 ---
 
