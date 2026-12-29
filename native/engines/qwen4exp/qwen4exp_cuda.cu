@@ -101,7 +101,7 @@ constexpr int kRamMarginMibDefault = 1908;  // 2 GB, as the planner's
 // about 0.08 ms, so predicting more than kNUsed experts for a layer costs more than it finds.
 constexpr int kLookaheadDefault = 1;
 constexpr int kLookaheadExtraDefault = 0;
-constexpr int kCpuThreadsDefault = 4;   // more do not help: they share the RAM's bandwidth
+constexpr int kCpuThreadsDefault = 6;   // physical cores for narrow hybrid passes (6 beats 4 by 12-20% on multi-col verify)
 constexpr int kSnapshotSlotsDefault = 4;  // as many as the prefix cache uses for one agent
 constexpr int kDraftVocabDefault = 65536;
 constexpr int kFlushLayers = 4;         // Windows holds launches back until something flushes them
@@ -2594,9 +2594,11 @@ void apply_tunables(Q4Engine& e, const std::array<int32_t, kTCount>& t) {
         hy.pool.reset(new hyperburn::cpu::ExpertPool(threads));
         hy.threads = threads;
     }
-    const int wide_threads = t[kTCpuThreads] > 0
-                                 ? threads
-                                 : std::min(kCpuThreadsDefault * 2, hyperburn::cpu::logical_core_count());
+    // Wide passes use modest SMT (up to +2 threads over physical cores, capped at 12) while leaving
+    // logical threads free for OS/CUDA/NVMe I/O (on 6C/12T: 6 narrow threads, 8 wide threads).
+    const int log_cores = hyperburn::cpu::logical_core_count();
+    const int wide_default = std::min(12, std::min(log_cores, std::max(threads + 2, 8)));
+    const int wide_threads = t[kTCpuThreads] > 0 ? threads : wide_default;
     if (wide_threads > threads) {
         if (wide_threads != hy.wide_threads) {
             hy.wide_pool.reset(new hyperburn::cpu::ExpertPool(wide_threads));
