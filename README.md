@@ -97,7 +97,10 @@ To set OpenCode up by hand instead, add this to `opencode.json`:
     "hyperburn": {
       "npm": "@ai-sdk/openai-compatible",
       "name": "Hyperburn",
-      "options": { "baseURL": "http://127.0.0.1:8090/v1" },
+      "options": {
+        "baseURL": "http://127.0.0.1:8090/v1",
+        "headers": { "X-Hyperburn-Agent": "opencode" }
+      },
       "models": {
         "<name from hyperburn models>": {
           "name": "<a label for the model>",

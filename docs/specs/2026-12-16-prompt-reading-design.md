@@ -1,16 +1,16 @@
 # Prompt reading: closing the gap to llama.cpp (qwen35)
 
-Status: implemented, 2026-12-16. Outcome (`docs/perf/2026-12-16-prompt-reading.md`): prompt-speed geomean 0.920x llama.cpp (target 1.0 not met; was 0.806x); restored TTFT with 1/7/70 tokens left 29.7/31.2/56.8 ms (targets 21.3/24.2/61.6; only 70 met). Parent spec: `docs/specs/2026-12-12-torsion-design.md`.
+Status: implemented, 2026-12-16. Outcome (`docs/perf/2026-12-16-prompt-reading.md`): prompt-speed geomean 0.920x llama.cpp (target 1.0 not met; was 0.806x); restored TTFT with 1/7/70 tokens left 29.7/31.2/56.8 ms (targets 21.3/24.2/61.6; only 70 met). Parent spec: `docs/specs/2026-12-12-hyperburn-design.md`.
 
 ## Why
 
-After M2, Torsion decodes 3.3x faster than llama.cpp on the coding benchmark but reads prompts about 20% slower
+After M2, Hyperburn decodes 3.3x faster than llama.cpp on the coding benchmark but reads prompts about 20% slower
 (1,730-1,940 tok/s against llama.cpp's 2,190-2,290 on the same six prompts, RTX 4060). In an agent loop, prompt
 reading is the time to first token of every turn, and the first turn of a session is mostly prompt.
 
 ## Where the time goes (Nsight Compute, one fresh prefill of the 1,138-token "refactor" prompt)
 
-| | Torsion | llama.cpp (`llama-bench -p 1138 -fa 1`) |
+| | Hyperburn | llama.cpp (`llama-bench -p 1138 -fa 1`) |
 |---|---:|---:|
 | FFN gate + up (Q4_K, fused) | 231 ms | 179 ms |
 | other Q4_K matrix products | 189 ms | 139 ms |
@@ -20,16 +20,16 @@ reading is the time to first token of every turn, and the first turn of a sessio
 | everything else | 50 ms | 54 ms |
 | **total GPU time** | **642 ms** | **497 ms** |
 
-The int8 matrix products are 83% of Torsion's prompt time and ~130 ms of the 145 ms gap. Two causes:
+The int8 matrix products are 83% of Hyperburn's prompt time and ~130 ms of the 145 ms gap. Two causes:
 
 1. **Empty tile columns.** Chunks are balanced (1,138 -> 2 x 569), and 569 is not a multiple of the 128-token tile,
    so 11% of the computed columns are padding. A spike that rounds chunks up to whole tiles gave 1,318 -> 1,215 ms
    on the 2,368-token prompt and 619 -> 588 ms on the 1,138-token one, with logits **bit-identical** on all six
    prompts (since the chunking-exact fix, a column's arithmetic does not depend on its chunk).
-2. **Per-tile efficiency.** Per computed column, Torsion's kernels are 15% (gate + up), 21% (Q4_K) and 27% (Q6_K)
+2. **Per-tile efficiency.** Per computed column, Hyperburn's kernels are 15% (gate + up), 21% (Q4_K) and 27% (Q6_K)
    slower than llama.cpp's `mul_mat_q`, at the same tile shape (128 x 128, 256 threads, one block per SM). The
    structural difference: llama.cpp unpacks each weight tile once per block into int8 plus per-32 float scales in
-   shared memory and feeds the tensor cores with `ldmatrix`; Torsion's warps mask and shift the nibbles of every
+   shared memory and feeds the tensor cores with `ldmatrix`; Hyperburn's warps mask and shift the nibbles of every
    fragment themselves (twice per weight word, once per token-warp), and decode scales in a separate phase behind an
    extra barrier.
 
@@ -84,7 +84,7 @@ restore that leaves 1-70 tokens now takes ~41-68 ms instead of 21-62 ms, and the
      as a fallback.
    - Gate: bit-identical outputs against the current kernels on every matrix shape of the model (bench and GPU
      test), and faster per GEMM at 64-1024 tokens; adopt per shape only where faster.
-4. **Measurement.** `bench/prompt_speed.py`: interleaved Torsion vs `llama-bench` prompt reading at the six prompt
+4. **Measurement.** `bench/prompt_speed.py`: interleaved Hyperburn vs `llama-bench` prompt reading at the six prompt
    lengths, plus restored-prefix TTFT; results in `docs/perf/`. A frozen per-prompt sha256 of the prefill-path
    logits (in the reference JSON) pins bit-identity in the GPU tests.
 

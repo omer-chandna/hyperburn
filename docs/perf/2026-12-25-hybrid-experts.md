@@ -8,10 +8,10 @@ of `6acddb0`). How each part was chosen, with its own measurements, is in the de
 
 **Method:** the six coding prompts, thinking on (the template's default), 256 tokens greedy, `--ctx 32768`, best of 2 runs
 per prompt, geometric mean over the prompts. llama.cpp is `b13259`, driven by `bench/llama_baseline.py --server --reps 2`
-with `-ngl 99 -fa on` (its automatic placement: without `-ngl`). `torsion bench` also reads and decodes a few tokens of each
+with `-ngl 99 -fa on` (its automatic placement: without `-ngl`). `hyperburn bench` also reads and decodes a few tokens of each
 prompt before it measures; `llama_baseline.py` does not. The runs were made one after the other on the same morning, with
-nothing else running on purpose. The first six alternated between Torsion and llama.cpp; the other llama.cpp placements,
-its best ones among them, ran after all of Torsion's.
+nothing else running on purpose. The first six alternated between Hyperburn and llama.cpp; the other llama.cpp placements,
+its best ones among them, ran after all of Hyperburn's.
 
 ## Decode
 
@@ -19,8 +19,8 @@ Tokens per second:
 
 | `UD-Q4_K_M` | write tests | refactor | explain | add comments | implement | to python | **geomean** |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Torsion, run 1** | 40.4 | 43.1 | 42.8 | 42.6 | 44.6 | 42.7 | **42.7** |
-| **Torsion, run 2** | 40.7 | 43.0 | 43.0 | 43.0 | 44.3 | 43.5 | **42.9** |
+| **Hyperburn, run 1** | 40.4 | 43.1 | 42.8 | 42.6 | 44.6 | 42.7 | **42.7** |
+| **Hyperburn, run 2** | 40.7 | 43.0 | 43.0 | 43.0 | 44.3 | 43.5 | **42.9** |
 | llama.cpp, `--n-cpu-moe 40` | 31.6 | 31.7 | 31.3 | 31.7 | 31.6 | 31.6 | 31.6 |
 | llama.cpp, `--n-cpu-moe 35` | 33.6 | 33.4 | 33.6 | 33.8 | 34.1 | 33.8 | 33.7 |
 | llama.cpp, `--n-cpu-moe 34` | 33.7 | 33.8 | 34.1 | 34.1 | 34.5 | 34.2 | 34.0 |
@@ -30,12 +30,12 @@ Tokens per second:
 
 | `UD-Q6_K` | write tests | refactor | explain | add comments | implement | to python | **geomean** |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Torsion, one run** | 37.1 | 39.0 | 38.3 | 38.8 | 41.0 | 38.9 | **38.8** |
+| **Hyperburn, one run** | 37.1 | 39.0 | 38.3 | 38.8 | 41.0 | 38.9 | **38.8** |
 | llama.cpp, `--n-cpu-moe 35` | 30.5 | 30.4 | 30.4 | 30.7 | 31.2 | 30.0 | 30.5 |
 | **llama.cpp, `--n-cpu-moe 34`** | 30.8 | 30.9 | 30.8 | 30.9 | 30.6 | 30.8 | **30.8** |
 | llama.cpp, `--n-cpu-moe 33` | 8.5 | 8.7 | 8.6 | 8.7 | 8.9 | 8.7 | 8.7 |
 
-- **Torsion decodes 25 % faster than llama.cpp's best setup of the day on `UD-Q4_K_M` (42.8 against 34.2 tok/s) and 26 %
+- **Hyperburn decodes 25 % faster than llama.cpp's best setup of the day on `UD-Q4_K_M` (42.8 against 34.2 tok/s) and 26 %
   faster on `UD-Q6_K` (38.8 against 30.8).** M3 was 2.9 times slower than llama.cpp.
 - llama.cpp was faster than on 2026-12-14 (31.5 on `UD-Q4_K_M`, 27.9 on `UD-Q6_K`). The cause was not looked into; about
   15 GB of RAM were free then, 20.8 GiB now. So its placement was searched again, from `--n-cpu-moe 35` down until it got
@@ -43,7 +43,7 @@ Tokens per second:
   when VRAM was full.
 - llama.cpp's own speculative decoding was not measured again. On 2026-12-14 it was slower than its greedy decoding on this
   model and card (28.8 against 31.5 tok/s on `UD-Q4_K_M`).
-- Torsion's `UD-Q4_K_M` runs used what `torsion tune` had stored: the default settings, and the most used experts in RAM.
+- Hyperburn's `UD-Q4_K_M` runs used what `hyperburn tune` had stored: the default settings, and the most used experts in RAM.
   Without it the bench gave the same speed on an earlier build of the branch (43.2 and 43.2 tok/s without, 43.2 and 43.3
   with); it helps the first tokens after a load. `UD-Q6_K` ran untuned.
 - The v1.0 target is 75 tok/s, with speculative decoding (M6). Greedy decode is at 57 % of it.
@@ -68,15 +68,15 @@ setups above:
 
 | | write tests (2378) | refactor (1148) | explain (1690) | add comments (1083) | implement (96) | to python (994) |
 |---|---:|---:|---:|---:|---:|---:|
-| `UD-Q4_K_M`, Torsion (run 1) | 139.5 | 138.7 | 168.2 | 133.6 | 25.8 | 128.7 |
+| `UD-Q4_K_M`, Hyperburn (run 1) | 139.5 | 138.7 | 168.2 | 133.6 | 25.8 | 128.7 |
 | `UD-Q4_K_M`, llama.cpp, `--n-cpu-moe 34` | 115.8 | 111.6 | 117.4 | 111.1 | 34.5 | 127.8 |
-| `UD-Q6_K`, Torsion | 121.3 | 120.0 | 149.0 | 115.8 | 21.3 | 111.2 |
+| `UD-Q6_K`, Hyperburn | 121.3 | 120.0 | 149.0 | 115.8 | 21.3 | 111.2 |
 | `UD-Q6_K`, llama.cpp, `--n-cpu-moe 34` | 88.6 | 86.1 | 90.1 | 84.7 | 26.9 | 98.1 |
 
-- **Short prompts are slower than llama.cpp's.** The 96 tokens of "implement" take Torsion 3.7 s and llama.cpp 2.8 s
+- **Short prompts are slower than llama.cpp's.** The 96 tokens of "implement" take Hyperburn 3.7 s and llama.cpp 2.8 s
   (`UD-Q4_K_M`). Why was not measured. A likely part of it: in a prompt of more than 16 tokens, every expert that is not in
   VRAM is still copied there, over a 3.3 GB/s link.
-- On the five longer prompts Torsion is 1 to 43 % faster on `UD-Q4_K_M` and 13 to 65 % on `UD-Q6_K`.
+- On the five longer prompts Hyperburn is 1 to 43 % faster on `UD-Q4_K_M` and 13 to 65 % on `UD-Q6_K`.
 - The agent-turn criterion (6K tokens in 6 s) was not measured. If the rates of the longer prompts hold, such a prompt
   takes about 35 to 55 s.
 
@@ -163,7 +163,7 @@ flag once more before it gives up. Failed tokens before and after:
 Most of the 7,941 tokens and those of the last row were measured with the stand-in alone. The 1,500 MiB case needs both: with
 the stand-in alone, 7 of 1,293 failed.
 
-Decoding still pauses for 0.6 to 3.5 s while the other program takes the memory. Through `torsion serve`, 400 tokens took
+Decoding still pauses for 0.6 to 3.5 s while the other program takes the memory. Through `hyperburn serve`, 400 tokens took
 17.8 s instead of 11.3 s with a program taking and freeing 256 MiB about once a second; the text was the same.
 
 ## Limits
@@ -174,7 +174,7 @@ Decoding still pauses for 0.6 to 3.5 s while the other program takes the memory.
   with a real slow drive. Keep model files on an SSD.
 - **Windows' commit limit.** Loading commits up to 52 GB with other programs open, more than this machine's RAM, so Windows
   grows the page file. With a page file of fixed size the RAM tier gets less (tested only with a limit set on the process).
-  If other programs use up the limit after the model is loaded, the NVIDIA driver can crash Torsion.
+  If other programs use up the limit after the model is loaded, the NVIDIA driver can crash Hyperburn.
 - **Not run on real hardware:** a card that holds every expert (about 24 GB), a PC that holds every expert in RAM, other
   GPUs, and the GPU tests on Linux and macOS.
 - **Not measured:** decode at long contexts, and with thinking off.
@@ -184,7 +184,7 @@ Decoding still pauses for 0.6 to 3.5 s while the other program takes the memory.
 `$N` was fastest at 33 for `UD-Q4_K_M` and at 34 for `UD-Q6_K`.
 
 ```powershell
-torsion bench $MODEL --ctx 32768
+hyperburn bench $MODEL --ctx 32768
 python bench/llama_baseline.py --server --reps 2 --bin $LLAMA --path-add $CUDA --model $MODEL --ctx 32768 -- --n-cpu-moe $N
 python bench/llama_baseline.py --server --reps 2 --auto-fit --bin $LLAMA --path-add $CUDA --model $MODEL --ctx 32768
 ```

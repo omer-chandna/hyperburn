@@ -11,7 +11,7 @@ what was accepted; snapshots go to pinned RAM. KV entries are quantized per toke
 
 **Tech Stack:** Rust 2024 workspace; C++17 with AVX2 / AVX-512 intrinsics; CUDA 12.8 plugin.
 
-**Spec:** `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`, extending `docs/specs/2026-12-12-torsion-design.md`.
+**Spec:** `docs/specs/2026-12-26-m6-speculation-kv-prefill-design.md`, extending `docs/specs/2026-12-12-hyperburn-design.md`.
 Model facts: `docs/specs/2026-12-18-qwen4exp-facts.md`.
 
 ## Global Constraints
@@ -29,7 +29,7 @@ Model facts: `docs/specs/2026-12-18-qwen4exp-facts.md`.
   per file and called only after a CPUID check.
 - A change made for speed is kept only if measured faster, with before and after in the task's report.
 - Files are LF. Conventional commits, one concern each. No AI attribution anywhere. No personal paths in committed files.
-- Never commit `crates/*/tests/zz_*.rs` or `.superpowers/`. Never touch `crates/torsion-sys/tests/zz_pf_profile.rs`.
+- Never commit `crates/*/tests/zz_*.rs` or `.superpowers/`. Never touch `crates/hyperburn-sys/tests/zz_pf_profile.rs`.
 - GPU jobs run one at a time. Leave at least 1.5 GB of RAM free.
 - Every task ends with `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, and for GPU code the `qwen4exp_gpu` suite (the `qwen35` suites too if shared code changed), then a
@@ -66,8 +66,8 @@ Model facts: `docs/specs/2026-12-18-qwen4exp-facts.md`.
 ### Task 2: CPU experts for several columns
 
 **Files:** Modify `native/cpu/expert_kernels.h`, `expert_scalar.cpp`, `expert_avx2.cpp`, `expert_avx512.cpp`, `dispatch.cpp`,
-`expert_pool.{h,cpp}`, `native/include/torsion/cpu.h`, `crates/torsion-sys/src/cpu.rs`. Test:
-`crates/torsion-sys/tests/cpu_kernels.rs`, `cpu_pool.rs`.
+`expert_pool.{h,cpp}`, `native/include/hyperburn/cpu.h`, `crates/hyperburn-sys/src/cpu.rs`. Test:
+`crates/hyperburn-sys/tests/cpu_kernels.rs`, `cpu_pool.rs`.
 
 **Interfaces — produces:**
 - `constexpr int kMaxGemvCols = 16;` `void gemv_cols(Isa, int code, const uint8_t* W, const ActBlock* const* acts, const
@@ -83,8 +83,8 @@ Model facts: `docs/specs/2026-12-18-qwen4exp-facts.md`.
 ### Task 3: Read prompts in one walk over the experts
 
 **Files:** Create `native/engines/qwen4exp/qwen4exp_wide.cuh`. Modify `qwen4exp_cuda.cu`, `qwen4exp_engine.cuh`,
-`qwen4exp_experts.cuh`, `qwen4exp_serve.cuh`; `crates/torsion-plan/src/lib.rs` if buffer sizes are assumed there. Test:
-`crates/torsion-sys/tests/qwen4exp_gpu.rs`.
+`qwen4exp_experts.cuh`, `qwen4exp_serve.cuh`; `crates/hyperburn-plan/src/lib.rs` if buffer sizes are assumed there. Test:
+`crates/hyperburn-sys/tests/qwen4exp_gpu.rs`.
 
 **Interfaces — consumes:** Tasks 1 and 2. **Produces:** tunables `pf_cols` (max 8192), `pf_block` (default 1024), `pf_split`
 (0 copy all, 1 by cost (default), 2 CPU for all misses; 2 is a test hook).
@@ -126,7 +126,7 @@ place per kernel.
 `k_ple_conv_add`), `qwen4exp_engine.cuh`, `qwen4exp_cuda.cu` (`q_round`, `q_commit`). Remove the `TODO(M6)` hooks. Test:
 `check_ops.cu`, `qwen4exp_gpu.rs`.
 
-**Interfaces — produces:** `round` for `TORSION_ROUND_LOOKUP` and `commit` as `engine.h` defines them; kernels with a save /
+**Interfaces — produces:** `round` for `HYPERBURN_ROUND_LOOKUP` and `commit` as `engine.h` defines them; kernels with a save /
 replay form driven by a control block `{pos, commit, par}` (as `qwen35_cuda.cu`'s `k_conv` / `k_gdn`); `ak_status
 flush_replay(Q4Engine&)`, after which the state alone describes `[0, p)`.
 
@@ -145,8 +145,8 @@ flush_replay(Q4Engine&)`, after which the state alone describes `[0, p)`.
 ### Task 5: Snapshots and the prefix cache
 
 **Files:** Modify `qwen4exp_state.cuh`, `qwen4exp_cuda.cu` (`q_prefill` snaps and `start`, `q_snapshot`, `q_restore`,
-`q_drop_slot`), `crates/torsion-plan/src/lib.rs` (RAM of the slots). Test: `qwen4exp_gpu.rs`,
-`crates/torsion-server/tests/`.
+`q_drop_slot`), `crates/hyperburn-plan/src/lib.rs` (RAM of the slots). Test: `qwen4exp_gpu.rs`,
+`crates/hyperburn-server/tests/`.
 
 **Interfaces — produces:** `info->n_snapshot_slots` up to 8 (tunable `snapshot_slots`, 0..16), slots in pinned RAM.
 
@@ -159,7 +159,7 @@ flush_replay(Q4Engine&)`, after which the state alone describes `[0, p)`.
 ### Task 6: The draft layer
 
 **Files:** Create `native/engines/qwen4exp/qwen4exp_mtp.cuh`. Modify `qwen4exp_model.cuh` (load `blk.40` and `nextn.*`),
-`qwen4exp_experts.cuh` (41 expert layers), `qwen4exp_cuda.cu`, `crates/torsion-plan/src/lib.rs`. Test: `check_ops.cu`,
+`qwen4exp_experts.cuh` (41 expert layers), `qwen4exp_cuda.cu`, `crates/hyperburn-plan/src/lib.rs`. Test: `check_ops.cu`,
 `qwen4exp_gpu.rs`.
 
 **Interfaces — produces:** `ak_status mtp_fill(Q4Engine&, int n, const float* h, const int32_t* tokens, int pos0)` (KV and indexer
@@ -174,8 +174,8 @@ only); `ak_status mtp_draft(Q4Engine&, const float* h, int32_t token, int pos, i
 
 ### Task 7: Speculative decoding on
 
-**Files:** Modify `qwen4exp_cuda.cu` (`q_round` for all kinds, `has_mtp = 1`, `q_profile`), `crates/torsion-runtime/src/policy.rs`,
-`generate.rs`. Test: `crates/torsion-runtime/src/`, `crates/torsion-runtime/tests/`, `qwen4exp_gpu.rs`.
+**Files:** Modify `qwen4exp_cuda.cu` (`q_round` for all kinds, `has_mtp = 1`, `q_profile`), `crates/hyperburn-runtime/src/policy.rs`,
+`generate.rs`. Test: `crates/hyperburn-runtime/src/`, `crates/hyperburn-runtime/tests/`, `qwen4exp_gpu.rs`.
 
 **Interfaces — consumes:** Tasks 4 and 6. **Produces:** `Policy::new_for(info: &ModelInfo)`; `qwen35` keeps its present constants
 and plans.
@@ -195,7 +195,7 @@ again. Design §4.11 B.
 
 **Files:** Create a header for the kernels in `native/engines/qwen4exp/`. Modify `qwen4exp_cuda.cu`, `qwen4exp_ops.cuh` (`k_hc_mix`),
 `qwen4exp_fused.cuh`, the scalar reference in `native/core/ref/`, `CONTRIBUTING.md`. Test: `check_ops.cu`, `check_draft.cu`,
-`qwen4exp_gpu.rs`, `bench/data/qwen4_35b_reference.json` (only Torsion's own hashes). Not `native/cuda/` functions that `qwen35` uses.
+`qwen4exp_gpu.rs`, `bench/data/qwen4_35b_reference.json` (only Hyperburn's own hashes). Not `native/cuda/` functions that `qwen35` uses.
 
 **Interfaces — produces:** one order of sums for the trunk's Q8_0 products, 32 values to an integer sum, at every width.
 
@@ -208,7 +208,7 @@ again. Design §4.11 B.
 - [ ] The routed experts keep today's sums, on the GPU and on the CPU.
 - [ ] A card without these instructions gets a kernel with the same sums, or `create` refuses it with a clear message, whichever
   fits the plugin's minimum; say which. Look the instructions up in NVIDIA's PTX manual.
-- [ ] The width and chunk tests pass before any hash is touched. Then make Torsion's own hashes anew in one commit that does
+- [ ] The width and chunk tests pass before any hash is touched. Then make Hyperburn's own hashes anew in one commit that does
   nothing else: `PROMPT_SHAS`, and `logits_sha256` / `prefill_logits_sha256` in the reference file. llama.cpp's tokens and logits,
   and the bound 0.3886, stay as they are. The logit distance must pass (0.3700 in the experiment).
 - [ ] Measure old against new by turns: prompts of 150, 750, 2,048 and 6,144 tokens; decoding, plain and speculative; passes of
@@ -225,11 +225,11 @@ again. Design §4.11 B.
 
 ### Task 9: Sampling
 
-**Files:** Modify `native/include/torsion/engine.h` (ABI 5: `torsion_sampling`, `set_sampling`), both CUDA engines, the toy
-engine, `crates/torsion-sys/src/engine.rs`, `torsion-runtime` (`GenRequest::sampling`), `torsion-server` (all three APIs),
-`torsion-gguf` (`general.sampling.*`). Create `native/cuda/sample.cuh`.
+**Files:** Modify `native/include/hyperburn/engine.h` (ABI 5: `hyperburn_sampling`, `set_sampling`), both CUDA engines, the toy
+engine, `crates/hyperburn-sys/src/engine.rs`, `hyperburn-runtime` (`GenRequest::sampling`), `hyperburn-server` (all three APIs),
+`hyperburn-gguf` (`general.sampling.*`). Create `native/cuda/sample.cuh`.
 
-**Interfaces — produces:** `torsion_status (*set_sampling)(torsion_engine*, const torsion_sampling*)` (NULL = greedy), used by
+**Interfaces — produces:** `hyperburn_status (*set_sampling)(hyperburn_engine*, const hyperburn_sampling*)` (NULL = greedy), used by
 `prefill`, `forward` and `round`.
 
 - [ ] Failing tests: a seed gives the same tokens with and without drafts; over 20,000 draws from fixed logits the frequencies
@@ -252,7 +252,7 @@ engine, `crates/torsion-sys/src/engine.rs`, `torsion-runtime` (`GenRequest::samp
 
 ### Task 11: KV quality suite and the default mode
 
-**Files:** Create `crates/torsion-sys/tests/qwen4exp_kv_quality.rs`, `bench/kv_quality.py` or a Rust equivalent, `bench/data/`
+**Files:** Create `crates/hyperburn-sys/tests/qwen4exp_kv_quality.rs`, `bench/kv_quality.py` or a Rust equivalent, `bench/data/`
 inputs. Modify the catalog and the tunable's default.
 
 - [ ] Logit correlation with fp16 at 4K, 32K and 128K (bound 0.999); needle and multi-key retrieval at 32K to 256K, pass rate no
@@ -262,7 +262,7 @@ inputs. Modify the catalog and the tunable's default.
 
 ### Task 12: Long context: the KV cache in RAM
 
-**Files:** Modify `qwen4exp_kv.cuh`, `qwen4exp_cuda.cu`, `crates/torsion-plan/src/lib.rs`, `crates/torsion-cli` (`recommend`).
+**Files:** Modify `qwen4exp_kv.cuh`, `qwen4exp_cuda.cu`, `crates/hyperburn-plan/src/lib.rs`, `crates/hyperburn-cli` (`recommend`).
 
 **Interfaces — produces:** tunable `kv_vram_mib` (0 = all in VRAM); planner fields for KV bytes in VRAM and RAM.
 
@@ -273,7 +273,7 @@ inputs. Modify the catalog and the tunable's default.
 
 ### Task 13: Remaining speed candidates
 
-- [ ] Evaluate each candidate of design §4.9 not decided yet; keep or reject it with numbers. Let `torsion tune` sweep the new
+- [ ] Evaluate each candidate of design §4.9 not decided yet; keep or reject it with numbers. Let `hyperburn tune` sweep the new
   tunables that do not change the arithmetic. Commit what is kept.
 
 ### Task 14: Release workflow
@@ -281,12 +281,12 @@ inputs. Modify the catalog and the tunable's default.
 **Files:** Create `.github/workflows/release.yml`; modify `CONTRIBUTING.md`, `README.md`.
 
 - [ ] On `v*` tags and on demand: Windows x64 and Linux x64 archives with the plugin and checksums; on demand uploads artifacts
-  only. A smoke test runs `torsion --version` and `torsion recommend` from the archive. No tag is pushed.
+  only. A smoke test runs `hyperburn --version` and `hyperburn recommend` from the archive. No tag is pushed.
 - [ ] Commit `ci: build release archives`.
 
 ### Task 15: Benchmark suites and documents
 
-**Files:** Modify `crates/torsion-cli` (`bench --suite coding|agent|long`), `docs/perf/2026-12-26-m6.md`, the main design (§2
+**Files:** Modify `crates/hyperburn-cli` (`bench --suite coding|agent|long`), `docs/perf/2026-12-26-m6.md`, the main design (§2
 measured values, §6.8, §8), `README.md`, `AGENT_MEMORY.md`.
 
 - [ ] Failing test for the agent suite's report on the toy engine; implement it (6K first prompt, follow-ups of 150 and 750).

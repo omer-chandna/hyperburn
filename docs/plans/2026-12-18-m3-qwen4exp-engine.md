@@ -7,24 +7,24 @@
 > logit distance in the spec's §2, tested by `qwen4exp_logits_are_within_llama_cpp_spread`. The text below is the plan
 > as it was carried out. Measurements: `docs/perf/2026-12-18-qwen4exp.md`.
 
-**Goal:** Torsion runs Qwen4 35B-A3B (GGUF architecture `qwen4exp`, Unsloth `UD-Q4_K_M`) on CUDA through the engine
+**Goal:** Hyperburn runs Qwen4 35B-A3B (GGUF architecture `qwen4exp`, Unsloth `UD-Q4_K_M`) on CUDA through the engine
 ABI. Routed experts live in a VRAM slot cache and a pinned RAM tier and are computed on the GPU. Greedy output
 matches llama.cpp for the first 64 tokens on 6 of 6 coding prompts.
 
-**Architecture:** A new engine `qwen4exp/cuda` in the `torsion_cuda` plugin reuses qwen35's GDN, attention, dp4a
+**Architecture:** A new engine `qwen4exp/cuda` in the `hyperburn_cuda` plugin reuses qwen35's GDN, attention, dp4a
 GEMV and activation-quantization code, and adds:
 - the new model pieces: hyper-connections, the n-gram embedding (PLE), the QSA indexer and MoE;
 - the new weight formats: Q5_K, IQ4_XS, IQ4_NL, BF16 and F32.
 
-A new crate `torsion-plan` turns the hardware profile and the model layout into a placement. The placement gives
+A new crate `hyperburn-plan` turns the hardware profile and the model layout into a placement. The placement gives
 the VRAM expert-cache size, the pinned RAM budget and each expert's starting tier. The engine receives it through
-ABI v3, together with a host read callback (backed by `torsion-stream`) for everything left in the files: the
+ABI v3, together with a host read callback (backed by `hyperburn-stream`) for everything left in the files: the
 n-gram table and any expert the RAM budget cannot hold.
 
-**Tech Stack:** Rust 2024 workspace; C++17 / CUDA 12.8 plugin built by CMake from `crates/torsion-sys/build.rs`;
+**Tech Stack:** Rust 2024 workspace; C++17 / CUDA 12.8 plugin built by CMake from `crates/hyperburn-sys/build.rs`;
 Python bench scripts; llama.cpp `b13259` as the reference.
 
-**Spec:** `docs/specs/2026-12-12-torsion-design.md` (§2, §6.2, §6.4, §6.5, §6.7, §6.8, §6.11, §7, M3 row).
+**Spec:** `docs/specs/2026-12-12-hyperburn-design.md` (§2, §6.2, §6.4, §6.5, §6.7, §6.8, §6.11, §7, M3 row).
 **Model facts:** `docs/specs/2026-12-18-qwen4exp-facts.md`. It supersedes the spec's qwen4exp facts and is the
 binding source for every tensor, type, shape and formula below; cite its section numbers in code comments.
 
@@ -56,7 +56,7 @@ binding source for every tensor, type, shape and formula below; cite its section
   - The RAM budget is RAM available at load minus 2 GB (`--ram-budget` overrides it).
   - Tiers are exclusive.
   - Nothing is ever written to disk during inference: file-tier reads are read-only direct I/O.
-  - A pinned allocation that fails falls back to smaller pinned chunks, then reports `TORSION_ERR_OOM` with the
+  - A pinned allocation that fails falls back to smaller pinned chunks, then reports `HYPERBURN_ERR_OOM` with the
     sizes. It never crashes or swaps the system to a halt.
 - **Unchanged:** the qwen35 engine's bits. Its `logits_sha256`, `prefill_logits_sha256` and greedy references in
   `bench/data/qwen38_9b_reference.json` still match after the ABI change.
@@ -71,7 +71,7 @@ binding source for every tensor, type, shape and formula below; cite its section
 - **Environment:** `source .superpowers/sdd/2026-12-14-m2-qwen35-engine/env.sh`. llama.cpp `b13259` is at
   `$LLAMA_CPP_BIN` (its `build\bin`), with the CUDA runtime it was built against (`$LLAMA_CPP_DLL_DIR`) on
   PATH. The models are under
-  `%LOCALAPPDATA%\torsion\models\unsloth__Qwen4-35B-A3B-GGUF\`.
+  `%LOCALAPPDATA%\hyperburn\models\unsloth__Qwen4-35B-A3B-GGUF\`.
 - **Commits:** conventional (`feat(qwen4exp): …`, `feat(plan): …`, `test(…)`, `bench(…)`, `docs(…)`), one concern
   each, author the repo's git user, no co-author or AI attribution lines. Never commit `crates/*/tests/zz_*.rs` or
   `.superpowers/`.
@@ -89,7 +89,7 @@ binding source for every tensor, type, shape and formula below; cite its section
 - **M3-R3 — The n-gram table stays in the file**, read 16 rows per token through the same callback. That is 1.2 KB
   per token, and the table never takes RAM from experts.
 - **M3-R4 — Greedy only.** The engine reports `has_mtp = 0` and `n_snapshot_slots = 0`; `round`, `snapshot` and
-  `restore` return `TORSION_ERR_UNSUPPORTED`. The runtime falls back to plain greedy for such engines.
+  `restore` return `HYPERBURN_ERR_UNSUPPORTED`. The runtime falls back to plain greedy for such engines.
   - MTP, speculative rounds and the prefix cache on qwen4exp are M6, per the milestone table.
   - The commit/rollback hooks for PLE and indexer state are left in place for M6.
 - **M3-R5 — Starting tiers without a usage profile.** In each layer, the lowest expert ids go to RAM until the
@@ -98,7 +98,7 @@ binding source for every tensor, type, shape and formula below; cite its section
 - **M3-R6 — M3 stacks on the unmerged M2 branch.** It needs M2's ABI, plugin and runtime. Rebase onto `main` once
   M2 merges.
 - **M3-R7 — The llama.cpp reference configuration is chosen by measurement** (Task 1). It is the configuration
-  whose arithmetic is closest to Torsion's: experts on the GPU with q8_1 activations, forced with
+  whose arithmetic is closest to Hyperburn's: experts on the GPU with q8_1 activations, forced with
   `GGML_OP_OFFLOAD_MIN_BATCH=1` if that variable works on this build. The configurations llama.cpp disagrees with
   itself on are recorded.
 
@@ -115,7 +115,7 @@ binding source for every tensor, type, shape and formula below; cite its section
    - every expert in RAM;
    - a third of the experts in the file tier.
    Expected: bitwise-identical logits, and stats that add up. Pinned in Task 8.
-4. **RAM too small, or pinning refused (Windows WDDM):** chunked pinning, then a clear `TORSION_ERR_OOM` that names
+4. **RAM too small, or pinning refused (Windows WDDM):** chunked pinning, then a clear `HYPERBURN_ERR_OOM` that names
    the sizes; never a crash or a system-wide stall. Pinned in Task 5 (planner) and Task 8 (an engine test with a
    forced tiny budget).
 5. **Prefill at any `pf_cols` (64, 130, 1000, 2048) and prefill-then-forward:** bitwise-identical prefill logits
@@ -155,10 +155,10 @@ binding source for every tensor, type, shape and formula below; cite its section
 ### Task 2: Tokenizer `qwen4` and the Qwen4 chat template
 
 **Files:**
-- Modify: `crates/torsion-tokenizer/src/pretok.rs`, the BPE module, `crates/torsion-tokenizer/src/template.rs`,
-  `crates/torsion-runtime/src/prefix.rs` (`snap_points`: a `<|im_start|>tool` boundary)
-- Test: `crates/torsion-tokenizer/tests/` (a new GPU-free test reading the Q4_K_M header when
-  `TORSION_QWEN4_GGUF` is set, skipped otherwise)
+- Modify: `crates/hyperburn-tokenizer/src/pretok.rs`, the BPE module, `crates/hyperburn-tokenizer/src/template.rs`,
+  `crates/hyperburn-runtime/src/prefix.rs` (`snap_points`: a `<|im_start|>tool` boundary)
+- Test: `crates/hyperburn-tokenizer/tests/` (a new GPU-free test reading the Q4_K_M header when
+  `HYPERBURN_QWEN4_GGUF` is set, skipped otherwise)
 
 **Interfaces:**
 - Produces:
@@ -213,22 +213,22 @@ binding source for every tensor, type, shape and formula below; cite its section
 ### Task 4: Engine ABI v3: placement, host I/O, expert stats, greedy-only engines
 
 **Files:**
-- Modify: `native/include/torsion/engine.h`, `native/core/toy_engine.cpp`, `native/engines/qwen35/qwen35_cuda.cu`
-  (signature only), `crates/torsion-sys/src/{engine.rs,plugin.rs,lib.rs}`, `crates/torsion-runtime/src/generate.rs`
-- Test: `crates/torsion-sys/tests/` (toy engine), `crates/torsion-runtime/tests/`
+- Modify: `native/include/hyperburn/engine.h`, `native/core/toy_engine.cpp`, `native/engines/qwen35/qwen35_cuda.cu`
+  (signature only), `crates/hyperburn-sys/src/{engine.rs,plugin.rs,lib.rs}`, `crates/hyperburn-runtime/src/generate.rs`
+- Test: `crates/hyperburn-sys/tests/` (toy engine), `crates/hyperburn-runtime/tests/`
 
 **Interfaces:**
-- Produces, in `engine.h` (`TORSION_ABI_VERSION 3u`):
+- Produces, in `engine.h` (`HYPERBURN_ABI_VERSION 3u`):
 
 ```c
 typedef struct {
     void *ctx;
     /* Synchronous read of len bytes at offset of file `file` (0 = the first shard, 1 = the second, ...) into
      * dst. Thread-safe; the engine may call it from any thread. */
-    torsion_status (*read_at)(void *ctx, int32_t file, uint64_t offset, uint64_t len, void *dst);
-} torsion_host_io;
+    hyperburn_status (*read_at)(void *ctx, int32_t file, uint64_t offset, uint64_t len, void *dst);
+} hyperburn_host_io;
 
-enum { TORSION_TIER_VRAM = 0, TORSION_TIER_RAM = 1, TORSION_TIER_FILE = 2 };
+enum { HYPERBURN_TIER_VRAM = 0, HYPERBURN_TIER_RAM = 1, HYPERBURN_TIER_FILE = 2 };
 
 typedef struct {
     uint64_t vram_expert_bytes;   /* VRAM for the expert slot cache; 0 = engine without experts */
@@ -237,23 +237,23 @@ typedef struct {
     int32_t n_moe_layers, n_experts;
     const char *const *files;     /* UTF-8 paths of every shard, files[0] = the gguf passed to create */
     int32_t n_files;
-} torsion_placement;
+} hyperburn_placement;
 
 typedef struct {
     uint64_t hits[3], bytes_in[3]; /* by tier the expert was found in */
     double stall_ms;               /* time waiting for RAM->VRAM copies and file reads */
     int32_t n_layers;              /* per-layer arrays below are filled when non-NULL */
     uint64_t *layer_hits;          /* [n_layers * 3] */
-} torsion_expert_stats;
+} hyperburn_expert_stats;
 ```
 
   - `vram_bytes(gguf, max_seq, tunables, placement, out)`: the VRAM the engine needs besides
     `vram_expert_bytes`.
   - `create(gguf, max_seq, tunables, placement, io, out, info)`. NULL `placement` / `io` keeps qwen35's behaviour.
-  - A new `expert_stats(engine, torsion_expert_stats *)`, which returns `TORSION_ERR_UNSUPPORTED` for engines
+  - A new `expert_stats(engine, hyperburn_expert_stats *)`, which returns `HYPERBURN_ERR_UNSUPPORTED` for engines
     without experts.
 - Produces, in Rust:
-  - `torsion_sys::Placement`, `torsion_sys::HostIo` (a trait object wrapping `torsion_stream::DirectFile` per
+  - `hyperburn_sys::Placement`, `hyperburn_sys::HostIo` (a trait object wrapping `hyperburn_stream::DirectFile` per
     shard), and `Engine::expert_stats()`;
   - `generate.rs` runs plain greedy (forward per token) when `info.has_mtp == 0`;
   - prefix caching is skipped when `n_snapshot_slots == 0`.
@@ -265,20 +265,20 @@ typedef struct {
 - [ ] **Step 2: Implement; then run the qwen35 GPU suites** (bits unchanged) and the server GPU test.
 - [ ] **Step 3: Commit** `feat(abi): engine ABI v3 with placement, host reads and expert stats`.
 
-### Task 5: `torsion-plan`: the placement planner
+### Task 5: `hyperburn-plan`: the placement planner
 
 **Files:**
-- Create: `crates/torsion-plan/` (`src/lib.rs`, `tests/plan.rs`); add it to the workspace
-- Modify: `crates/torsion-cli` (`serve`, `bench`: build a placement for MoE models; `--ram-budget`)
+- Create: `crates/hyperburn-plan/` (`src/lib.rs`, `tests/plan.rs`); add it to the workspace
+- Modify: `crates/hyperburn-cli` (`serve`, `bench`: build a placement for MoE models; `--ram-budget`)
 
 **Interfaces:**
 - Produces:
   - `pub struct ModelLayout { dense_vram_bytes: u64, n_moe_layers: u32, n_experts: u32, expert_bytes: Vec<u64> /*
     per layer */, table_bytes: u64, kv_bytes_per_token: u64 }`, built by
-    `ModelLayout::from_gguf(&torsion_gguf::GgufModel)`. For qwen4exp the trunk's 40 MoE layers are planned; layer
+    `ModelLayout::from_gguf(&hyperburn_gguf::GgufModel)`. For qwen4exp the trunk's 40 MoE layers are planned; layer
     40 (MTP) is not loaded in M3.
   - `pub struct PlanRequest { ctx: u32, ram_budget: Option<u64>, vram_reserve: u64 }`.
-  - `pub fn plan(hw: &torsion_hw::HwProfile, layout: &ModelLayout, engine_vram: u64, req: &PlanRequest) ->
+  - `pub fn plan(hw: &hyperburn_hw::HwProfile, layout: &ModelLayout, engine_vram: u64, req: &PlanRequest) ->
     Result<Plan, PlanError>`.
   - `Plan { vram_expert_bytes, ram_expert_bytes, expert_tier: Vec<u8>, ctx: u32, notes: Vec<String> }`.
 - Rules (spec §6.4 1-4 and 6, ruling M3-R5):
@@ -306,7 +306,7 @@ typedef struct {
   - `native/engines/qwen4exp/qwen4exp_cuda.cu` (register it in the plugin's engine list and CMake);
   - `native/core/ref/qwen4exp_ref.{h,cpp}`: a scalar reference of each op, facts §3, in f32;
   - `native/tools/qwen4exp_check/check_ops.cu`: GPU vs reference on random data.
-- Test: `crates/torsion-sys/tests/qwen4exp_gpu.rs` (env `TORSION_QWEN4_GGUF` = shard 1)
+- Test: `crates/hyperburn-sys/tests/qwen4exp_gpu.rs` (env `HYPERBURN_QWEN4_GGUF` = shard 1)
 
 **Interfaces:**
 - Produces:
@@ -338,7 +338,7 @@ typedef struct {
 - Modify: `native/engines/qwen4exp/qwen4exp_cuda.cu`, `native/core/ref/qwen4exp_ref.{h,cpp}`,
   `native/tools/qwen4exp_check/check_ops.cu`
 - Create: `bench/ple_hash_ref.py`, an independent Python port of facts §3.6's row hash
-- Test: `crates/torsion-sys/tests/qwen4exp_gpu.rs`
+- Test: `crates/hyperburn-sys/tests/qwen4exp_gpu.rs`
 
 **Interfaces:**
 - Produces:
@@ -361,7 +361,7 @@ typedef struct {
 **Files:**
 - Modify: `native/engines/qwen4exp/qwen4exp_cuda.cu` (MoE, slot cache, RAM tier, copy stream, stats),
   `native/core/ref/qwen4exp_ref.*`, `native/tools/qwen4exp_check/check_ops.cu`
-- Test: `crates/torsion-sys/tests/qwen4exp_gpu.rs`
+- Test: `crates/hyperburn-sys/tests/qwen4exp_gpu.rs`
 
 **Interfaces:**
 - Produces:
@@ -393,7 +393,7 @@ typedef struct {
 **Files:**
 - Modify: `native/engines/qwen4exp/qwen4exp_cuda.cu`, `native/core/ref/qwen4exp_ref.*`,
   `native/tools/qwen4exp_check/check_ops.cu`
-- Test: `crates/torsion-sys/tests/qwen4exp_gpu.rs`
+- Test: `crates/hyperburn-sys/tests/qwen4exp_gpu.rs`
 
 **Interfaces:**
 - Produces, per attention layer (facts §3.8):
@@ -417,13 +417,13 @@ typedef struct {
 
 **Files:**
 - Modify:
-  - `crates/torsion-cli` (`serve` / `bench` run qwen4exp with a placement);
-  - `crates/torsion-catalog/catalog.toml` (`kv_bytes_per_token_fp16` corrected per facts §4; engine `qwen4exp`
+  - `crates/hyperburn-cli` (`serve` / `bench` run qwen4exp with a placement);
+  - `crates/hyperburn-catalog/catalog.toml` (`kv_bytes_per_token_fp16` corrected per facts §4; engine `qwen4exp`
     validated for Q4_K_M);
-  - `bench/llama_match.py` (split GGUF, `--reference`), `bench/data/qwen4_35b_reference.json` (Torsion's own
+  - `bench/llama_match.py` (split GGUF, `--reference`), `bench/data/qwen4_35b_reference.json` (Hyperburn's own
     `logits_sha256` / `prefill_logits_sha256` per task), `docs/perf/2026-12-18-qwen4exp.md`, CONTRIBUTING.md,
     README.md (qwen4exp status).
-- Test: `crates/torsion-sys/tests/qwen4exp_gpu.rs`
+- Test: `crates/hyperburn-sys/tests/qwen4exp_gpu.rs`
 
 - [ ] **Step 1: Write the failing tests.**
   - `qwen4exp_matches_llama_on_all_prompts`: 64 greedy tokens on each of the six prompts equal the reference.
@@ -431,7 +431,7 @@ typedef struct {
     argmax and within 1e-3 on the last logits (ruling PF1).
   - `qwen4exp_prefill_is_bit_identical_across_tunables`: `pf_cols` 64 / 130 / 1000 / 2048 and every `gemv_cols`.
   - `qwen4exp_logits_match_reference`: the frozen shas.
-- [ ] **Step 2: Run `bench/llama_match.py` against `torsion serve`: 6/6.**
+- [ ] **Step 2: Run `bench/llama_match.py` against `hyperburn serve`: 6/6.**
 - [ ] **Step 3: Measure and log** (`docs/perf/2026-12-18-qwen4exp.md`), for Q4_K_M at `--ctx 32768`:
   - decode tok/s per prompt (greedy);
   - prompt tok/s;

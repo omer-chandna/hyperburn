@@ -1,10 +1,10 @@
-# Torsion: design
+# Hyperburn: design
 
 Status: approved by the author · 2026-12-13
 
 ## 1. Intent
 
-Torsion is an open source inference engine for running large language models on the hardware people already own.
+Hyperburn is an open source inference engine for running large language models on the hardware people already own.
 You download one binary, it measures your machine, recommends models that will run well on it (Q6 by default,
 with adjustable filters), downloads them, tunes its engines to your exact hardware when asked to, and serves an
 OpenAI-compatible API that coding agents (OpenCode, Continue, Aider, ...) can use.
@@ -25,7 +25,7 @@ the model or datacenter GPUs.
 2. **Hardware-aware recommendations**: detect GPU, VRAM, PCIe link, CPU features, RAM and disk read speed; list
    models and quants with fit class, estimated speed and usable context; default filter Q6_K; all filters adjustable
    and persisted.
-3. **Engines as plugins, tuned per machine**: an engine implements one model family on one backend; `torsion tune`
+3. **Engines as plugins, tuned per machine**: an engine implements one model family on one backend; `hyperburn tune`
    sweeps those of its declared tunables that do not change the arithmetic, and keeps the fastest configuration whose
    output is bit-identical to the reference. Never on load (6.10).
 4. **Tiered weight placement** across VRAM, RAM and SSD, with expert caching for mixture-of-experts (MoE) models.
@@ -44,7 +44,7 @@ Measured on the author's machine (RTX 4060 8 GB — running at PCIe 3.0 x4 on th
 
 - **Qwen4 35B-A3B at Q4_K_M: ≥ 75 tok/s** decode on the coding decode benchmark (the six prompts of
   qwen-coder-kernel's `benchmarks/decode_bench.py`, 256 tokens each) with speculative decoding, output
-  token-identical to Torsion's own greedy decode. Measured as the geometric mean over the six prompts (the
+  token-identical to Hyperburn's own greedy decode. Measured as the geometric mean over the six prompts (the
   aggregate qwen-coder-kernel's draft-policy work used), per-prompt numbers reported, at `--ctx 32768` with the fp16
   KV cache, using the chat template's default mode (thinking on or off as the template defaults; if the template
   has a toggle, both are reported and the default-mode number is the gate). Model file: Unsloth `UD-Q4_K_M` (6.11).
@@ -55,7 +55,7 @@ Measured on the author's machine (RTX 4060 8 GB — running at PCIe 3.0 x4 on th
   the water"): decode tok/s on the coding benchmark and agent-turn latency both beat llama.cpp's best configuration
   (sweeps of `--n-cpu-moe N` / `-ot` expert offload, with its own MTP / speculative decoding enabled where
   supported) and Magnitude (if it runs this model on Windows or Linux with NVIDIA).
-  *Measured (2026-12-28):* **MET** — Torsion `64.2 tok/s` vs `llama.cpp b13259` best `37.7 tok/s` (`--n-cpu-moe 36
+  *Measured (2026-12-28):* **MET** — Hyperburn `64.2 tok/s` vs `llama.cpp b13259` best `37.7 tok/s` (`--n-cpu-moe 36
   --spec-type draft-mtp`, **`+70.3%` / `1.70×`**); `UD-Q6_K` `52.3` vs `34.9 tok/s` (**`+49.9%` / `1.50×`**);
   prompts `4.6–7.4×` faster across 150 / 750 / 6,144 tokens; Magnitude does not run Qwen4 (`qwen4exp`) on
   Windows/NVIDIA.
@@ -87,9 +87,9 @@ Measured on the author's machine (RTX 4060 8 GB — running at PCIe 3.0 x4 on th
   spread (`0.3778 <= 0.3886`) **MET**; 256K decode rose `+38.9%` (`32.96 -> 45.8 tok/s`, faster than M6's 32K
   `44.6 tok/s`, though `-22.2%` vs the new 32K `58.9 tok/s` because 32K holds `3,596 MiB` vs `944 MiB` of VRAM
   experts).
-- OpenCode completes a multi-step agent task against `torsion serve` with tool calls.
+- OpenCode completes a multi-step agent task against `hyperburn serve` with tool calls.
   *M6 status:* **PARTIAL** — streaming OpenAI 4-turn tool-call loop (`read_file` × 2, `write_file`, `run_tests`,
-  prefix reuse `0→588`, `opencode` usage attribution) passed against `torsion serve` on `UD-Q4_K_M`; headless
+  prefix reuse `0→588`, `opencode` usage attribution) passed against `hyperburn serve` on `UD-Q4_K_M`; headless
   `opencode run --standalone` v2.3.2 hung in its own Windows `serve --stdio` startup, leaving the interactive
   OpenCode live gate (C1) manual.
 
@@ -102,7 +102,7 @@ Measured M6 breakdown (`UD-Q4_K_M`, 2026-12-28, `docs/perf/2026-12-26-m6.md`): p
 ~43.9 tok/s (22.8 ms/token on the coding prompts; ~20.8 ms/token on warm 1-column passes, ~16.7 ms GPU net +
 CPU/handoff overlap), and speculative decoding (MTP + prompt lookup, ~2.0 drafts/round, 63% acceptance on coding)
 reaches **57.4 tok/s** geomean in default thinking-on mode (76.5 tok/s with thinking off), beating
-`llama.cpp b13259`'s best (`37.7 tok/s` with `--spec-type draft-mtp`) by `+52.3%`. On `UD-Q6_K`, Torsion reaches
+`llama.cpp b13259`'s best (`37.7 tok/s` with `--spec-type draft-mtp`) by `+52.3%`. On `UD-Q6_K`, Hyperburn reaches
 **50.3 tok/s** vs `llama.cpp b13259`'s `34.9 tok/s` (`+44.1%`).
 
 ### Non-goals (v1)
@@ -163,29 +163,29 @@ verify and prefill).
 
 Alternatives were "autotune a fixed set of kernels" (A) and "generate a specialized engine per GPU via runtime
 compilation" (B). Chosen: engines are hand-written plugins per (model family, backend), each declaring tunables
-that Torsion autotunes per machine. Runtime-generated engines may later become one kind of engine.
+that Hyperburn autotunes per machine. Runtime-generated engines may later become one kind of engine.
 
 ## 5. What the user sees
 
 ```
-torsion hw                         # what Torsion detected
-torsion recommend                  # default: --quant q6_k
-torsion recommend --min-quant q4_k_m --fit gpu+ram --min-speed 40 --family qwen4
-torsion pull qwen4-35b-a3b:q6_k    # download (resumable) + verify hash
-torsion models                     # downloaded + discovered local GGUFs
-torsion tune qwen4-35b-a3b:q6_k    # measure the fastest settings, --quick or --force to redo
-torsion serve [--port 8090] [--ctx 262144] [--kv k8v4|kv8|fp16]
-torsion bench <model> [--suite coding]
+hyperburn hw                         # what Hyperburn detected
+hyperburn recommend                  # default: --quant q6_k
+hyperburn recommend --min-quant q4_k_m --fit gpu+ram --min-speed 40 --family qwen4
+hyperburn pull qwen4-35b-a3b:q6_k    # download (resumable) + verify hash
+hyperburn models                     # downloaded + discovered local GGUFs
+hyperburn tune qwen4-35b-a3b:q6_k    # measure the fastest settings, --quick or --force to redo
+hyperburn serve [--port 8090] [--ctx 262144] [--kv k8v4|kv8|fp16]
+hyperburn bench <model> [--suite coding]
 ```
 
-`torsion recommend` output, one row per (model, quant):
+`hyperburn recommend` output, one row per (model, quant):
 
 ```
 MODEL              QUANT   SIZE    FIT            EST. SPEED   CONTEXT   ENGINE
 qwen4-35b-a3b      Q6_K    51.0G   gpu+ram+ssd    ~45 tok/s*   128K      qwen4exp/cuda
 qwen4-35b-a3b      Q4_K_M  35.2G   gpu+ram+ssd    ~55 tok/s*   128K      qwen4exp/cuda
 qwen3.8-9b         Q4_K_M   5.8G   gpu            ...
-* estimate; replaced by measured numbers after `torsion tune`
+* estimate; replaced by measured numbers after `hyperburn tune`
 ```
 
 (Qwen4 sizes include the 21.8 GB / 11.5 GB n-gram table, which is read a few rows per token and lives on SSD; see
@@ -195,24 +195,24 @@ Fit classes: `gpu` (all weights in VRAM, except embedding-style tables that are 
 embedding, n-gram / per-layer embedding tables), `gpu+ram`, `gpu+ram+ssd`, `doesn't fit` (hidden unless
 `--fit any`).
 Filters: `--quant`, `--min-quant`, `--max-quant`, `--fit`, `--min-speed`, `--family`, `--license`, `--min-ctx`.
-Defaults live in `~/.torsion/config.toml` (`%APPDATA%\torsion\config.toml` on Windows) and are editable with
-`torsion config set recommend.quant q5_k_m`.
+Defaults live in `~/.hyperburn/config.toml` (`%APPDATA%\hyperburn\config.toml` on Windows) and are editable with
+`hyperburn config set recommend.quant q5_k_m`.
 
-The catalog (models Torsion has an engine for, with HF repo, file names, sizes and hashes) is a TOML file in the
+The catalog (models Hyperburn has an engine for, with HF repo, file names, sizes and hashes) is a TOML file in the
 repo, embedded in the binary and refreshable from the repo's `main` branch. Any local GGUF whose architecture has an
 engine is also listed.
 
 ## 6. Architecture
 
 ```
-┌──────────────────────────── torsion (Rust binary) ─────────────────────────────┐
+┌──────────────────────────── hyperburn (Rust binary) ─────────────────────────────┐
 │ cli ─ hw ─ catalog/recommend ─ fetch ─ gguf ─ tokenizer/template ─ server     │
 │                 │                                     │                         │
 │              planner ──── tune ──── runtime (generation loop, spec decoding,    │
 │                 │                    draft policy, prefix-cache index)          │
 │              stream (SSD→RAM, lookahead)                                        │
 └─────────────────┬──────────────────────────────────────────────────────────────┘
-                  │ C ABI (include/torsion/engine.h)
+                  │ C ABI (include/hyperburn/engine.h)
 ┌─────────────────┴──────────────────────────────────────────────────────────────┐
 │ native (C++): engine registry · cpu_ref backend · cuda backend · (metal later) │
 │ engines: qwen35/cuda, qwen4exp/cuda, qwen4exp/cpu (hybrid expert kernels)       │
@@ -224,20 +224,20 @@ engine is also listed.
 ```
 Cargo.toml                 # workspace
 crates/
-  torsion-cli/             # binary: argument parsing, commands
-  torsion-hw/              # hardware detection + micro-benchmarks
-  torsion-gguf/            # GGUF parsing (metadata, tensor table), mmap
-  torsion-catalog/         # catalog.toml, recommendation + speed estimator
-  torsion-fetch/           # HF downloads, local GGUF discovery (Ollama, LM Studio, llama.cpp, HF cache)
-  torsion-tokenizer/       # BPE from GGUF metadata, chat templates (minijinja), tool-call parsing
-  torsion-plan/            # placement planner
-  torsion-stream/          # direct-I/O SSD reader, RAM tier, prefetch queue
-  torsion-runtime/         # generation loop, speculative decoding, prefix cache index, sampling
-  torsion-tune/            # autotuner + tuning cache
-  torsion-server/          # OpenAI-compatible HTTP server (axum), streaming, tool calls
-  torsion-sys/             # FFI bindings to the native library, build.rs drives CMake
+  hyperburn-cli/             # binary: argument parsing, commands
+  hyperburn-hw/              # hardware detection + micro-benchmarks
+  hyperburn-gguf/            # GGUF parsing (metadata, tensor table), mmap
+  hyperburn-catalog/         # catalog.toml, recommendation + speed estimator
+  hyperburn-fetch/           # HF downloads, local GGUF discovery (Ollama, LM Studio, llama.cpp, HF cache)
+  hyperburn-tokenizer/       # BPE from GGUF metadata, chat templates (minijinja), tool-call parsing
+  hyperburn-plan/            # placement planner
+  hyperburn-stream/          # direct-I/O SSD reader, RAM tier, prefetch queue
+  hyperburn-runtime/         # generation loop, speculative decoding, prefix cache index, sampling
+  hyperburn-tune/            # autotuner + tuning cache
+  hyperburn-server/          # OpenAI-compatible HTTP server (axum), streaming, tool calls
+  hyperburn-sys/             # FFI bindings to the native library, build.rs drives CMake
 native/
-  include/torsion/engine.h # the engine C ABI
+  include/hyperburn/engine.h # the engine C ABI
   core/                    # registry, CPU reference ops (scalar, used for parity)
   cuda/                    # shared CUDA kernels (dp4a GEMV, int8 MMQ, attention, delta rule, ...)
   cpu/                     # AVX2 / AVX-512 kernels (expert FFN first)
@@ -268,18 +268,18 @@ Instance operations (all synchronous from the host's point of view, stream-order
 - `commit(n_accepted)`: replay-commit rollback of recurrent state and KV after verification.
 - `snapshot(slot)` / `restore(slot)` / `drop(slot)`: prefix-cache snapshots (recurrent state + KV length),
   including snapshots at arbitrary columns inside a prefill chunk.
-- `expert_hooks`: the engine calls back into Torsion's expert manager at each MoE layer with the routed expert ids
+- `expert_hooks`: the engine calls back into Hyperburn's expert manager at each MoE layer with the routed expert ids
   for the current columns, and exposes the per-layer router weights + hidden state so the lookahead predictor can
   run (see 6.5). The hybrid CPU path is implemented through these hooks.
 - `profile()`: per-kernel-group timings, as in qwen-coder-kernel.
 
 **My call:** the generation loop, draft policy (v2: acceptance by n-gram match length, optimized lookup length,
-agreement gate), prompt lookup and prefix-cache index move from C++ into Rust (`torsion-runtime`) so they are shared
+agreement gate), prompt lookup and prefix-cache index move from C++ into Rust (`hyperburn-runtime`) so they are shared
 by every engine and testable on CPU. A speculative round is ~20-40 ms, so per-round FFI cost is negligible. The
 kernels behind verify (wide verify, split attention) stay in the engine. Logits hashes before and after the move
 must match.
 
-### 6.3 Hardware detection (`torsion-hw`)
+### 6.3 Hardware detection (`hyperburn-hw`)
 
 - NVIDIA: driver API (`cuDeviceGetAttribute`) + NVML (via dynamic loading, so no toolkit needed): name, compute
   capability, VRAM total/free, SM count, memory bus width/clock, PCIe gen/width.
@@ -287,10 +287,10 @@ must match.
 - RAM: total and currently available.
 - Disk: for the model directory's drive, a 2-second direct-I/O read benchmark (sequential 4 MiB and random 2.5 MiB
   reads) — cached per drive.
-- Micro-benchmarks (cached, `torsion hw --measure` to refresh): GPU memory bandwidth, host→device copy bandwidth
+- Micro-benchmarks (cached, `hyperburn hw --measure` to refresh): GPU memory bandwidth, host→device copy bandwidth
   (pinned), CPU memory bandwidth.
 
-### 6.4 Placement planner (`torsion-plan`)
+### 6.4 Placement planner (`hyperburn-plan`)
 
 Inputs: hardware profile, model tensor table, engine memory requirements, requested context and KV mode, expert
 usage profile (if one exists), tunables. Output: a placement map — for every tensor (and every expert slice) a tier
@@ -315,7 +315,7 @@ Rules:
    on 2026-12-14); Q6's 26.1 GB always leaves several GB on SSD.
    Risk for the builder to measure early: very large pinned allocations on Windows (WDDM); fall back to a pinned
    staging ring + pageable RAM tier if pinning 20 GB fails or slows the system.
-5. Usage profile: recorded by `torsion tune` on its calibration prompts (code and prose, none of them from the
+5. Usage profile: recorded by `hyperburn tune` on its calibration prompts (code and prose, none of them from the
    benchmark's suite), as the number of passes that used each expert. It orders the RAM tier and nothing else.
 6. If nothing fits even with SSD streaming (e.g. VRAM cannot hold non-expert weights + minimum context), the fit
    class is `doesn't fit` and `recommend` hides it.
@@ -331,7 +331,7 @@ only with `--allow-untested` (my call).
 Context: like Magnitude, if the requested context does not fit, use the largest power-of-two context that does,
 never below 32K, and say so.
 
-### 6.5 SSD streaming and 2-layer lookahead (`torsion-stream`)
+### 6.5 SSD streaming and 2-layer lookahead (`hyperburn-stream`)
 
 **Reading.** Read-only direct I/O on the GGUF in place: `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`
 (Windows; IoRing where available), `O_DIRECT` + io_uring (Linux), `pread` thread pool fallback. GGUF stores each
@@ -373,7 +373,7 @@ size is a tunable allowed to be much larger than decode's (e.g. 2-4K tokens) so 
 compute of RAM-resident experts during prefill is a tunable too.
 
 **Instrumentation** (always on, cheap): per-layer hit rate by tier, bytes moved per tier, stall time, CPU expert
-time. Exposed via `torsion bench` and `GET /torsion/stats`.
+time. Exposed via `hyperburn bench` and `GET /hyperburn/stats`.
 
 ### 6.6 Hybrid CPU expert compute
 
@@ -390,7 +390,7 @@ time. Exposed via `torsion bench` and `GET /torsion/stats`.
   VRAM-resident ones; results are copied back and combined on the GPU in a fixed order. Busy-wait on events with a
   short spin budget to keep handoff latency to tens of µs.
 
-### 6.7 Generation runtime (`torsion-runtime`)
+### 6.7 Generation runtime (`hyperburn-runtime`)
 
 Ported from qwen-coder-kernel: MTP and prompt-lookup drafting with draft policy v2, verify up to 12 columns, replay
 commit, prefix cache with snapshots at chat-message boundaries (including inside a chunk), compressed KV cache
@@ -414,7 +414,7 @@ faster.
 ### 6.8 KV cache and context window
 
 Qwen4 keeps a KV cache in 11 of 41 layers (10 full-attention layers + the MTP layer); the 30 DeltaNet layers have
-fixed-size recurrent state. Confirmed exact layout (`qwen4exp_kv.cuh`, `catalog.toml`, `torsion-plan`):
+fixed-size recurrent state. Confirmed exact layout (`qwen4exp_kv.cuh`, `catalog.toml`, `hyperburn-plan`):
 **23,232 bytes/token** in `fp16` (2 KV heads × 256 dims × K and V × 11 layers = 22,528 B/tok, plus 704 B/tok of
 pooled fp16 sparse-indexer keys over 4-token blocks across all 11 attention+MTP layers = 64 B/tok/layer; raw
 unpooled indexer keys live in a fixed 32-entry ring buffer rather than growing with `max_seq`).
@@ -461,15 +461,15 @@ spec vs 32K), whereas `--kv kv8` fits all 256K KV inside the 8 GB VRAM (`44.2` v
 **Ruled out:** lossy KV eviction (StreamingLLM, H2O, SnapKV): it changes output, and the indexer gives the memory
 savings without discarding anything.
 
-### 6.9 Server (`torsion-server`)
+### 6.9 Server (`hyperburn-server`)
 
 OpenAI chat completions (streaming and not), tool calls (Qwen `<tool_call>` XML → OpenAI `tool_calls`), `/v1/models`,
 chat template rendered from the GGUF with minijinja. Default port 8090 (OpenCode auto-discovers :8000 as vLLM with
 tools off). Loads a model on first request, unloads after 1 h idle. Bound to 127.0.0.1 unless `--host` is given.
 
-### 6.10 Autotuner (`torsion-tune`)
+### 6.10 Autotuner (`hyperburn-tune`)
 
-Only on `torsion tune`: `serve` and `bench` load a stored result, and without one they use the defaults and print how to
+Only on `hyperburn tune`: `serve` and `bench` load a stored result, and without one they use the defaults and print how to
 tune. A first request that takes three minutes would look like a hang.
 
 1. Record the reference: greedy tokens and the logits of every step on the calibration prompts with the default
@@ -489,7 +489,7 @@ tune. A first request that takes three minutes would look like a hang.
 6. Store the settings that differ from the defaults, the profile and the speed in `tune/<sha256 of the key>.json` in
    the data directory, by a rename and only at the end; `recommend` shows, filters and sorts by the speed in place of
    its estimate. The key: a fingerprint of the model files (sizes, tensor list, 64 sampled blocks of each), the engine
-   with its tunables and their defaults, GPU, driver, CPU, RAM size and Torsion version. Not the context, the free
+   with its tunables and their defaults, GPU, driver, CPU, RAM size and Hyperburn version. Not the context, the free
    memory or the drive the files are on: no result can make the output wrong, only the choice may be out of date, and
    `--force` measures again. A file that is damaged or does not fit the engine or model is ignored with a warning.
 
@@ -539,7 +539,7 @@ New relative to qwen35, each needing a reference implementation + parity tests:
 
 References: the Hugging Face `transformers` implementation, and llama.cpp's `qwen4exp` support. A llama.cpp
 checkout with `qwen4exp` exists at `kernel-sanders/third_party/llama.cpp` (commit `5d4c8ee`); the first task of the
-milestone checks that it loads this exact file and otherwise pins the newest llama.cpp release that does. Torsion's
+milestone checks that it loads this exact file and otherwise pins the newest llama.cpp release that does. Hyperburn's
 catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` as an alternative source.
 
 ## 7. Testing
@@ -557,7 +557,7 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
   same precision mode.
 - **Streaming tests** (CI, CPU-only): planner decisions on synthetic hardware profiles; direct-I/O reader against
   buffered reads; prefetcher on recorded routing traces (hit-rate regression on a frozen trace).
-- **Benchmarks**: `torsion bench` suites (coding decode, agent-session replay, long context), interleaved A/B
+- **Benchmarks**: `hyperburn bench` suites (coding decode, agent-session replay, long context), interleaved A/B
   script, frozen inputs under `bench/data`. Results logged in `docs/perf/` in the qwen-coder-kernel log style.
 - Each new test is shown to fail on a deliberately broken build before it is trusted.
 
@@ -578,8 +578,8 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
 | # | Milestone | Done when |
 |---|---|---|
 | M0 | Scaffolding | Cargo workspace, CMake native lib built from `build.rs`, CI green on 3 OSes, license, CONTRIBUTING |
-| M1 | Hardware + catalog | `torsion hw`, `recommend` (with estimator), `pull`, local GGUF discovery, GGUF parser + tests |
-| M2 | Engine ABI + `qwen35/cuda` + server | port lands; numbers within 3% of qwen-coder-kernel; OpenCode works against `torsion serve` |
+| M1 | Hardware + catalog | `hyperburn hw`, `recommend` (with estimator), `pull`, local GGUF discovery, GGUF parser + tests |
+| M2 | Engine ABI + `qwen35/cuda` + server | port lands; numbers within 3% of qwen-coder-kernel; OpenCode works against `hyperburn serve` |
 | M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | logits within llama.cpp's own spread on the 6 prompts (§2); GPU-only expert streaming from pinned RAM |
 | M4 | SSD tier + 2-layer lookahead (built after M5) | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated. Done 2026-12-26: `docs/perf/2026-12-25-hybrid-experts.md` |
 | M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location. Done 2026-12-26: same document |

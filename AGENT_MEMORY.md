@@ -10,7 +10,7 @@
 ## 1. Repository Conventions & Checks
 
 - **Specs:**
-  - Main engine design: `docs/specs/2026-12-12-torsion-design.md`
+  - Main engine design: `docs/specs/2026-12-12-hyperburn-design.md`
   - Agent connect design: `docs/specs/2026-12-16-agent-connect-design.md`
   - Qwen4Exp model facts: `docs/specs/2026-12-18-qwen4exp-facts.md`
 - **Workflow (`CONTRIBUTING.md`):**
@@ -27,22 +27,21 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-29, `perf/v1-targets` merged + Hyperburn rename on `feat/rename-hyperburn`)
+## 2. Current Status Snapshot (2026-12-29, Hyperburn rename merged + docs updated)
 
-- **State:** M6 (PR #15, `b292970`) and `perf/v1-targets` (PR #16, `86d1526`) are both merged into `main`. The full
-  clean rename from Torsion to **Hyperburn** is implemented on `feat/rename-hyperburn` (binary `hyperburn`, crates
-  `hyperburn-*`, native `hyperburn_native` / `hyperburn_cuda`, C ABI `hyperburn_*` / `HYPERBURN_*`, config/data
-  `~/.hyperburn` / `%APPDATA%\hyperburn` / `%LOCALAPPDATA%\hyperburn`, `HYPERBURN_*` env vars, `hyperburn-coder`,
-  `X-Hyperburn-Agent`, `owned_by: "hyperburn"`, workflows, bench scripts, and docs — with automatic fallback reading
-  legacy `~/.torsion` / `%APPDATA%\torsion` / `%LOCALAPPDATA%\torsion`, `TORSION_*` env vars, legacy `torsion/models`
-  discovery, and `X-Torsion-Agent`).
-- **CI hygiene:** `.github/workflows/ci.yml` now scopes `push` to `main` plus `pull_request` with `concurrency`
-  (`cancel-in-progress: true`) to avoid duplicate `macos-latest` arm64 runner contention on PR updates.
+- **State:** M6 (PR #15, `b292970`), `perf/v1-targets` (PR #16, `86d1526`), and the full Hyperburn rename (PR #17,
+  `ed21735`) are all merged into `main`. Release dry-run `52602956471` passed 3/3 on `main` (Linux x64 `.tar.gz`,
+  Windows x64 `.zip`, `SHA256SUMS.txt` with `hyperburn` / `hyperburn_cuda` and bundled cuBLAS). Automatic legacy
+  fallbacks remain active for `~/.torsion` / `%APPDATA%\torsion` / `%LOCALAPPDATA%\torsion`, `TORSION_*` env vars,
+  legacy `torsion/models` discovery, and `X-Torsion-Agent`.
+- **CI hygiene:** `.github/workflows/ci.yml` scopes `push` to `main` plus `pull_request` with `concurrency`
+  (`cancel-in-progress: true`) and marks `macos-latest` `continue-on-error` so GitHub arm64 runner capacity outages
+  do not block PR checks.
 - **Before M6:** M5 and M4 were merged into `main` (PR #14, 2026-12-26); results in `docs/perf/2026-12-25-hybrid-experts.md`.
   The Agent Connect live gates (C1–C4) are still open.
-- **Open PRs:** pending `feat/rename-hyperburn`.
-- **Name:** Hyperburn (formerly Torsion; GitHub repo `omer-chandna/hyperburn`). Historical dated docs under
-  `docs/specs/2026-12-*`, `docs/plans/2026-12-*`, and `docs/perf/2026-12-*` keep their original filenames.
+- **Open PRs:** pending `docs/rename-hyperburn`.
+- **Name:** Hyperburn (formerly Torsion; GitHub repo `omer-chandna/hyperburn`). All code, CLI, C ABI, workflows,
+  `README.md`, `CONTRIBUTING.md`, and `docs/` now use Hyperburn.
 - **Superseded branch on `origin`:** `feat/m3-qwen4exp-engine` (HEAD `15f4b57`), an earlier cloud build of M3's Tasks
   6–9. Do not build on it.
 
@@ -53,10 +52,10 @@
 | Phase | Scope | Status | PR / Branch | Notes |
 | --- | --- | --- | --- | --- |
 | **C0** | Protocol spike (OpenCode + Claude Code) | Done | PR #4 (`main`) | Findings in spec §10. |
-| **C1** | `torsion connect opencode`, backup/undo, `--status`, `torsion-coder` assets | Code Done; Live Gate Open | PR #4 (`main`) | Live checklist in `docs/perf/2026-12-agent-connect-live-checklist.md`. |
-| **C2** | Anthropic Messages front door, SSE streaming, pass-through proxy, `torsion connect claude-code` | Code Done + Deferred Polish Merged; Live Gate Open | PR #5, PR #6 (`main`) | See deferred triage below & live checklist. |
-| **C3** | Usage accounting (`usage.jsonl`, streaming frontier meter, `torsion usage`) | Code Done; Live Gate Open | PR #7 (`main`) | Tasks 1–3 merged; Task 4 live gate on author's machine. |
-| **C4** | OpenAI Codex CLI (`responses.rs`, `/codex/*` pass-through + usage tap, `torsion connect codex`) | Code Done (Tasks 1–4); C4.0 answered by container sim (spec §11) except real-backend items; Live Gate Open | PR #11 (`main`); fixes on `claude/magical-meitner-9t89cp` | Sim proved native `torsion-coder` routing on ChatGPT + API-key login; `codex_coder.json` is now a real (trimmed) capture. |
+| **C1** | `hyperburn connect opencode`, backup/undo, `--status`, `hyperburn-coder` assets | Code Done; Live Gate Open | PR #4 (`main`) | Live checklist in `docs/perf/2026-12-agent-connect-live-checklist.md`. |
+| **C2** | Anthropic Messages front door, SSE streaming, pass-through proxy, `hyperburn connect claude-code` | Code Done + Deferred Polish Merged; Live Gate Open | PR #5, PR #6 (`main`) | See deferred triage below & live checklist. |
+| **C3** | Usage accounting (`usage.jsonl`, streaming frontier meter, `hyperburn usage`) | Code Done; Live Gate Open | PR #7 (`main`) | Tasks 1–3 merged; Task 4 live gate on author's machine. |
+| **C4** | OpenAI Codex CLI (`responses.rs`, `/codex/*` pass-through + usage tap, `hyperburn connect codex`) | Code Done (Tasks 1–4); C4.0 answered by container sim (spec §11) except real-backend items; Live Gate Open | PR #11 (`main`); fixes on `claude/magical-meitner-9t89cp` | Sim proved native `hyperburn-coder` routing on ChatGPT + API-key login; `codex_coder.json` is now a real (trimmed) capture. |
 
 ### C2 Deferred Review Items (from PR #5)
 
@@ -65,7 +64,7 @@
   - Messages routes enforce the 2 MiB limit while reading the body when forwarding is off (no unbounded buffering).
   - `GET /v1/models` upstream merge now has a 5 s timeout (`ServerConfig::models_timeout`) and omits local models on paginated queries (`after_id=` / `before_id=`).
   - Added end-to-end API test posting `tests/fixtures/claude_code_coder.json` through `to_chat`, `check()`, template rendering, and the toy engine.
-  - `torsion connect claude-code` now persists `connect.accept_feature_loss = true` only after `store.connect` succeeds, and prints "restart torsion serve so it starts forwarding" only on a first connect.
+  - `hyperburn connect claude-code` now persists `connect.accept_feature_loss = true` only after `store.connect` succeeds, and prints "restart hyperburn serve so it starts forwarding" only on a first connect.
   - Added optional check for the pre-restart 404 wording to `docs/perf/2026-12-agent-connect-live-checklist.md`.
 - **Intentionally left as-is / low-priority:**
   - Startup-scan routing cache (spec §5.3 forbids disk rescans on frontier misses).
@@ -76,8 +75,8 @@
 
 ### Container Simulation (2026-12-21, spec §11)
 
-Real Claude Code 2.1.354 and Codex CLI 0.179.0 ran through a real `torsion serve` against fake frontier servers and a toy
-local model. Proven: frontier → `torsion-coder` subagent → local model → review, on both clients; header pass-through
+Real Claude Code 2.1.354 and Codex CLI 0.179.0 ran through a real `hyperburn serve` against fake frontier servers and a toy
+local model. Proven: frontier → `hyperburn-coder` subagent → local model → review, on both clients; header pass-through
 (OAuth bearer + `anthropic-beta`; ChatGPT JWT + `ChatGPT-Account-ID`; API key); `disallowedTools: Agent`; usage split
 local/upstream. Not provable offline (still live-gate items): real vendor backends accepting gateway-forwarded
 subscription tokens, Codex spawn payload being plaintext (`encrypted_content`), whether a real Codex model delegates
@@ -96,13 +95,13 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 
 ---
 
-## 4. Track B: Engine Milestones (`docs/specs/2026-12-12-torsion-design.md`)
+## 4. Track B: Engine Milestones (`docs/specs/2026-12-12-hyperburn-design.md`)
 
 | Milestone | Scope | Status | Branch / PR |
 | --- | --- | --- | --- |
 | **M0** | Cargo workspace + CMake native lib + 3-OS CI | Done | PR #1 (`main`) |
 | **M1** | Hardware detection, catalog, recommend, pull, GGUF parser + hardening | Done | PR #1, PR #2 (`main`) |
-| **M2** | Engine ABI, `qwen35/cuda` port, `torsion-server` OpenAI API | Done | PR #2 (`main`) |
+| **M2** | Engine ABI, `qwen35/cuda` port, `hyperburn-server` OpenAI API | Done | PR #2 (`main`) |
 | **M2.5 (on M3 branch)** | Exact prompt-reading speedups for `qwen35` (`docs/plans/2026-12-16-prompt-reading.md`) | Done | PR #13 (`main`) |
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
@@ -114,8 +113,8 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 
 - **Done:** Tasks 1–10, a whole-branch review and its fixes. Results and measurements:
   `docs/perf/2026-12-18-qwen4exp.md`. GPU suites: `qwen4exp_gpu` and `qwen35_gpu` (commands in `CONTRIBUTING.md`).
-- **Gate (changed 2026-12-25, author's decision):** Torsion's logits are no farther from the llama.cpp reference than
-  llama.cpp's two farthest configurations are from each other. Torsion was at 0.370 at M3 and is at 0.366 since M5; the
+- **Gate (changed 2026-12-25, author's decision):** Hyperburn's logits are no farther from the llama.cpp reference than
+  llama.cpp's two farthest configurations are from each other. Hyperburn was at 0.370 at M3 and is at 0.366 since M5; the
   bound is 0.389 (`bench/data/qwen4_35b_logits.json`, test `qwen4exp_logits_are_within_llama_cpp_spread`). The same rule replaces the
   64-token match in the v1.0 criteria, for `qwen4exp` only (spec §2).
 - **What the gate does not show:** the original gate, 64 equal greedy tokens, held on 0 of 6 prompts at M3 (2, 18, 17, 37, 29
@@ -142,7 +141,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 - **Rules that must stay true:** where an expert is computed never changes a bit; the compute stream never waits for the copy
   stream in a hybrid pass; the thread that serves the layers gives up its turn (`Away`) around every driver call; a GPU
   wait gives up after 1 s.
-- **`torsion tune`** stores settings and an expert-use profile per model file and machine. On the author's PC nothing beats
+- **`hyperburn tune`** stores settings and an expert-use profile per model file and machine. On the author's PC nothing beats
   the defaults.
 - **Open points:** the list in the pull request. The largest are: short prompts (96 tokens measured) are read slower than by
   llama.cpp; decoding fails on a drive that needs more than 1 s for a layer's experts (the model stays loaded); decoding
@@ -159,26 +158,26 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | 4 rounds that can be taken back, and stalled steps that run again | Done |
 | 5 snapshots and prompt prefix reuse (4 slots of 63 MiB in pinned RAM) | Done (initial prefill targets later met for 6K & 150-tok turns after Tasks 8/17) |
 | 6 the model's draft layer | Done |
-| 7 speculative decoding | Done (`qwen4exp_gpu` 60/60, `torsion-server` 3/3, `qwen35` 18/18 + 8/8; 61.8 tok/s think=on / 76.5 tok/s think=off in quiet GPU test; +37.5% median in alternating bench) |
-| 17 tensor cores for the trunk's products | Done (`1868763..10c5c4e`; 6,144-tok prompt `6.83s -> 5.59s` / `-18.1%`, `1,098.5 tok/s`; 1-col pass `-0.2%` p10 / `-0.8%` p50; logit distance `0.3700 <= 0.3886`; `qwen4exp_gpu` 60/60, `torsion-server` 3/3, `check_ops` & `check_draft` Q4_K_M/Q6_K 0 failures; Torsion's 11 pinned hashes regenerated once in `c31930c`) |
-| 8 measure, then tune what is slowest | Done (`docs/perf/2026-12-26-m6.md`; high-res Windows StandIn timer `41.4 -> 56.0 tok/s` Q4_K_M `+35.3%`, `35.0 -> 50.5 tok/s` Q6_K `+44.3%`; wide-pass CPU/copy overlap `150` follow-up `-7.3%` to `487 ms`, `750` `-6.5%`, `6144` warm `-4.8%` to `5.92 s`; `snapshot_slots=4` cost `+0.96%`; `qwen4exp_gpu` 60/60, `torsion-server` 3/3) |
-| 9 sampling (ABI 5) | Done (`torsion_sampling`, `set_sampling`, `native/core/sample_math.h`, `native/cuda/sample.cuh`, `toy`/`qwen35`/`qwen4exp`, `torsion-gguf` `general.sampling.*`, `torsion-server` all 3 APIs; 20,000-draw GPU+CPU chi-squared tests pass; `check_ops` 0 failures; `qwen35_gpu` 18/18 + 9/9 + 1/1; `qwen4exp` sampling/logits/gate/server 3/3) |
+| 7 speculative decoding | Done (`qwen4exp_gpu` 60/60, `hyperburn-server` 3/3, `qwen35` 18/18 + 8/8; 61.8 tok/s think=on / 76.5 tok/s think=off in quiet GPU test; +37.5% median in alternating bench) |
+| 17 tensor cores for the trunk's products | Done (`1868763..10c5c4e`; 6,144-tok prompt `6.83s -> 5.59s` / `-18.1%`, `1,098.5 tok/s`; 1-col pass `-0.2%` p10 / `-0.8%` p50; logit distance `0.3700 <= 0.3886`; `qwen4exp_gpu` 60/60, `hyperburn-server` 3/3, `check_ops` & `check_draft` Q4_K_M/Q6_K 0 failures; Hyperburn's 11 pinned hashes regenerated once in `c31930c`) |
+| 8 measure, then tune what is slowest | Done (`docs/perf/2026-12-26-m6.md`; high-res Windows StandIn timer `41.4 -> 56.0 tok/s` Q4_K_M `+35.3%`, `35.0 -> 50.5 tok/s` Q6_K `+44.3%`; wide-pass CPU/copy overlap `150` follow-up `-7.3%` to `487 ms`, `750` `-6.5%`, `6144` warm `-4.8%` to `5.92 s`; `snapshot_slots=4` cost `+0.96%`; `qwen4exp_gpu` 60/60, `hyperburn-server` 3/3) |
+| 9 sampling (ABI 5) | Done (`hyperburn_sampling`, `set_sampling`, `native/core/sample_math.h`, `native/cuda/sample.cuh`, `toy`/`qwen35`/`qwen4exp`, `hyperburn-gguf` `general.sampling.*`, `hyperburn-server` all 3 APIs; 20,000-draw GPU+CPU chi-squared tests pass; `check_ops` 0 failures; `qwen35_gpu` 18/18 + 9/9 + 1/1; `qwen4exp` sampling/logits/gate/server 3/3) |
 | 10 compressed KV cache (`fp16` / `kv8` / `k8v4`) + raw indexer key ring | Done (`qwen4exp_kv.cuh`, `kv_mode` tunable, 32-entry raw indexer ring + 0..3 open-block keys in snapshots; ctx=32768 VRAM `4090 -> 3741 (kv8) -> 3674 (k8v4)` MiB; `check_ops` 0 failures incl. dense/sparse/keys/edge/ring; `qwen4exp_gpu` dense & sparse 2100-tok chunk/round/restore invariant, pinned hashes & logit gate unchanged, server 3/3) |
 | 11 KV quality suite & default mode | Done (`qwen4exp_kv_quality.rs` + `bench/data/kv_quality.json`; retrieval 4/4 at 32K/128K/256K across modes, agent replay bitwise restore==fresh & valid `edit_file` calls, `kv8` llama spread `0.3778 <= 0.3886`; neither `k8v4` (`r=0.957–0.968`) nor `kv8` (`r=0.972–0.980`) cleared `0.999` due to 256-expert MoE routing floor, so default stays `fp16` per §4.7; `catalog.toml` `kv_bytes_per_token_fp16` updated to `23232`) |
 | 12 tiered KV in RAM (256K) | Done (`kv_vram_mib` create-only tunable, O(1) LRU per-layer VRAM block cache + pinned RAM backing with batched `k_kv_gather`/`k_kv_scatter`; planner budgets VRAM+RAM and subtracts KV RAM from experts/pin cap; `recommend` reports 256K; `check_ops` 0 failures; `qwen4exp_gpu` bitwise == untiered at 8K & 30K + 512 tok at min 89/45/36 MiB incl. MTP rounds & non-mod-4 restores; 32K vs 256K measured in `docs/perf/2026-12-26-m6.md` §4; pinned hashes & logit gate `0.3700 <= 0.3886` unchanged, server 3/3) |
-| 13 remaining speed candidates & `torsion tune` | Done (all §4.9 candidates decided with numbers in `docs/perf/2026-12-26-m6.md` §5; threshold-filtered `k_idx_topk` kept: 0 mismatches in `check_ops` up to 65,536 blks, 32K prefill `35.2 -> 32.7s`, 256K prefill `851 -> 800s`, 256K plain `21.57 -> 26.70 tok/s` (+23.8%), 256K spec `28.51 -> 32.96 tok/s` (+15.6%); `torsion-tune` sweeps SMT `cpu_threads`, `lookahead_extra`, `pf_block`, `pf_split` with bitwise prompt probe — confirmed `pf_block 256` `+10.2%` on `UD-Q4_K_M`) |
+| 13 remaining speed candidates & `hyperburn tune` | Done (all §4.9 candidates decided with numbers in `docs/perf/2026-12-26-m6.md` §5; threshold-filtered `k_idx_topk` kept: 0 mismatches in `check_ops` up to 65,536 blks, 32K prefill `35.2 -> 32.7s`, 256K prefill `851 -> 800s`, 256K plain `21.57 -> 26.70 tok/s` (+23.8%), 256K spec `28.51 -> 32.96 tok/s` (+15.6%); `hyperburn-tune` sweeps SMT `cpu_threads`, `lookahead_extra`, `pf_block`, `pf_split` with bitwise prompt probe — confirmed `pf_block 256` `+10.2%` on `UD-Q4_K_M`) |
 | 14 release workflow | Done (`.github/workflows/release.yml`, `CONTRIBUTING.md`, `README.md`; Windows x64 `.zip` + Linux x64 `.tar.gz` with CUDA plugin & `SHA256SUMS.txt` + extracted smoke test; `workflow_dispatch` uploads artifacts only, `v*` tag push publishes Release; no tag pushed) |
-| 15 benchmark suites, docs, whole-branch review & v1.0 report | Done (`torsion bench --suite coding\|agent\|long`, same-day `UD-Q4_K_M` & `UD-Q6_K` vs `llama.cpp b13259` incl. `draft-mtp` & `llama-bench`, 256K `fp16` & `kv8`, `UD-Q6_K` GPU verification, live streaming tool-call agent check, `docs/perf/2026-12-26-m6.md` §6, main design §2/§6.8/§8, `README.md`, whole-branch review) |
+| 15 benchmark suites, docs, whole-branch review & v1.0 report | Done (`hyperburn bench --suite coding\|agent\|long`, same-day `UD-Q4_K_M` & `UD-Q6_K` vs `llama.cpp b13259` incl. `draft-mtp` & `llama-bench`, 256K `fp16` & `kv8`, `UD-Q6_K` GPU verification, live streaming tool-call agent check, `docs/perf/2026-12-26-m6.md` §6, main design §2/§6.8/§8, `README.md`, whole-branch review) |
 
 - **Final M6 measurements (2026-12-28, `--ctx 32768`, `UD-Q4_K_M` / `UD-Q6_K`, `docs/perf/2026-12-26-m6.md` §6):**
   - Coding decode geomean (default think=on): `UD-Q4_K_M` **`57.4 tok/s`** (`61.8` quiet; `76.5` think=off quiet; v1.0 goal 75 missed on think=on) vs `llama.cpp b13259` best `37.7 tok/s` (`draft-mtp`, **`+52.3%`**); `UD-Q6_K` **`50.3 tok/s`** vs `34.9 tok/s` (**`+44.1%`**).
   - Agent turns (`UD-Q4_K_M`, 32K): `first_6k` **`5.98 s`** (`1,027.4 tok/s`, goal `<= 6 s` **met**; `llama.cpp` `30.8 s`, `5.1×` faster), `followup_150` **`0.494 s`** default / **`0.469 s`** tuned (goal `<= 0.5 s` **met**; `llama.cpp` `2.69 s`, `5.4–5.7×` faster), `followup_750` **`1.302 s`** default / **`1.276 s`** tuned (goal `<= 1.0 s` **missed**; `llama.cpp` `5.28 s`, `4.1×` faster); `UD-Q6_K` `7.07 s` / `0.939 s` / `2.034 s`.
   - Long context (`UD-Q4_K_M`, 256K): default `fp16` (tiered RAM) `799.6 s` prefill, `26.70 tok/s` plain (`-26.4%` vs 32K) / `32.96 tok/s` spec (`-54.9%`, goal `<= 15%` **missed** on 32 GB RAM); explicit `--kv kv8` fits 256K in VRAM, `408.2 s` prefill (`637 tok/s`), **`44.2 tok/s`** vs `44.6 tok/s` at 32K (**`-0.9%`**).
-  - Correctness: `qwen4exp` logit distance **`0.3700`** (bound `0.3886`, `374/384` next tokens equal); `qwen35` 6/6 and `qwen35_gpu` unchanged; `UD-Q6_K` GPU verification (`loads_and_reports_info`, `rounds_with_drafts_equal_plain_decoding`) passed `2/2`; streaming 4-turn OpenAI tool-call loop passed against `torsion serve` (`ALL_TESTS_PASSED`, `opencode` usage attribution, prefix reuse `0->588`).
+  - Correctness: `qwen4exp` logit distance **`0.3700`** (bound `0.3886`, `374/384` next tokens equal); `qwen35` 6/6 and `qwen35_gpu` unchanged; `UD-Q6_K` GPU verification (`loads_and_reports_info`, `rounds_with_drafts_equal_plain_decoding`) passed `2/2`; streaming 4-turn OpenAI tool-call loop passed against `hyperburn serve` (`ALL_TESTS_PASSED`, `opencode` usage attribution, prefix reuse `0->588`).
 - **Draft layer:** its first draft is the next greedy token in 75–94 % of the cases, depending on the prompt.
 - **Rules that must stay true:** speculative output equals plain greedy output, token for token; pinned hashes, the logit bound
   and the reference data are not edited; `qwen35` keeps its bits, speed and draft policy. One exception: Task 17 makes
-  Torsion's own hashes anew, once. llama.cpp's reference and the bound (0.3886) stay.
+  Hyperburn's own hashes anew, once. llama.cpp's reference and the bound (0.3886) stay.
 - **Open points:** the cause of a rare "GPU gave up waiting" after 1 s is not proven; the GPU's timer stepping back is
   suspected. Such jumps no longer end a wait and are logged. Headless `opencode run --standalone` v2.3.2 hung in its own
   Windows `serve --stdio` startup, so the interactive OpenCode C1 live gate remains on the manual checklist alongside C2–C4.
@@ -195,14 +194,14 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - `claude/magical-meitner-9t89cp` added C3 usage accounting plan (`ebd94a5`, `docs/plans/2026-12-18-c3-usage.md`).
 - **2026-12-21:**
   - Merged PR #6 (`fix/c2-deferred-polish`): resolved high-value C2 deferred review items and added `AGENT_MEMORY.md`.
-  - Merged PR #7 (`feat/c3-usage`): implemented Agent Connect C3 (`usage.rs`, frontier streaming meter, `torsion usage`).
+  - Merged PR #7 (`feat/c3-usage`): implemented Agent Connect C3 (`usage.rs`, frontier streaming meter, `hyperburn usage`).
   - Built M3 `qwen4exp/cuda` online on `feat/m3-qwen4exp-engine` (`c2de069`..`15f4b57`): CPU scalar reference + Python PLE hash check, full CUDA engine + plugin wiring, `check_ops.cu`, `qwen4exp_gpu.rs`, and catalog KV bytes fix; verified all 4 CI jobs green including CUDA 12.8.1 compile (`cuda-compile`). Left unmerged (no open PR) pending RTX 4060 GPU test run.
-  - Built Agent Connect C4 (OpenAI Codex CLI) Tasks 1–4 on `feat/c4-connect-codex`: OpenAI Responses API front door (non-streaming + streaming SSE with keepalives), `/codex/*` pass-through proxy + model merge + Responses `UsageTap` (`Agent::Codex`), `torsion connect codex` with comment-preserving `toml_edit`, backup/undo, `--api-key`, `--project`, `connect.codex_upstream`, and `torsion serve`/`usage` wiring. Synthetic fixture `tests/fixtures/codex_coder.json` in place pending C4.0 protocol spike on PC.
+  - Built Agent Connect C4 (OpenAI Codex CLI) Tasks 1–4 on `feat/c4-connect-codex`: OpenAI Responses API front door (non-streaming + streaming SSE with keepalives), `/codex/*` pass-through proxy + model merge + Responses `UsageTap` (`Agent::Codex`), `hyperburn connect codex` with comment-preserving `toml_edit`, backup/undo, `--api-key`, `--project`, `connect.codex_upstream`, and `hyperburn serve`/`usage` wiring. Synthetic fixture `tests/fixtures/codex_coder.json` in place pending C4.0 protocol spike on PC.
   - Next up on PC remote session: run M3 GPU tests (`check_ops`, `qwen4exp_gpu`, `llama_match.py`, perf logging), C4.0 Codex protocol spike, and manual live gates for Agent Connect C1–C4.
 - **2026-12-24:**
   - Compared the two M3 builds on the author's PC, pushed the PC build as `feat/m3-qwen4exp-engine-v2`, and merged `main`
     into it (conflicts in `serve.rs`, `lib.rs`, `model.rs`).
-  - Checked the merge on the PC: `qwen35_gpu` 18/18, `qwen4exp_gpu` 13/13, and Qwen4 through `torsion serve` on
+  - Checked the merge on the PC: `qwen35_gpu` 18/18, `qwen4exp_gpu` 13/13, and Qwen4 through `hyperburn serve` on
     `/v1/messages`, `/v1/responses` and `/v1/chat/completions`. At `--ctx 262144` the planner loads 65536 tokens.
     The runtime suite's `decode_speed_close_to_qck` is borderline with desktop apps on the GPU: it failed once, then
     passed alone at 141.8 tok/s against a floor of 141.6. The merge changed no engine or runtime code.
@@ -225,7 +224,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - Renamed the GitHub repo to `omer-chandna/hyperburn`. Built M6's Tasks 1–6 and 16, each with a review and green CI
     (`29a8e78`).
   - Began Task 7. Paused at the author's request to hand over: `a55988c` is committed without a review yet, the rest is in the
-    working tree. On that tree `torsion-runtime`'s tests pass (42), and so does the GPU test that rounds with drafts equal
+    working tree. On that tree `hyperburn-runtime`'s tests pass (42), and so does the GPU test that rounds with drafts equal
     plain decoding.
   - The author decided to use the GPU's tensor cores for the trunk's products (plan Task 17).
 - **2026-12-27 / 28:**
@@ -234,11 +233,11 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - Delivered speculative decoding (`qwen4exp`), trunk Q8_0 tensor cores (11 pinned hashes regenerated once; logit
     distance `0.3700 <= 0.3886`), Windows high-res `StandIn` timer + wide-pass CPU/copy overlap, ABI 5 sampling
     (`temperature`/`top_p`/`top_k`/`seed`), compressed KV (`fp16`/`kv8`/`k8v4`) + KV quality suite (`fp16` default),
-    RAM-tiered 256K KV cache + threshold-filtered `k_idx_topk`, `torsion tune` SMT & wide-pass sweeps, release workflow
-    with bundled cuBLAS runtimes, and `torsion bench --suite coding|agent|long`.
+    RAM-tiered 256K KV cache + threshold-filtered `k_idx_topk`, `hyperburn tune` SMT & wide-pass sweeps, release workflow
+    with bundled cuBLAS runtimes, and `hyperburn bench --suite coding|agent|long`.
   - Recorded final same-day benchmarks against `llama.cpp b13259` (incl. `draft-mtp` and `llama-bench`), verified
-    `UD-Q6_K` GPU tests and streaming multi-step tool calls on `torsion serve`, and logged every v1.0 criterion as
-    met/missed/partial in `docs/perf/2026-12-26-m6.md` §6 and `docs/specs/2026-12-12-torsion-design.md` §2.
+    `UD-Q6_K` GPU tests and streaming multi-step tool calls on `hyperburn serve`, and logged every v1.0 criterion as
+    met/missed/partial in `docs/perf/2026-12-26-m6.md` §6 and `docs/specs/2026-12-12-hyperburn-design.md` §2.
   - Merged PR #15 (M6) into `main` (`b292970`); ran `release.yml` dry-run (`52369347449`) and fixed Linux `shell: bash`
     + Windows `windows-2022` CUDA 12.8 runner issues on `perf/v1-targets`.
   - Delivered `perf/v1-targets` (`docs/perf/2026-12-26-m6.md` §7): default `kv8` on `qwen4exp` (`0.3778 <= 0.3886`,
@@ -248,9 +247,12 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     think=on / `82.3 tok/s` think=off quiet; `+70.3%` over `llama.cpp`), `followup_150` dropped `493.9 -> 401.3 ms`,
     `followup_750` dropped `1,301.6 -> 1,006.8 ms` tuned (`1,050.2 ms` untuned), and `UD-Q6_K` rose `50.3 -> 52.3 tok/s`
     with `followup_150` `-41.0%` (`554.0 ms`) and `followup_750` `-21.8%` (`1,590.7 ms`). Verified `check_ops` 0
-    failures, `qwen4exp_gpu` 6/6, `torsion-server` GPU 3/3, `fmt`, CPU+CUDA `clippy`, and `cargo test --workspace --release`.
+    failures, `qwen4exp_gpu` 6/6, `hyperburn-server` GPU 3/3, `fmt`, CPU+CUDA `clippy`, and `cargo test --workspace --release`.
 - **2026-12-29:**
-  - Merged PR #16 (`perf/v1-targets`) into `main` (`86d1526`) and triggered `release.yml` dry-run #2 (`52461899501`).
-  - Completed full clean Hyperburn rename on `feat/rename-hyperburn` (binary `hyperburn`, crates `hyperburn-*`, native
-    `hyperburn_native`/`hyperburn_cuda`, C ABI `hyperburn_*`, paths/env/headers with automatic legacy `torsion`
-    fallbacks, workflows + `ci.yml` concurrency/branch dedup, bench scripts, README/CONTRIBUTING/AGENT_MEMORY).
+  - Merged PR #16 (`perf/v1-targets`) into `main` (`86d1526`) and ran `release.yml` dry-run (`52461899501`, 3/3 green).
+  - Completed and merged PR #17 (`feat/rename-hyperburn`, `ed21735`): full Hyperburn rename (binary `hyperburn`, crates
+    `hyperburn-*`, native `hyperburn_native`/`hyperburn_cuda`, C ABI `hyperburn_*`, paths/env/headers with automatic
+    legacy `torsion` fallbacks, workflows + `ci.yml` concurrency & non-blocking `macos-latest`), and verified Hyperburn
+    `release.yml` dry-run (`52602956471`, 3/3 green).
+  - Renamed `docs/specs/2026-12-12-torsion-design.md` -> `docs/specs/2026-12-12-hyperburn-design.md` and updated all
+    files under `docs/`, `README.md`, and `AGENT_MEMORY.md` on `docs/rename-hyperburn`.

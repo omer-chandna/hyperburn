@@ -1,13 +1,13 @@
-# Torsion M0 + M1 (Foundation: scaffolding, hardware, catalog) Implementation Plan
+# Hyperburn M0 + M1 (Foundation: scaffolding, hardware, catalog) Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A `torsion` binary that builds on Windows, Linux and macOS with its native C++ library, detects and
-measures the machine (`torsion hw`), recommends catalog models with fit class, speed estimate and context
-(`torsion recommend`), lists local GGUFs (`torsion models`), and downloads catalog models resumably with hash checks
-(`torsion pull`).
+**Goal:** A `hyperburn` binary that builds on Windows, Linux and macOS with its native C++ library, detects and
+measures the machine (`hyperburn hw`), recommends catalog models with fit class, speed estimate and context
+(`hyperburn recommend`), lists local GGUFs (`hyperburn models`), and downloads catalog models resumably with hash checks
+(`hyperburn pull`).
 
-**Architecture:** Cargo workspace of focused crates (spec §6.1). The native library is built by `torsion-sys`'s
+**Architecture:** Cargo workspace of focused crates (spec §6.1). The native library is built by `hyperburn-sys`'s
 `build.rs` through CMake and exposed over a C ABI. M1 has no engines yet; the recommendation logic is a simplified
 preview of the placement planner (spec §6.4) that the M3 planner replaces. Deferred out of this plan: refreshing
 the catalog from the repo's `main` branch (spec §5) — the catalog is embedded only, until a later milestone adds
@@ -18,17 +18,17 @@ serde/serde_json/toml, thiserror/anyhow, sysinfo, raw-cpuid, libloading, dirs, r
 indicatif, tiny_http (tests), assert_cmd/predicates/tempfile (tests). Crate versions: latest stable at
 implementation time, locked by `Cargo.lock` (committed).
 
-**Spec:** `docs/specs/2026-12-12-torsion-design.md` (milestones M0 and M1 in §8; details in §2, §3, §5, §6.1-6.4).
+**Spec:** `docs/specs/2026-12-12-hyperburn-design.md` (milestones M0 and M1 in §8; details in §2, §3, §5, §6.1-6.4).
 
 ## Global Constraints
 
 - Platforms: Windows x64 and Linux x64 are the v1 targets; macOS must build and pass CPU tests in CI.
 - Users need the NVIDIA driver only, never the CUDA toolkit: NVIDIA detection loads the driver libraries at runtime.
 - No telemetry. Network access only for downloads the user asked for (`pull`) and the dev-only catalog scan.
-- Config file: `~/.torsion/config.toml` on Linux/macOS, `%APPDATA%\torsion\config.toml` on Windows; `TORSION_HOME`
+- Config file: `~/.hyperburn/config.toml` on Linux/macOS, `%APPDATA%\hyperburn\config.toml` on Windows; `HYPERBURN_HOME`
   overrides the directory.
 - Default recommend filter: `--quant q6_k`; all filters adjustable by flag and persisted with
-  `torsion config set recommend.<key> <value>`.
+  `hyperburn config set recommend.<key> <value>`.
 - RAM budget = RAM available at load time minus a 2 GB safety margin (configurable).
 - Fit class names exactly: `gpu`, `gpu+ram`, `gpu+ram+ssd`, `doesn't fit` (hidden unless `--fit any`).
 - Context: largest power of two that fits, never below 32K.
@@ -42,7 +42,7 @@ implementation time, locked by `Cargo.lock` (committed).
 
 ## Review Focus
 
-- **No NVIDIA GPU or driver** (CI runners, AMD-only or Intel-only PCs, Macs): `torsion hw` and `recommend` must
+- **No NVIDIA GPU or driver** (CI runners, AMD-only or Intel-only PCs, Macs): `hyperburn hw` and `recommend` must
   work, report no GPU with a note, and recommend nothing GPU-bound instead of crashing. Tests in Task 5 and Task 11.
 - **Corrupt, truncated or non-model files in model folders** (Ollama license/projector blobs, half-downloaded
   files, random `.gguf`s): skipped with a warning, never a panic, never a huge allocation. Tests in Task 3 and Task 8.
@@ -59,35 +59,35 @@ implementation time, locked by `Cargo.lock` (committed).
 
 **Files:**
 - Create: `Cargo.toml`, `rust-toolchain.toml`, `.gitignore`, `.gitattributes`, `LICENSE`, `CONTRIBUTING.md`,
-  `crates/torsion-cli/Cargo.toml`, `crates/torsion-cli/src/main.rs`, `crates/torsion-cli/tests/cli.rs`,
+  `crates/hyperburn-cli/Cargo.toml`, `crates/hyperburn-cli/src/main.rs`, `crates/hyperburn-cli/tests/cli.rs`,
   `.github/workflows/ci.yml`
 - Modify: `README.md` (build-from-source section)
 
 **Interfaces:**
-- Produces: binary `torsion` (package `torsion-cli`), clap derive `Cli` with subcommands added by later tasks;
+- Produces: binary `hyperburn` (package `hyperburn-cli`), clap derive `Cli` with subcommands added by later tasks;
   workspace `[workspace.package] version = "0.1.0", edition = "2024", license = "Apache-2.0"`.
 
 - [ ] **Step 1: Prerequisites.** Run `rustup update stable`; install CMake ≥ 3.24 and Ninja
   (`winget install Kitware.CMake Ninja-build.Ninja`). Expected: `cargo --version` ≥ 1.85, `cmake --version` ≥ 3.24.
   Write the installed rustc version into `rust-toolchain.toml` (`channel = "1.xx.y"`, components `rustfmt`, `clippy`).
-- [ ] **Step 2: Write the failing test** in `crates/torsion-cli/tests/cli.rs`:
+- [ ] **Step 2: Write the failing test** in `crates/hyperburn-cli/tests/cli.rs`:
 
 ```rust
 #[test]
 fn version_flag_prints_package_version() {
-    assert_cmd::Command::cargo_bin("torsion").unwrap()
+    assert_cmd::Command::cargo_bin("hyperburn").unwrap()
         .arg("--version").assert().success()
-        .stdout(predicates::str::starts_with(format!("torsion {}", env!("CARGO_PKG_VERSION"))));
+        .stdout(predicates::str::starts_with(format!("hyperburn {}", env!("CARGO_PKG_VERSION"))));
 }
 ```
 
-- [ ] **Step 3: Run it.** `cargo test -p torsion-cli` → FAIL (no binary / no `main`).
+- [ ] **Step 3: Run it.** `cargo test -p hyperburn-cli` → FAIL (no binary / no `main`).
 - [ ] **Step 4: Implement** the workspace (`resolver = "3"`, members `crates/*`), `main.rs` with a clap `Cli`
-  (`#[command(name = "torsion", version)]`) and no subcommands yet. `.gitattributes`: `* text=auto eol=lf`,
+  (`#[command(name = "hyperburn", version)]`) and no subcommands yet. `.gitattributes`: `* text=auto eol=lf`,
   `*.ps1 text eol=crlf`, `*.gguf binary`. `.gitignore`: `/target`, `*.part`. `LICENSE`: Apache-2.0 text.
   `CONTRIBUTING.md`: branch names (`feat/ fix/ docs/ perf/`), conventional commits, one concern per commit, PRs into
-  `main` with CI green, GPU test results pasted into GPU PRs, test hooks (`TORSION_HOME`, `TORSION_HW_PROFILE`,
-  `TORSION_CATALOG`, `HF_ENDPOINT`). CI workflow per Global Constraints (setup action that honors
+  `main` with CI green, GPU test results pasted into GPU PRs, test hooks (`HYPERBURN_HOME`, `HYPERBURN_HW_PROFILE`,
+  `HYPERBURN_CATALOG`, `HF_ENDPOINT`). CI workflow per Global Constraints (setup action that honors
   `rust-toolchain.toml`).
 - [ ] **Step 5: Verify.** `cargo test --workspace`, `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` → all pass.
@@ -96,28 +96,28 @@ fn version_flag_prints_package_version() {
 ### Task 2: Native library built by cargo through CMake
 
 **Files:**
-- Create: `native/CMakeLists.txt`, `native/include/torsion/engine.h`, `native/core/version.cpp`,
-  `crates/torsion-sys/Cargo.toml`, `crates/torsion-sys/build.rs`, `crates/torsion-sys/src/lib.rs`
-- Modify: `crates/torsion-cli/src/main.rs`, `crates/torsion-cli/tests/cli.rs`
+- Create: `native/CMakeLists.txt`, `native/include/hyperburn/engine.h`, `native/core/version.cpp`,
+  `crates/hyperburn-sys/Cargo.toml`, `crates/hyperburn-sys/build.rs`, `crates/hyperburn-sys/src/lib.rs`
+- Modify: `crates/hyperburn-cli/src/main.rs`, `crates/hyperburn-cli/tests/cli.rs`
 
 **Interfaces:**
-- Produces (C): `#define TORSION_ABI_VERSION 1u`; `uint32_t torsion_abi_version(void);`
-  `const char *torsion_native_version(void);` (returns the version CMake received as `TORSION_VERSION`).
-- Produces (Rust, `torsion-sys`): `pub fn abi_version() -> u32`, `pub fn native_version() -> &'static str`.
+- Produces (C): `#define HYPERBURN_ABI_VERSION 1u`; `uint32_t hyperburn_abi_version(void);`
+  `const char *hyperburn_native_version(void);` (returns the version CMake received as `HYPERBURN_VERSION`).
+- Produces (Rust, `hyperburn-sys`): `pub fn abi_version() -> u32`, `pub fn native_version() -> &'static str`.
 
-- [ ] **Step 1: Write the failing tests** (unit tests in `torsion-sys/src/lib.rs`):
+- [ ] **Step 1: Write the failing tests** (unit tests in `hyperburn-sys/src/lib.rs`):
 
 ```rust
 #[test] fn abi_version_matches_header() { assert_eq!(abi_version(), 1); }
 #[test] fn native_version_is_package_version() { assert_eq!(native_version(), env!("CARGO_PKG_VERSION")); }
 ```
 
-  and change the CLI test's expected prefix to `format!("torsion {} (native abi 1)", env!("CARGO_PKG_VERSION"))`.
+  and change the CLI test's expected prefix to `format!("hyperburn {} (native abi 1)", env!("CARGO_PKG_VERSION"))`.
 - [ ] **Step 2: Run** `cargo test --workspace` → FAIL (crate missing).
-- [ ] **Step 3: Implement.** CMake: `project(torsion_native VERSION ${TORSION_VERSION} LANGUAGES CXX)`, C++17,
-  `option(TORSION_CUDA "Build the CUDA backend" OFF)` (unused until M2), `add_library(torsion_native STATIC
+- [ ] **Step 3: Implement.** CMake: `project(hyperburn_native VERSION ${HYPERBURN_VERSION} LANGUAGES CXX)`, C++17,
+  `option(HYPERBURN_CUDA "Build the CUDA backend" OFF)` (unused until M2), `add_library(hyperburn_native STATIC
   core/version.cpp)`, install to `lib/`. `build.rs`: `cmake::Config::new("../../native")` with
-  `TORSION_VERSION=$CARGO_PKG_VERSION`, `TORSION_CUDA=OFF`; link `static=torsion_native`; link the C++ runtime
+  `HYPERBURN_VERSION=$CARGO_PKG_VERSION`, `HYPERBURN_CUDA=OFF`; link `static=hyperburn_native`; link the C++ runtime
   (`stdc++` on Linux, `c++` on macOS, nothing on MSVC); `rerun-if-changed=../../native`. The CLI's version string
   becomes `"{pkg} (native abi {abi})"` via clap's `version = ...` built at startup.
 - [ ] **Step 4: Verify** `cargo test --workspace` → PASS on Windows locally; push the branch and confirm CI is green
@@ -127,7 +127,7 @@ fn version_flag_prints_package_version() {
 ### Task 3: GGUF parser (single file)
 
 **Files:**
-- Create: `crates/torsion-gguf/Cargo.toml`, `src/lib.rs`, `src/types.rs`, `src/value.rs`, `src/reader.rs`,
+- Create: `crates/hyperburn-gguf/Cargo.toml`, `src/lib.rs`, `src/types.rs`, `src/value.rs`, `src/reader.rs`,
   `src/error.rs`, `src/testutil.rs` (behind feature `testutil`), `tests/parse.rs`
 
 **Interfaces:**
@@ -179,23 +179,23 @@ table rounded up to it.
 #[test] fn rejects_version_1()                 // → Err(UnsupportedVersion(1))
 #[test] fn every_truncation_is_an_error_not_a_panic() // for n in 0..full.len(): read(&full[..n]) is Err
 #[test] fn huge_declared_array_length_is_rejected()   // array len u64::MAX / 2 → Err(TooLarge { .. })
-#[test] #[ignore] fn reads_real_model_header()       // env TORSION_TEST_GGUF: architecture().is_some(), !tensors.is_empty()
+#[test] #[ignore] fn reads_real_model_header()       // env HYPERBURN_TEST_GGUF: architecture().is_some(), !tensors.is_empty()
 ```
 
-- [ ] **Step 2: Run** `cargo test -p torsion-gguf` → FAIL.
+- [ ] **Step 2: Run** `cargo test -p hyperburn-gguf` → FAIL.
 - [ ] **Step 3: Implement** the types, `Value`, reader and builder per the Interfaces block. Enable the builder for
   the crate's own integration tests with a self dev-dependency
-  (`[dev-dependencies] torsion-gguf = { path = ".", features = ["testutil"] }`), so plain `cargo test --workspace`
+  (`[dev-dependencies] hyperburn-gguf = { path = ".", features = ["testutil"] }`), so plain `cargo test --workspace`
   runs them.
 - [ ] **Step 4: Verify** the tests pass; run the ignored test against the local Ollama blob of Qwen3.8 9B
-  (`TORSION_TEST_GGUF=<blob path> cargo test -p torsion-gguf -- --ignored`) → PASS, architecture `qwen35`.
+  (`HYPERBURN_TEST_GGUF=<blob path> cargo test -p hyperburn-gguf -- --ignored`) → PASS, architecture `qwen35`.
 - [ ] **Step 5: Commit** `feat(gguf): GGUF v2/v3 header, metadata and tensor-info parser`.
 
 ### Task 4: Split (multi-shard) GGUF models
 
 **Files:**
-- Create: `crates/torsion-gguf/src/model.rs`, `crates/torsion-gguf/tests/split.rs`
-- Modify: `crates/torsion-gguf/src/lib.rs`, `src/testutil.rs` (add `kv` helpers for `split.*`)
+- Create: `crates/hyperburn-gguf/src/model.rs`, `crates/hyperburn-gguf/tests/split.rs`
+- Modify: `crates/hyperburn-gguf/src/lib.rs`, `src/testutil.rs` (add `kv` helpers for `split.*`)
 
 **Interfaces:**
 - Consumes: `GgufFile`, `TensorInfo`, `GgufError::BadSplit` (Task 3).
@@ -226,7 +226,7 @@ info.offset`. A non-split file is a one-shard model.
 ### Task 5: Hardware detection
 
 **Files:**
-- Create: `crates/torsion-hw/Cargo.toml`, `src/lib.rs`, `src/profile.rs`, `src/cpu.rs`, `src/memory.rs`,
+- Create: `crates/hyperburn-hw/Cargo.toml`, `src/lib.rs`, `src/profile.rs`, `src/cpu.rs`, `src/memory.rs`,
   `src/nvidia.rs`, `tests/detect.rs`
 
 **Interfaces:**
@@ -272,7 +272,7 @@ raw-cpuid / `is_aarch64_feature_detected!`; cores, brand and RAM via sysinfo.
 ```
 
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
-- [ ] **Step 5: Local check.** `cargo test -p torsion-hw -- --ignored --nocapture` on the author's machine shows
+- [ ] **Step 5: Local check.** `cargo test -p hyperburn-hw -- --ignored --nocapture` on the author's machine shows
   `NVIDIA GeForce RTX 4060`, compute capability (8, 9), ~8 GB VRAM, `pcie_gen` 4 and `pcie_width` 8, `avx512f` in
   CPU features, RAM ≈ 31 GiB.
 - [ ] **Step 6: Commit** `feat(hw): CPU, RAM and NVIDIA GPU detection without the CUDA toolkit`.
@@ -280,12 +280,12 @@ raw-cpuid / `is_aarch64_feature_detected!`; cores, brand and RAM via sysinfo.
 ### Task 6: Direct-I/O reader and hardware measurements
 
 **Files:**
-- Create: `crates/torsion-stream/Cargo.toml`, `src/lib.rs`, `src/aligned.rs`, `src/direct.rs`, `tests/direct.rs`;
-  `crates/torsion-hw/src/measure.rs`, `crates/torsion-hw/src/cache.rs`, `crates/torsion-hw/tests/measure.rs`
-- Modify: `crates/torsion-hw/src/lib.rs`, `src/nvidia.rs` (driver-API copies for the GPU benchmark)
+- Create: `crates/hyperburn-stream/Cargo.toml`, `src/lib.rs`, `src/aligned.rs`, `src/direct.rs`, `tests/direct.rs`;
+  `crates/hyperburn-hw/src/measure.rs`, `crates/hyperburn-hw/src/cache.rs`, `crates/hyperburn-hw/tests/measure.rs`
+- Modify: `crates/hyperburn-hw/src/lib.rs`, `src/nvidia.rs` (driver-API copies for the GPU benchmark)
 
 **Interfaces:**
-- Produces (`torsion-stream`): `pub const DIRECT_ALIGN: usize = 4096;` `pub struct AlignedBuf` with `new(len:
+- Produces (`hyperburn-stream`): `pub const DIRECT_ALIGN: usize = 4096;` `pub struct AlignedBuf` with `new(len:
   usize) -> Self` (len rounded up to 4096, pointer 4096-aligned), `as_slice`, `as_mut_slice`, `len`;
   `pub struct DirectFile` with `open(path: &Path) -> io::Result<Self>`, `len(&self) -> u64`,
   `read_aligned(&self, offset: u64, buf: &mut AlignedBuf) -> io::Result<usize>` (offset must be a multiple of 4096;
@@ -293,7 +293,7 @@ raw-cpuid / `is_aarch64_feature_detected!`; cores, brand and RAM via sysinfo.
   io::Result<&'a [u8]>` (expands to alignment, returns exactly the requested bytes or fewer at EOF).
   Platform: Windows `FILE_FLAG_NO_BUFFERING (0x2000_0000)` + `FileExt::seek_read`; Linux `O_DIRECT` +
   `FileExt::read_at`; macOS `fcntl(F_NOCACHE, 1)` + `read_at`. Read-only.
-- Produces (`torsion-hw`): `pub struct Measurements { pub measured_at_unix: u64, pub disk: Option<DiskMeasurement>,
+- Produces (`hyperburn-hw`): `pub struct Measurements { pub measured_at_unix: u64, pub disk: Option<DiskMeasurement>,
   pub ram_copy_bytes_per_s: f64, pub gpus: Vec<GpuMeasurement> }`; `pub struct DiskMeasurement { pub path: PathBuf,
   pub seq_read_bytes_per_s: f64, pub rand_read_bytes_per_s: f64 }`; `pub struct GpuMeasurement { pub index: u32,
   pub h2d_pinned_bytes_per_s: f64, pub d2d_bytes_per_s: f64 }`;
@@ -306,7 +306,7 @@ raw-cpuid / `is_aarch64_feature_detected!`; cores, brand and RAM via sysinfo.
   fingerprint matches and `force` is false).
 
 Benchmarks: disk uses the largest existing `*.gguf` ≥ 1 GiB under `models_dir`, otherwise writes
-`models_dir/.torsion-bench.tmp` (1 GiB) and deletes it afterwards; sequential = 4 MiB reads from 4 threads in
+`models_dir/.hyperburn-bench.tmp` (1 GiB) and deletes it afterwards; sequential = 4 MiB reads from 4 threads in
 interleaved stripes; random = 2 MiB reads at random 4 KiB-aligned offsets from 4 threads; each half gets half the
 budget (default 2 s each). RAM = threaded copy of a 512 MiB buffer per physical core group. GPU = driver API
 (`cuCtxCreate`, `cuMemAllocHost` 256 MiB, `cuMemAlloc`, 8 timed `cuMemcpyHtoD`; 4 timed `cuMemcpyDtoD` of 1 GiB
@@ -315,12 +315,12 @@ counted as 2 × bytes).
 - [ ] **Step 1: Write the failing tests:**
 
 ```rust
-// torsion-stream/tests/direct.rs — pattern file: byte i = (i * 31 + 7) % 251, length 1 MiB + 123
+// hyperburn-stream/tests/direct.rs — pattern file: byte i = (i * 31 + 7) % 251, length 1 MiB + 123
 #[test] fn read_range_returns_exact_bytes_at_unaligned_offsets() // offsets {0,1,4095,4096,5000,len-10} × lens {1,100,8192,10}
 #[test] fn read_past_end_is_short_not_error()
 #[test] fn aligned_buf_is_aligned()                               // as_slice().as_ptr() as usize % 4096 == 0
-// torsion-hw/tests/measure.rs
-#[test] fn disk_measurement_on_temp_dir_is_positive_and_cleans_up() // budget 200 ms; both rates > 0; no .torsion-bench.tmp left
+// hyperburn-hw/tests/measure.rs
+#[test] fn disk_measurement_on_temp_dir_is_positive_and_cleans_up() // budget 200 ms; both rates > 0; no .hyperburn-bench.tmp left
 #[test] fn ram_measurement_is_positive()
 #[test] fn cache_is_reused_when_fingerprint_matches()   // cached ram_copy 1.0 → load_or_measure(force=false) returns 1.0
 #[test] fn cache_is_refreshed_when_fingerprint_changes() // different fingerprint → value != 1.0
@@ -333,7 +333,7 @@ counted as 2 × bytes).
 ### Task 7: Hugging Face downloads and remote headers
 
 **Files:**
-- Create: `crates/torsion-fetch/Cargo.toml`, `src/lib.rs`, `src/hf.rs`, `src/download.rs`, `src/remote.rs`,
+- Create: `crates/hyperburn-fetch/Cargo.toml`, `src/lib.rs`, `src/hf.rs`, `src/download.rs`, `src/remote.rs`,
   `tests/support/mod.rs` (tiny_http server), `tests/download.rs`
 
 **Interfaces:**
@@ -382,19 +382,19 @@ downloading.
 ### Task 8: Local model discovery
 
 **Files:**
-- Create: `crates/torsion-fetch/src/discover.rs`, `crates/torsion-fetch/tests/discover.rs`
-- Modify: `crates/torsion-fetch/src/lib.rs`, `crates/torsion-fetch/Cargo.toml` (dev-dep `torsion-gguf` with
+- Create: `crates/hyperburn-fetch/src/discover.rs`, `crates/hyperburn-fetch/tests/discover.rs`
+- Modify: `crates/hyperburn-fetch/src/lib.rs`, `crates/hyperburn-fetch/Cargo.toml` (dev-dep `hyperburn-gguf` with
   feature `testutil`)
 
 **Interfaces:**
 - Consumes: `GgufModel::open` (Task 4), `GgufBuilder` (Task 3, tests).
 - Produces:
-  - `pub enum LocalSource { Torsion, Ollama { name: String }, LmStudio, HuggingFaceCache { repo: String }, LlamaCpp }`
+  - `pub enum LocalSource { Hyperburn, Ollama { name: String }, LmStudio, HuggingFaceCache { repo: String }, LlamaCpp }`
   - `pub struct LocalModel { pub path: PathBuf, pub source: LocalSource, pub architecture: String, pub name:
     Option<String>, pub quant: String, pub total_bytes: u64, pub shard_count: usize, pub complete: bool }`
-  - `pub struct DiscoveryRoots { pub torsion_models: PathBuf, pub ollama: Option<PathBuf>, pub lmstudio:
+  - `pub struct DiscoveryRoots { pub hyperburn_models: PathBuf, pub ollama: Option<PathBuf>, pub lmstudio:
     Vec<PathBuf>, pub hf_hub: Option<PathBuf>, pub llama_cpp: Option<PathBuf> }` with
-    `default_for_user(torsion_models: &Path) -> Self`.
+    `default_for_user(hyperburn_models: &Path) -> Self`.
   - `pub fn discover(roots: &DiscoveryRoots, warn: &mut dyn FnMut(String)) -> Vec<LocalModel>`
   - `pub fn ftype_name(file_type: u32) -> &'static str` (llama.cpp `general.file_type`: 0 F32, 1 F16, 2 Q4_0,
     3 Q4_1, 7 Q8_0, 8 Q5_0, 9 Q5_1, 10 Q2_K, 11 Q3_K_S, 12 Q3_K_M, 13 Q3_K_L, 14 Q4_K_S, 15 Q4_K_M, 16 Q5_K_S,
@@ -426,7 +426,7 @@ adapters); unparseable files produce one warning each and are skipped; duplicate
 ### Task 9: Model catalog and weight classification
 
 **Files:**
-- Create: `crates/torsion-catalog/Cargo.toml`, `catalog.toml`, `src/lib.rs`, `src/schema.rs`, `src/classify.rs`,
+- Create: `crates/hyperburn-catalog/Cargo.toml`, `catalog.toml`, `src/lib.rs`, `src/schema.rs`, `src/classify.rs`,
   `src/quant.rs`, `src/scan.rs`, `examples/scan.rs`, `tests/catalog.rs`
 
 **Interfaces:**
@@ -467,7 +467,7 @@ experts 256, experts_per_token 8, repo `unsloth/Qwen4-35B-A3B-GGUF`, revision
 | Q4_K_M | UD-Q4_K_M | `UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` | 23664328800 | `d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433` |
 | | | `UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf` | 11520258240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
 
-Each quant's `weights` table is produced by `cargo run -p torsion-catalog --example scan -- <repo> <revision>
+Each quant's `weights` table is produced by `cargo run -p hyperburn-catalog --example scan -- <repo> <revision>
 <file>...` (prints the `[weights]` TOML) and pasted in.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -490,8 +490,8 @@ Each quant's `weights` table is produced by `cargo run -p torsion-catalog --exam
 ### Task 10: Recommendation (fit, context, speed estimate, filters)
 
 **Files:**
-- Create: `crates/torsion-catalog/src/recommend.rs`, `src/estimate.rs`, `tests/recommend.rs`
-- Modify: `crates/torsion-catalog/src/lib.rs`, `Cargo.toml` (dep `torsion-hw`)
+- Create: `crates/hyperburn-catalog/src/recommend.rs`, `src/estimate.rs`, `tests/recommend.rs`
+- Modify: `crates/hyperburn-catalog/src/lib.rs`, `Cargo.toml` (dep `hyperburn-hw`)
 
 **Interfaces:**
 - Consumes: `HardwareProfile`, `GpuInfo::theoretical_bandwidth`, `Measurements` (Tasks 5-6); `Catalog` (Task 9).
@@ -555,17 +555,17 @@ Pinned rules (document them in `estimate.rs`'s module doc; replaced by the M3 pl
 ### Task 11: Config and CLI commands
 
 **Files:**
-- Create: `crates/torsion-cli/src/paths.rs`, `src/config.rs`, `src/table.rs`, `src/commands/mod.rs`,
-  `src/commands/{hw,recommend,models,pull,config}.rs`, `crates/torsion-cli/tests/fixtures/rtx4060.json`,
+- Create: `crates/hyperburn-cli/src/paths.rs`, `src/config.rs`, `src/table.rs`, `src/commands/mod.rs`,
+  `src/commands/{hw,recommend,models,pull,config}.rs`, `crates/hyperburn-cli/tests/fixtures/rtx4060.json`,
   `tests/fixtures/no_gpu.json`
-- Modify: `crates/torsion-cli/src/main.rs`, `Cargo.toml`, `tests/cli.rs`, `README.md` (Quickstart for `hw`,
+- Modify: `crates/hyperburn-cli/src/main.rs`, `Cargo.toml`, `tests/cli.rs`, `README.md` (Quickstart for `hw`,
   `recommend`, `models`, `pull`, `config`)
 
 **Interfaces:**
 - Consumes: everything above.
 - Produces:
-  - `paths::torsion_home() -> PathBuf` (`TORSION_HOME`, else Windows `dirs::config_dir()/torsion`, else
-    `~/.torsion`), `config_path()`, `hw_cache_path()` (`home/hw.json`), `default_models_dir()` (`home/models`).
+  - `paths::hyperburn_home() -> PathBuf` (`HYPERBURN_HOME`, else Windows `dirs::config_dir()/hyperburn`, else
+    `~/.hyperburn`), `config_path()`, `hw_cache_path()` (`home/hw.json`), `default_models_dir()` (`home/models`).
   - `Config { recommend: RecommendConfig, paths: PathsConfig, memory: MemoryConfig }` (serde, TOML) with
     `load(&Path) -> anyhow::Result<Config>` (missing file → defaults), `save(&self, &Path)`,
     `set(&mut self, key: &str, value: &str) -> anyhow::Result<()>`, `get(&self, key: &str) -> Option<String>`.
@@ -576,12 +576,12 @@ Pinned rules (document them in `estimate.rs`'s module doc; replaced by the M3 pl
   - Commands: `hw [--measure] [--json]`; `recommend [--quant <q|any>] [--min-quant] [--max-quant] [--fit]
     [--min-speed] [--family] [--license] [--min-ctx <n|128K|1M>] [--json]` (flags override config);
     `models [--json]`; `pull <model>:<quant>`; `config set <key> <value>`, `config get <key>`, `config path`.
-  - Test hooks: `TORSION_HW_PROFILE=<json>` replaces detection; `TORSION_CATALOG=<toml>` replaces the built-in
+  - Test hooks: `HYPERBURN_HW_PROFILE=<json>` replaces detection; `HYPERBURN_CATALOG=<toml>` replaces the built-in
     catalog; `HF_ENDPOINT` redirects downloads.
 
 Output: `recommend` prints the spec §5 table (`MODEL QUANT SIZE FIT EST. SPEED CONTEXT ENGINE`; size as decimal GB
 with one decimal, `51.0G`; speed `~41 tok/s*`; context `32K`/`256K`/`1M`) and the footer `* estimate; replaced by
-measured numbers after \`torsion tune\``; with no rows it prints `No models match these filters. Try --fit any or
+measured numbers after \`hyperburn tune\``; with no rows it prints `No models match these filters. Try --fit any or
 --quant any.` `models` prints `NAME SOURCE ARCH QUANT SIZE STATUS` with status `catalog` (first-shard file name and
 total size match a catalog quant), `untested` (architecture `qwen35` or `qwen4exp`), `unsupported`, or
 `incomplete`. `hw` prints OS, CPU (brand, cores, features), RAM, each GPU (name, compute capability, VRAM,
@@ -589,8 +589,8 @@ bandwidth, `PCIe 4.0 x8`, driver), notes, and cached measurements if any; `--mea
 `pull` shows an indicatif progress bar per file and prints the final path; an unknown spec fails listing catalog
 ids.
 
-- [ ] **Step 1: Write the failing tests** in `tests/cli.rs` (each with `TORSION_HOME` = a temp dir whose path
-  contains a space and a non-ASCII character, e.g. `Torsion Hé`):
+- [ ] **Step 1: Write the failing tests** in `tests/cli.rs` (each with `HYPERBURN_HOME` = a temp dir whose path
+  contains a space and a non-ASCII character, e.g. `Hyperburn Hé`):
 
 ```rust
 #[test] fn config_set_then_get_round_trips()        // set recommend.quant q5_k_m → get prints "q5_k_m"; config.toml exists
@@ -600,17 +600,17 @@ ids.
 #[test] fn recommend_with_no_gpu_says_nothing_matches() // no_gpu.json → stdout contains "No models match"
 #[test] fn models_lists_ollama_model_from_configured_dir() // paths.ollama_dir → fixture → "qwen3.5:9b" and "untested"
 #[test] fn pull_unknown_model_lists_catalog_ids()    // failure; stderr contains "qwen4-35b-a3b"
-#[test] fn pull_downloads_from_hf_endpoint()         // TORSION_CATALOG tiny catalog + local server → file exists, hash ok
+#[test] fn pull_downloads_from_hf_endpoint()         // HYPERBURN_CATALOG tiny catalog + local server → file exists, hash ok
 ```
 
   `rtx4060.json`: RTX 4060, cc (8, 9), VRAM 8,585,216,000 total / 7,600,000,000 free, bus 128, mem clock 8,501,000
   kHz, PCIe 4 x8; Ryzen 5 7600X, 6 physical / 12 logical, `avx2`, `avx512f`, `avx512_vnni`; RAM 33,393,000,000
   total / 24,000,000,000 available; no measurements.
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** `cargo test --workspace` → PASS.
-- [ ] **Step 5: Verify on the author's machine:** `cargo run --release -p torsion-cli -- hw --measure` (expect the RTX
+- [ ] **Step 5: Verify on the author's machine:** `cargo run --release -p hyperburn-cli -- hw --measure` (expect the RTX
   4060, PCIe 4.0 x8, ~272 GB/s theoretical, H2D 10-14 GB/s, NVMe sequential several GB/s);
-  `torsion recommend` (Qwen4 Q6_K row, fit `gpu+ram` or `gpu+ram+ssd`); `torsion recommend --quant any`;
-  `torsion models` (Ollama and LM Studio models listed). Paste the outputs into the PR description.
+  `hyperburn recommend` (Qwen4 Q6_K row, fit `gpu+ram` or `gpu+ram+ssd`); `hyperburn recommend --quant any`;
+  `hyperburn models` (Ollama and LM Studio models listed). Paste the outputs into the PR description.
 - [ ] **Step 6: Commit** `feat(cli): hw, recommend, models, pull and config commands`.
 
 ### Task 12: Milestone wrap-up

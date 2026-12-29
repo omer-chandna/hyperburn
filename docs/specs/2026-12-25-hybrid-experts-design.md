@@ -1,6 +1,6 @@
 # Hybrid experts and SSD lookahead (M5, M4): design
 
-Extends `2026-12-12-torsion-design.md` §6.4-§6.6 and §6.10 with what was measured on 2026-12-25. M5 is built before M4:
+Extends `2026-12-12-hyperburn-design.md` §6.4-§6.6 and §6.10 with what was measured on 2026-12-25. M5 is built before M4:
 the measurements below show that decode is bound by things M4 does not touch.
 
 ## What was measured
@@ -90,7 +90,7 @@ lose about 0.35 ms, the CPU computes a RAM-tier expert in 0.04 ms, and a file re
 pays for an expert that would be read again, and for one in RAM only if it stays in use. (A margin of 2 instead of 4 was
 as fast on average once read experts stayed in RAM, and 2 % slower with the lookahead.) Before they did, with the plain "beats the victim's" rule the
 refactor prompt took 63.5 ms per token in the second half of 128 tokens, with this one 34.5 (budget 16). Budget 64 gave
-27.3 tok/s in `torsion bench` against 25.2 with 16.
+27.3 tok/s in `hyperburn bench` against 25.2 with 16.
 
 The compute stream never waits on the copy stream: a slot counts as a hit only once the host has seen its copy finish,
 and a slot may be overwritten when the current layer does not use it (the layer's flag proves every earlier layer has
@@ -98,8 +98,8 @@ finished). Copies from the staging buffers leave at least 8 of the 16 free for r
 
 **Failures.** A failed read sets an abort word. Every queued wait returns at once, the token drains, the call returns the
 error and the next prefill starts clean. A wait gives up after 1 s (Windows resets a GPU that hangs for 2 s) and the
-call then fails: with `TORSION_ERR_IO` if the layer still lacked experts from the files, which says that the drive is
-too slow and leaves the engine as good as it was, else with `TORSION_ERR_DEVICE`. On such a drive a short prompt would
+call then fails: with `HYPERBURN_ERR_IO` if the layer still lacked experts from the files, which says that the drive is
+too slow and leaves the engine as good as it was, else with `HYPERBURN_ERR_DEVICE`. On such a drive a short prompt would
 fail every time. So a prefill from position 0 whose wait was given up runs once more, as a whole and the wide way: that
 way has no limit, and gives the same bits. No other failure is tried again.
 
@@ -181,16 +181,16 @@ of which it hides 1.3 / 0.7 ms and costs about half of that again. A read takes 
 beside it), about as long as a layer, so a prediction one layer ahead is often still being read when it is needed; two
 layers ahead more are in time, but more are wrong, and every expert read in vain costs about 0.08 ms.
 
-**Tuner** (`torsion-tune`). `torsion tune` measures decode over CPU threads, the lookahead width, the copy budget and
+**Tuner** (`hyperburn-tune`). `hyperburn tune` measures decode over CPU threads, the lookahead width, the copy budget and
 the compute location, records which experts are used, checks that logits are bitwise unchanged, and stores the result per
-model file, GPU, driver, CPU, RAM size and Torsion version (`2026-12-12-torsion-design.md` 6.10). The usage profile
+model file, GPU, driver, CPU, RAM size and Hyperburn version (`2026-12-12-hyperburn-design.md` 6.10). The usage profile
 decides which experts of each layer start in RAM; the planner starts none in VRAM, because reading a prompt replaces
 them, unless all of them fit: then none of the settings matters, and only the defaults are measured.
 
 On the reference machine no setting beats the defaults (`UD-Q4_K_M`, cold caches before every run, noise 0.3 %): 5 or 6
 threads and a lookahead of 2 gain 0.6 %, below the 1 % the tuner asks for; 3 threads lose 2.5 %, 2 threads 13 %, no
 lookahead 1.6 %. Copy margins other than 4 lose too (2: 2.0 %, 8: 3.7 %), so the margin is not a setting. The profile
-is worth more than any of them. On the six `torsion bench` prompts, none of which it was recorded on, in ms per token
+is worth more than any of them. On the six `hyperburn bench` prompts, none of which it was recorded on, in ms per token
 from the caches as they are after a load, tokens 1 to 64 / 65 to 256:
 
 | | `UD-Q6_K` | `UD-Q4_K_M` |
@@ -198,7 +198,7 @@ from the caches as they are after a load, tokens 1 to 64 / 65 to 256:
 | first experts of each layer in RAM | 34.6 / 27.4 | 27.0 / 23.5 |
 | most used ones in RAM | 30.5 / 27.2 | 25.7 / 23.4 |
 
-Reading a prompt takes 3 % less time on `UD-Q6_K` and the same on `UD-Q4_K_M`. `torsion bench` shows no difference: it
+Reading a prompt takes 3 % less time on `UD-Q6_K` and the same on `UD-Q4_K_M`. `hyperburn bench` shows no difference: it
 keeps the best of several runs of a prompt, and by then its experts are in RAM either way.
 
 ## Acceptance
@@ -206,6 +206,6 @@ keeps the best of several runs of a prompt, and by then its experts are in RAM e
 - CPU and GPU expert outputs are bytewise equal on random data for every format, ISA and column count.
 - Prefill and decode logits are bitwise equal with experts forced to the GPU, to the CPU and at random.
 - The logit gate of spec §2 passes.
-- `torsion bench` at `--ctx 32768` decodes above 31.5 tok/s (geomean of the six prompts). If it does not, the result is
+- `hyperburn bench` at `--ctx 32768` decodes above 31.5 tok/s (geomean of the six prompts). If it does not, the result is
   reported as missed with the measured breakdown.
 - `UD-Q6_K` runs, with per-layer hit rates and the predictor's hit rate reported.

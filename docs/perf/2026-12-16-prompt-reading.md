@@ -4,7 +4,7 @@ Goal (`docs/specs/2026-12-16-prompt-reading-design.md`): read prompts at least a
 prompts, and restored short remainders at least as fast as before the chunking-exact fix, with every output
 bit-identical to the engine at `62cde6a`. Bit-identity is pinned by `prefill_logits_sha256` per task in
 `bench/data/qwen38_9b_reference.json`, checked by `prefill_logits_match_reference` and
-`prefill_is_bit_identical_across_tunables` (`crates/torsion-sys/tests/qwen35_gpu.rs`).
+`prefill_is_bit_identical_across_tunables` (`crates/hyperburn-sys/tests/qwen35_gpu.rs`).
 
 ## Machine
 
@@ -14,11 +14,11 @@ bit-identical to the engine at `62cde6a`. Bit-identity is pinned by `prefill_log
 
 ## Before
 
-Interleaved, 3 rounds, order alternating, `--reps 5` inside each run; median over rounds. Torsion is the tree after
+Interleaved, 3 rounds, order alternating, `--reps 5` inside each run; median over rounds. Hyperburn is the tree after
 `bf6d0ce` (K splits follow the matrix shape; default tunables give the same splits as before).
 
 ```text
-cargo build --release --features cuda -p torsion-sys --example prompt_timing
+cargo build --release --features cuda -p hyperburn-sys --example prompt_timing
 python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin> --path-add <CUDA runtime DLL folder> --rounds 3
 ```
 
@@ -27,7 +27,7 @@ Each round runs `target/release/examples/prompt_timing --reps 5` and
 
 Prompt tok/s:
 
-| Task (prompt tokens) | llama.cpp | Torsion | Ratio |
+| Task (prompt tokens) | llama.cpp | Hyperburn | Ratio |
 |---|---:|---:|---:|
 | write tests (2368) | 2277.5 | 1801.9 | 0.791 |
 | refactor (1138) | 2222.1 | 1826.5 | 0.822 |
@@ -37,7 +37,7 @@ Prompt tok/s:
 | to python (984) | 2182.3 | 1964.9 | 0.900 |
 | **geometric mean** | 2134.4 | 1720.8 | 0.806 |
 
-Torsion restored-prefix TTFT of the "refactor" prompt (1138 ids), prefill of the last N tokens after `restore`, ms:
+Hyperburn restored-prefix TTFT of the "refactor" prompt (1138 ids), prefill of the last N tokens after `restore`, ms:
 
 | Tokens left | 1 | 7 | 70 |
 |---|---:|---:|---:|
@@ -47,7 +47,7 @@ Torsion restored-prefix TTFT of the "refactor" prompt (1138 ids), prefill of the
 
 Measured on 2026-12-16 for the design (`docs/specs/2026-12-16-prompt-reading-design.md`), at 1070b2f plus the restore fix; not re-measured since.
 
-| Component | Torsion | llama.cpp (`llama-bench -p 1138 -fa 1`) |
+| Component | Hyperburn | llama.cpp (`llama-bench -p 1138 -fa 1`) |
 |---|---:|---:|
 | FFN gate + up | 231 ms | 179 ms |
 | Other Q4_K | 189 ms | 139 ms |
@@ -61,17 +61,17 @@ The gap is in the int8 GEMMs (gate + up, other Q4_K, Q6_K): about 135 of the 145
 
 ## After
 
-Torsion at `2a2f4ec` (default tunables: `mmq_short` 5, `mmq_long` 5). Same machine, model and llama.cpp build as
+Hyperburn at `2a2f4ec` (default tunables: `mmq_short` 5, `mmq_long` 5). Same machine, model and llama.cpp build as
 "Before"; same commands:
 
 ```text
-cargo build --release --features cuda -p torsion-sys --example prompt_timing
+cargo build --release --features cuda -p hyperburn-sys --example prompt_timing
 python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin> --path-add <CUDA runtime DLL folder> --rounds 3
 ```
 
 Prompt tok/s, median of 3 interleaved rounds:
 
-| Task (prompt tokens) | llama.cpp | Torsion | Ratio | Before (ratio) |
+| Task (prompt tokens) | llama.cpp | Hyperburn | Ratio | Before (ratio) |
 |---|---:|---:|---:|---:|
 | write tests (2368) | 2293.0 | 2148.3 | 0.937 | 1801.9 (0.791) |
 | refactor (1138) | 2249.5 | 2145.4 | 0.954 | 1826.5 (0.822) |
@@ -96,8 +96,8 @@ to 0.920, short of 1.0. The restored remainder of 70 tokens is under its pre-P40
 ~11 ms faster than before but still ~8 ms over theirs.
 
 Decode is unchanged: `python bench/ab_qwen35.py --model <gguf> --qck-dir <qwen-coder-kernel> --python <its python>
---rounds 3 --reps 2` passes (geometric mean 150.5 vs qwen-coder-kernel's 146.1 tok/s, ratio 1.030; Torsion's tokens
-equal the reference's on every task; Torsion and qwen-coder-kernel (`qck`, the read-only port source) differ on the two
+--rounds 3 --reps 2` passes (geometric mean 150.5 vs qwen-coder-kernel's 146.1 tok/s, ratio 1.030; Hyperburn's tokens
+equal the reference's on every task; Hyperburn and qwen-coder-kernel (`qck`, the read-only port source) differ on the two
 re-frozen tasks "add comments" and "implement" by design, see `revisions` and `qck_greedy_tokens` in
 `bench/data/qwen38_9b_reference.json`).
 

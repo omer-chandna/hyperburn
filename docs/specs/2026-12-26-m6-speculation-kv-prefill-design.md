@@ -1,6 +1,6 @@
 # M6: prompt reading, speculation, saved state and long context for Qwen4 35B-A3B — Design
 
-- **Status:** follows the approved design `docs/specs/2026-12-12-torsion-design.md` (§2, §6.5, §6.7, §6.8, §7, §8), whose
+- **Status:** follows the approved design `docs/specs/2026-12-12-hyperburn-design.md` (§2, §6.5, §6.7, §6.8, §7, §8), whose
   scope for M6 it fills in. What it adds or changes is marked **(my call)**.
 - **Model facts:** `docs/specs/2026-12-18-qwen4exp-facts.md`. **The engine today:**
   `docs/specs/2026-12-25-hybrid-experts-design.md`.
@@ -136,7 +136,7 @@ hybrid passes of 16 columns for prompts of 48 columns or more (up to 32 there is
 - `restore` keeps the contract of `engine.h`: it fails once the KV cache no longer holds the prefix. The engine keeps the
   tokens whose keys and values are there, which after a restore may be more than the sequence. Pooled indexer keys need no
   saving: the block that is open at the prefix's end is pooled again by the pass that completes it.
-- The generic prefix cache of `torsion-runtime` then works unchanged.
+- The generic prefix cache of `hyperburn-runtime` then works unchanged.
 
 ### 4.5 Speculative decoding
 
@@ -145,7 +145,7 @@ hybrid passes of 16 columns for prompts of 48 columns or more (up to 32 there is
   its k, v and indexer projections, neither its attention nor its experts.
 - **Drafts** score the first 65,536 rows of the output matrix (`draft_vocab`, as in `qwen35`).
 - **Rounds** follow `engine.h`: MTP, lookup, gated lookup. Verify passes take up to 12 columns.
-- **Policy.** `torsion-runtime`'s policy learns the time of a verify by its width. **(my call)** For an engine with experts
+- **Policy.** `hyperburn-runtime`'s policy learns the time of a verify by its width. **(my call)** For an engine with experts
   outside VRAM its first guess comes from the engine's own one-column time, not from a constant, and a width is only used if
   its expected tokens per millisecond beat the plain pass. So speculation never makes a prompt slower for long.
 - **Expert-aware drafts** (stop drafting when a draft's experts are mostly missing) are tried and kept only if faster.
@@ -153,11 +153,11 @@ hybrid passes of 16 columns for prompts of 48 columns or more (up to 32 there is
 
 ### 4.6 Sampling
 
-- ABI 5: `torsion_sampling { float temperature, top_p; int32_t top_k; uint64_t seed; }`, set per request.
+- ABI 5: `hyperburn_sampling { float temperature, top_p; int32_t top_k; uint64_t seed; }`, set per request.
 - Temperature 0 is greedy. Otherwise a column's token is the one with the highest `logit / T + gumbel(seed, position, token)`
   among those that top-k and top-p leave. Both engines.
 - The server passes a request's values on; what a request leaves out comes from the file's `general.sampling.*`, else greedy.
-  `torsion bench` and the test suites always run greedy.
+  `hyperburn bench` and the test suites always run greedy.
 
 ### 4.7 KV cache
 
