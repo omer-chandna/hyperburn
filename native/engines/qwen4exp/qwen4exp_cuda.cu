@@ -771,6 +771,18 @@ ak_status fgemv(const Q4Engine& e, const Mat& m, const float* x, float* y, int y
 
 const float* fp(const Mat& m) { return reinterpret_cast<const float*>(m.w); }
 
+template <bool FUSED>
+void launch_hc_up_pre(const Bufs& b, int di_rows, const uint8_t* up, float* inj, int T, cudaStream_t s) {
+    switch (T) {
+        case 1: k_hc_up_pre<FUSED, 1><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, di_rows, up, b.xn, b.cur, b.cq, b.cd, inj); break;
+        case 2: k_hc_up_pre<FUSED, 2><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, di_rows, up, b.xn, b.cur, b.cq, b.cd, inj); break;
+        case 3: k_hc_up_pre<FUSED, 3><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, di_rows, up, b.xn, b.cur, b.cq, b.cd, inj); break;
+        case 4: k_hc_up_pre<FUSED, 4><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, di_rows, up, b.xn, b.cur, b.cq, b.cd, inj); break;
+        case 5: k_hc_up_pre<FUSED, 5><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, di_rows, up, b.xn, b.cur, b.cq, b.cd, inj); break;
+        case 6: k_hc_up_pre<FUSED, 6><<<kD / 32, kHcUpThreads, 0, s>>>(b.y, di_rows, up, b.xn, b.cur, b.cq, b.cd, inj); break;
+    }
+}
+
 // hc_mix (facts §3.2) on T <= kMaxCols columns of R: cur (f32 + q8_1) and, unless null, inj. fused: how the streams are
 // averaged (hc_mean); all mixers but the trunk's output head do it so.
 ak_status hc_mix(const Q4Engine& e, const float* R, const Mat& norm, const Mat& di, const Mat& up, bool fused,
@@ -781,11 +793,9 @@ ak_status hc_mix(const Q4Engine& e, const float* R, const Mat& norm, const Mat& 
     TRY(gemv(e, di, b.xq, b.xd, b.y, di.rows, T));
     if (T <= kFusedMaxCols && up.code == kTrunkCode) {
         if (fused) {
-            k_hc_up_pre<true><<<dim3(kD / 32, T), kHcUpThreads, 0, s>>>(b.y, di.rows, up.w, b.xn, b.cur, b.cq, b.cd,
-                                                                        inj);
+            launch_hc_up_pre<true>(b, di.rows, up.w, inj, T, s);
         } else {
-            k_hc_up_pre<false><<<dim3(kD / 32, T), kHcUpThreads, 0, s>>>(b.y, di.rows, up.w, b.xn, b.cur, b.cq, b.cd,
-                                                                         inj);
+            launch_hc_up_pre<false>(b, di.rows, up.w, inj, T, s);
         }
         return AK_OK;
     }
@@ -1303,6 +1313,8 @@ FusedExperts fused_experts_nc(int T) {
         case 2: return fused_experts_launchers<code, 2>();
         case 3: return fused_experts_launchers<code, 3>();
         case 4: return fused_experts_launchers<code, 4>();
+        case 5: return fused_experts_launchers<code, 5>();
+        case 6: return fused_experts_launchers<code, 6>();
         default: return {};
     }
 }
@@ -2307,7 +2319,11 @@ ak_status load_kernels(const Model& m, const std::set<std::pair<int, int>>& shap
         kernel_of(k_move_words),
         // Hyper-connections
         kernel_of(k_hc_norm), kernel_of(k_hc_lo), kernel_of(k_hc_pre<false>), kernel_of(k_hc_pre<true>),
-        kernel_of(k_hc_post), kernel_of(k_hc_up_pre<false>), kernel_of(k_hc_up_pre<true>),
+        kernel_of(k_hc_post),
+        kernel_of(k_hc_up_pre<false, 1>), kernel_of(k_hc_up_pre<false, 2>), kernel_of(k_hc_up_pre<false, 3>),
+        kernel_of(k_hc_up_pre<false, 4>), kernel_of(k_hc_up_pre<false, 5>), kernel_of(k_hc_up_pre<false, 6>),
+        kernel_of(k_hc_up_pre<true, 1>), kernel_of(k_hc_up_pre<true, 2>), kernel_of(k_hc_up_pre<true, 3>),
+        kernel_of(k_hc_up_pre<true, 4>), kernel_of(k_hc_up_pre<true, 5>), kernel_of(k_hc_up_pre<true, 6>),
         // GDN
         kernel_of(k_gdn_conv), kernel_of(k_gdn), kernel_of(k_gdn_gated_norm),
         // Attention, dense and sparse (fp16, kv8, k8v4) and raw indexer ring

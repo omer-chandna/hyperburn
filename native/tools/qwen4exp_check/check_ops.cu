@@ -930,10 +930,24 @@ static void check_fused_hc(std::mt19937& rng) {
             k_gemv_s32<1><<<dim3((kDH + kTrunkRows - 1) / kTrunkRows, T), 128>>>(up, loq, lod, g, kDH, kDH, kLow, T);
             if (head) {
                 k_hc_pre<false><<<dim3(kD / 256, T), 256>>>(xn, g, a.cur, a.cq, a.cd);
-                k_hc_up_pre<false><<<dim3(kD / 32, T), kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr);
+                switch (T) {
+                    case 1: k_hc_up_pre<false, 1><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr); break;
+                    case 2: k_hc_up_pre<false, 2><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr); break;
+                    case 3: k_hc_up_pre<false, 3><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr); break;
+                    case 4: k_hc_up_pre<false, 4><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr); break;
+                    case 5: k_hc_up_pre<false, 5><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr); break;
+                    case 6: k_hc_up_pre<false, 6><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, nullptr); break;
+                }
             } else {
                 k_hc_pre<true><<<dim3(kD / 256, T), 256>>>(xn, g, a.cur, a.cq, a.cd);
-                k_hc_up_pre<true><<<dim3(kD / 32, T), kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, b.inj);
+                switch (T) {
+                    case 1: k_hc_up_pre<true, 1><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, b.inj); break;
+                    case 2: k_hc_up_pre<true, 2><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, b.inj); break;
+                    case 3: k_hc_up_pre<true, 3><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, b.inj); break;
+                    case 4: k_hc_up_pre<true, 4><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, b.inj); break;
+                    case 5: k_hc_up_pre<true, 5><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, b.inj); break;
+                    case 6: k_hc_up_pre<true, 6><<<kD / 32, kHcUpThreads>>>(y, di_rows, up, xn, b.cur, b.cq, b.cd, b.inj); break;
+                }
             }
             CK(cudaGetLastError());
             const std::string what =
@@ -1277,7 +1291,7 @@ static void check_fused_experts_nc(const char* name, std::mt19937& rng) {
         if (found >= 0) {
             hgroups[found].pairs[hgroups[found].n++] = static_cast<uint8_t>(p);
         } else {
-            hgroups.push_back({ptrs[p], 1, {static_cast<uint8_t>(p), 0, 0, 0}});
+            hgroups.push_back({ptrs[p], 1, {static_cast<uint8_t>(p)}});
         }
     }
     const int ng = static_cast<int>(hgroups.size());
@@ -1341,6 +1355,8 @@ static void check_fused_experts(const char* name, std::mt19937& rng) {
     check_fused_experts_nc<code, 2>(name, rng);
     check_fused_experts_nc<code, 3>(name, rng);
     check_fused_experts_nc<code, 4>(name, rng);
+    check_fused_experts_nc<code, 5>(name, rng);
+    check_fused_experts_nc<code, 6>(name, rng);
 }
 
 static void check_moe(std::mt19937& rng) {

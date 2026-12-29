@@ -43,7 +43,7 @@ namespace q4x {
 
 constexpr int kMaxCols = 16;                  // widest forward pass; up to this width the experts run in groups
 constexpr int kMaxPairs = kMaxCols * kNUsed;  // (column, expert) pairs of such a pass, per layer
-constexpr int kGroupMaxCols = 4;              // matches kFusedMaxCols: max columns sharing one VRAM expert group
+constexpr int kGroupMaxCols = 6;              // matches kFusedMaxCols: max columns sharing one VRAM expert group
 constexpr unsigned long long kHandWaitNs = 1000000000ull;  // Windows resets a GPU that hangs for 2 s
 // A wait looks at the timer every 3 to 20 us. The GPU's work for the display may come between two looks and take some
 // ms. What is longer was no wait.

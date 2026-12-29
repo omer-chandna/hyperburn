@@ -495,7 +495,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
             if (found >= 0) {
                 h.uniq[found].pairs[h.uniq[found].n++] = static_cast<uint8_t>(p);
             } else {
-                h.uniq[n_uniq] = {ptr, 1, {static_cast<uint8_t>(p), 0, 0, 0}};
+                h.uniq[n_uniq] = {ptr, 1, {static_cast<uint8_t>(p)}};
                 ++n_uniq;
             }
         }

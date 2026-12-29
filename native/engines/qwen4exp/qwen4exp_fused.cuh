@@ -20,7 +20,7 @@
 namespace q4x {
 
 constexpr int kTrunkCode = akd::kQtQ8_0;
-constexpr int kFusedMaxCols = 4;
+constexpr int kFusedMaxCols = 6;
 static_assert(kFusedMaxCols == kGroupMaxCols, "VramGroup capacity matches kFusedMaxCols");
 constexpr int kFusedThreads = 128;  // per block of the kernels made of matrix rows
 constexpr int kTrunkRows = kFusedThreads / 32 * akd::qgemv_ll_rows_per_warp(kTrunkCode);  // of such a block
@@ -44,60 +44,83 @@ __device__ __forceinline__ void trunk_rows(const uint8_t* W, int row0, int K, co
 }
 
 // ---- Hyper-connection mix, from the down_inject product on: k_hc_lo, 32-value-sum `up` (qwen4exp_tc.cuh) and
-// k_hc_pre<FUSED>. Every block computes lo again, then the 4 x 32 rows of `up` that one q8_1 block of cur needs. y:
-// rows of the down product, di_rows per column; inj may be null. The up product and the q8_1 form of lo are not written.
-// grid (kD / 32, T), kHcUpThreads threads (faster than 256 or 1024 on an RTX 4060).
+// k_hc_pre<FUSED>, reading `up` (2.23 MB/mixer) once across all NC columns. y: rows of the down product, di_rows per
+// column; inj may be null. The up product and the q8_1 form of lo are not written.
+// grid (kD / 32), kHcUpThreads threads (faster than 256 or 1024 on an RTX 4060).
 constexpr int kHcUpThreads = 512;
 
-template <bool FUSED>
+template <bool FUSED, int NC>
 __global__ void __launch_bounds__(kHcUpThreads) k_hc_up_pre(const float* y, int di_rows, const uint8_t* up,
                                                             const float* xn, float* cur, int8_t* cq, float* cd,
                                                             float* inj) {
-    __shared__ __align__(16) int8_t loq[kLow];
-    __shared__ float lod[kLow / 32];
-    __shared__ float g[kHc][32];
-    const size_t c = blockIdx.y;
-    const float* yc = y + c * di_rows;
-    if (threadIdx.x < kLow) hc_lo_block(yc, loq, lod);
-    if (inj && blockIdx.x == 0 && threadIdx.x < kHc) inj[c * kHc + threadIdx.x] = hc_inject(yc, threadIdx.x);
+    static_assert(NC >= 1 && NC <= kFusedMaxCols, "NC out of fused range");
+    __shared__ __align__(16) int8_t loq[NC][kLow];
+    __shared__ float lod[NC][kLow / 32];
+    __shared__ float g[NC][kHc][32];
+    // 512 threads = 2 groups of kLow (256), preparing up to 2 columns of loq/lod in parallel.
+    const int half = threadIdx.x >> 8;
+    const int tid = threadIdx.x & 255;
+    const int warp8 = tid >> 5;
+    const int lane8 = tid & 31;
+#pragma unroll
+    for (int c = half; c < NC; c += 2) {
+        const float* yc = y + static_cast<size_t>(c) * di_rows;
+        const float v = __fmul_rn(0.25f, yc[tid]);
+        akd::q8_1_ll_lane(g_silu(v), loq[c] + 32 * warp8, lod[c] + warp8, lane8);
+    }
+    if (inj && blockIdx.x == 0 && threadIdx.x < NC * kHc) {
+        const int c = threadIdx.x / kHc;
+        const int s = threadIdx.x % kHc;
+        inj[c * kHc + s] = hc_inject(y + static_cast<size_t>(c) * di_rows, s);
+    }
     __syncthreads();
     const int i0 = blockIdx.x * 32;
-    // 512 threads = 128 four-lane groups: all 4 streams x 32 rows computed in one pass with 32-value sums.
+    // 512 threads = 128 four-lane groups: all 4 streams x 32 rows computed in one pass with 32-value sums,
+    // loading each Q8_0 weight block once for all NC columns.
     const int grp = threadIdx.x >> 2;
     const int t = threadIdx.x & 3;
     const int s = grp >> 5;
     const int row = grp & 31;
     const uint8_t* wrow =
         up + static_cast<size_t>(s * kD + i0 + row) * akd::qt_bytes(kTrunkCode, static_cast<size_t>(kLow));
-    float acc = 0.f;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.f;
 #pragma unroll
     for (int b = 0; b < kLow / 32; b += 2) {
 #pragma unroll
         for (int o = 0; o < 2; ++o) {
             const int bi = b + o;
             const TcQ8Row w = tc_load_row(wrow + static_cast<size_t>(bi) * 34, t, o);
-            const int2 x = *reinterpret_cast<const int2*>(loq + bi * 32 + 8 * t);
-            int sum = __dp4a(w.w0, x.x, 0);
-            sum = __dp4a(w.w1, x.y, sum);
-            sum += __shfl_xor_sync(0xffffffff, sum, 2);
-            sum += __shfl_xor_sync(0xffffffff, sum, 1);
-            if (t == 0) acc = __fmaf_rn(__fmul_rn(w.d, lod[bi]), akd::qg_unbias(sum + akd::kQgBiasBits), acc);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const int2 x = *reinterpret_cast<const int2*>(loq[c] + bi * 32 + 8 * t);
+                int sum = __dp4a(w.w0, x.x, 0);
+                sum = __dp4a(w.w1, x.y, sum);
+                sum += __shfl_xor_sync(0xffffffff, sum, 2);
+                sum += __shfl_xor_sync(0xffffffff, sum, 1);
+                if (t == 0) acc[c] = __fmaf_rn(__fmul_rn(w.d, lod[c][bi]), akd::qg_unbias(sum + akd::kQgBiasBits), acc[c]);
+            }
         }
     }
-    if (t == 0) g[s][row] = acc;
+    if (t == 0) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) g[c][s][row] = acc[c];
+    }
     __syncthreads();
-    if (threadIdx.x >= 32) return;
-    const int lane = threadIdx.x;
-    const float* xnc = xn + c * kDH;
+    const int c = threadIdx.x >> 5;
+    if (c >= NC) return;
+    const int lane = threadIdx.x & 31;
+    const float* xnc = xn + static_cast<size_t>(c) * kDH;
     float x[kHc], gate[kHc];
 #pragma unroll
-    for (int s = 0; s < kHc; ++s) {
-        x[s] = xnc[s * kD + i0 + lane];
-        gate[s] = g[s][lane];
+    for (int st = 0; st < kHc; ++st) {
+        x[st] = xnc[st * kD + i0 + lane];
+        gate[st] = g[c][st][lane];
     }
     const float r = hc_mean<FUSED>(x, gate);
-    cur[c * kD + i0 + lane] = r;
-    akd::q8_1_ll_lane(r, cq + c * kD + i0, cd + c * (kD / 32) + i0 / 32, lane);
+    cur[static_cast<size_t>(c) * kD + i0 + lane] = r;
+    akd::q8_1_ll_lane(r, cq + static_cast<size_t>(c) * kD + i0, cd + static_cast<size_t>(c) * (kD / 32) + i0 / 32, lane);
 }
 
 // ---- The shared expert together with the routed ones: the first blocks work on the shared expert (reading its weights
