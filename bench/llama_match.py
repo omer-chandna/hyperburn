@@ -1,6 +1,6 @@
-"""Does Torsion's greedy output agree with llama.cpp's (the reference implementation) on the coding prompts?
+"""Does Hyperburn's greedy output agree with llama.cpp's (the reference implementation) on the coding prompts?
 
-    python bench/llama_match.py --model <gguf path> [--llama-bin <llama.cpp build/bin>] [--torsion <torsion binary>]
+    python bench/llama_match.py --model <gguf path> [--llama-bin <llama.cpp build/bin>] [--hyperburn <hyperburn binary>]
         [--n 64] [--port 8091] [--path-add <folder with the CUDA runtime DLLs for llama.cpp>]
         [--reference <frozen reference json> [--dry-run]]
 
@@ -9,11 +9,11 @@
 --reference (for example bench/data/qwen4_35b_reference.json) takes llama.cpp's output from a frozen file instead of
 running llama-completion: each task's `greedy_text` is the reference text, and `greedy_tokens` its token ids (--n must equal
 their count). --llama-bin is then not needed. --dry-run loads and validates the reference against the
-prompt file and the chat template, prints a summary and exits, without starting `torsion serve`.
+prompt file and the chat template, prints a summary and exits, without starting `hyperburn serve`.
 
 The llama.cpp folder comes from --llama-bin or LLAMA_CPP_BIN. For each of the six chat requests of
 bench/data/coding_prompts.json it runs
-  - `torsion serve` (started here, on --port, stopped at the end): the request goes to /v1/chat/completions with
+  - `hyperburn serve` (started here, on --port, stopped at the end): the request goes to /v1/chat/completions with
     max_tokens = --n, so the server renders the GGUF's chat template and decodes greedily with speculation on;
   - `llama-completion --temp 0 -n <n> --ignore-eos` on the same prompt, rendered by bench/llama_baseline.py with the
     same template (llama.cpp 5d4c8ee crashes in its own chat mode with a system prompt).
@@ -57,7 +57,7 @@ def post(url: str, body: dict, timeout: int) -> dict:
 
 
 class Serve:
-    """`torsion serve` on 127.0.0.1:port for the lifetime of the `with` block."""
+    """`hyperburn serve` on 127.0.0.1:port for the lifetime of the `with` block."""
 
     def __init__(self, exe: Path, port: int, ctx: int, timeout: int, ram_budget: str | None = None):
         self.base = f"http://127.0.0.1:{port}"
@@ -70,7 +70,7 @@ class Serve:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                die(f"torsion serve exited ({self.proc.returncode}):\n{self.tail()}")
+                die(f"hyperburn serve exited ({self.proc.returncode}):\n{self.tail()}")
             try:
                 with urllib.request.urlopen(self.base + "/health", timeout=5) as r:
                     if r.status == 200:
@@ -79,7 +79,7 @@ class Serve:
                 pass
             time.sleep(0.5)
         self.close()
-        die("torsion serve did not become ready in time")
+        die("hyperburn serve did not become ready in time")
 
     def tail(self) -> str:
         self.log.flush()
@@ -102,7 +102,7 @@ class Serve:
         self.close()
 
 
-def torsion_text(serve: Serve, model: str, messages: list[dict], n: int, timeout: int) -> tuple[str, int]:
+def hyperburn_text(serve: Serve, model: str, messages: list[dict], n: int, timeout: int) -> tuple[str, int]:
     out = post(serve.base + "/v1/chat/completions",
                {"model": model, "messages": messages, "max_tokens": n, "temperature": 0}, timeout)
     msg = out["choices"][0]["message"]
@@ -174,11 +174,11 @@ def main() -> None:
     ap.add_argument("--model", required=True, help="GGUF path (read for the chat template, and handed to both)")
     ap.add_argument("--llama-bin", default=os.environ.get("LLAMA_CPP_BIN"),
                     help="llama.cpp build/bin folder (default: $LLAMA_CPP_BIN)")
-    ap.add_argument("--torsion", default=None, help="torsion binary (default: target/release/torsion)")
+    ap.add_argument("--hyperburn", default=None, help="hyperburn binary (default: target/release/hyperburn)")
     ap.add_argument("--n", type=int, default=64, help="tokens to compare")
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--ctx", type=int, default=8192)
-    ap.add_argument("--ram-budget", default=None, help="optional --ram-budget GB passed to torsion serve")
+    ap.add_argument("--ram-budget", default=None, help="optional --ram-budget GB passed to hyperburn serve")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--path-add", action="append", default=[], help="folder prepended to PATH (CUDA runtime DLLs)")
     ap.add_argument("--reference", help="frozen llama.cpp output (json) to compare against instead of running llama.cpp")
@@ -195,9 +195,9 @@ def main() -> None:
             die(f"{llama} not found")
     if args.dry_run and not args.reference:
         die("--dry-run needs --reference")
-    exe = Path(args.torsion) if args.torsion else ROOT / "target" / "release" / f"torsion{suffix}"
+    exe = Path(args.hyperburn) if args.hyperburn else ROOT / "target" / "release" / f"hyperburn{suffix}"
     if not exe.is_file() and not args.dry_run:
-        die(f"{exe} not found; build it with `cargo build --release --features cuda` or pass --torsion")
+        die(f"{exe} not found; build it with `cargo build --release --features cuda` or pass --hyperburn")
     model = Path(args.model)
     if not model.is_file():
         die(f"{model} is not a file; --model must be a GGUF path")
@@ -222,7 +222,7 @@ def main() -> None:
                                      args.timeout) for t in tasks}
     with Serve(exe, args.port, args.ctx, args.timeout, args.ram_budget) as serve:
         for t in tasks:
-            ours, n_ours = torsion_text(serve, str(model), t["messages"], args.n, args.timeout)
+            ours, n_ours = hyperburn_text(serve, str(model), t["messages"], args.n, args.timeout)
             theirs = ref[t["name"]]
             k = agree_len(ours, theirs)
             same = ours.strip() == theirs.strip() and n_ours == args.n
@@ -230,7 +230,7 @@ def main() -> None:
             print(f"{'MATCH' if same else 'DIFFER':6s} {t['name']:12s} {k:4d} / {len(ours):4d} chars agree "
                   f"({n_ours} tokens)", flush=True)
             if not same:
-                print(f"   torsion: {ours[max(0, k - 30):k + 60]!r}\n   llama:   {theirs[max(0, k - 30):k + 60]!r}")
+                print(f"   hyperburn: {ours[max(0, k - 30):k + 60]!r}\n   llama:   {theirs[max(0, k - 30):k + 60]!r}")
     print(f"\n{agreeing} / {len(tasks)} prompts agree on the first {args.n} tokens")
     sys.exit(0 if agreeing == len(tasks) else 1)
 

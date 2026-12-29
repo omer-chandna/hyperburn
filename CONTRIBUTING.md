@@ -1,4 +1,4 @@
-# Contributing to Torsion
+# Contributing to Hyperburn
 
 ## Workflow
 
@@ -25,27 +25,27 @@ Tests never touch the real network.
 
 ## Building with CUDA
 
-The CUDA backend is a separate plugin (`torsion_cuda.dll` / `libtorsion_cuda.so`) that the
-main binary loads at run time, so Torsion still works without CUDA. It is off by default.
+The CUDA backend is a separate plugin (`hyperburn_cuda.dll` / `libhyperburn_cuda.so`) that the
+main binary loads at run time, so Hyperburn still works without CUDA. It is off by default.
 Enable it with the `cuda` cargo feature (`cargo build --features cuda`); it needs:
 
 - a CUDA toolkit 12.8 or newer with `nvcc`, CMake 3.24+ and Ninja (on Windows also the MSVC build tools);
-- `TORSION_CUDA_PATH`, the toolkit folder. Without it `CUDA_PATH` is used. The build refuses an
+- `HYPERBURN_CUDA_PATH` (or legacy `TORSION_CUDA_PATH`), the toolkit folder. Without it `CUDA_PATH` is used. The build refuses an
   `nvcc` older than 12.8 and names the path and version it found;
-- optionally `TORSION_CUDA_ARCHS`, in CMake syntax (default `native`, the GPU in this machine).
+- optionally `HYPERBURN_CUDA_ARCHS` (or legacy `TORSION_CUDA_ARCHS`), in CMake syntax (default `native`, the GPU in this machine).
   CI and releases use `80-real;86-real;89-real;90-real;120-real;120-virtual`. Pre-Ampere GPUs
   (sm_75 and older) are not built.
 
-The plugin is copied next to the `torsion` binary in `target/<profile>/`. CI has a compile-only CUDA
+The plugin is copied next to the `hyperburn` binary in `target/<profile>/`. CI has a compile-only CUDA
 job (no GPU).
 
 ## Release archives
 
 `.github/workflows/release.yml` builds Windows x64 (`.zip`) and Linux x64 (`.tar.gz`) release
-archives containing the `torsion` binary, the CUDA plugin (`torsion_cuda.dll` / `libtorsion_cuda.so`,
-compiled for `TORSION_CUDA_ARCHS="80-real;86-real;89-real;90-real;120-real;120-virtual"`), `LICENSE`,
+archives containing the `hyperburn` binary, the CUDA plugin (`hyperburn_cuda.dll` / `libhyperburn_cuda.so`,
+compiled for `HYPERBURN_CUDA_ARCHS="80-real;86-real;89-real;90-real;120-real;120-virtual"`), `LICENSE`,
 and `README.md`, alongside `SHA256SUMS.txt`. Each build extracts the archive into a clean directory
-and smoke-tests `torsion --version` and `torsion recommend`.
+and smoke-tests `hyperburn --version` and `hyperburn recommend`.
 
 - **Dry run (on demand):** trigger the `Release` workflow manually (`workflow_dispatch`) to build,
   smoke-test, and upload the archives and `SHA256SUMS.txt` as workflow artifacts without publishing a
@@ -60,27 +60,27 @@ them. They read these environment variables:
 
 | Variable | Purpose |
 | --- | --- |
-| `TORSION_QWEN35_GGUF` | Path to the Qwen3.8 9B Q4_K_M GGUF that the `qwen35` tests and the frozen reference in `bench/data/qwen38_9b_reference.json` use (GGUF sha256 `c7f6915f1d9c…`). Tests that need it panic naming it when it is unset. |
-| `TORSION_QWEN4_GGUF` | Path to shard 1 of the Qwen4 35B-A3B `UD-Q4_K_M` GGUF (architecture `qwen4exp`, shard 2 beside it). Used by `qwen4exp_gpu` (panics if unset) and the tokenizer/chat-template tests against `bench/data/qwen4_35b_reference.json` (print a note and pass when unset). |
+| `HYPERBURN_QWEN35_GGUF` | Path to the Qwen3.8 9B Q4_K_M GGUF that the `qwen35` tests and the frozen reference in `bench/data/qwen38_9b_reference.json` use (GGUF sha256 `c7f6915f1d9c…`). Tests that need it panic naming it when it is unset. |
+| `HYPERBURN_QWEN4_GGUF` | Path to shard 1 of the Qwen4 35B-A3B `UD-Q4_K_M` GGUF (architecture `qwen4exp`, shard 2 beside it). Used by `qwen4exp_gpu` (panics if unset) and the tokenizer/chat-template tests against `bench/data/qwen4_35b_reference.json` (print a note and pass when unset). |
 | `LLAMA_CPP_BIN` | llama.cpp's `build/bin` folder. The tokenizer test compares with `llama-tokenize` and the runtime test with `llama-completion`; both skip that comparison when it is unset. |
 | `LLAMA_CPP_DLL_DIR` | On Windows, the folder of the CUDA runtime DLLs that llama.cpp was built against. The runtime test puts it on `llama-completion`'s PATH. `llama-tokenize` does not get it, so put the folder on PATH yourself too. |
-| `TORSION_TEST_GGUF` | Any GGUF file, for `torsion-gguf`'s `reads_real_model_header`. |
+| `HYPERBURN_TEST_GGUF` | Any GGUF file, for `hyperburn-gguf`'s `reads_real_model_header`. |
 
 Run them with the `cuda` feature, in release, one test at a time (the `qwen35` engine allows one
 live instance per process, and the 9B model fills most of an 8 GB card, so run one suite at a time
 too):
 
 ```
-cargo test --release --features cuda -p torsion-sys --test qwen35_gpu -- --ignored --test-threads=1
-cargo test --release --features cuda -p torsion-sys --test qwen4exp_gpu -- --ignored --test-threads=1
-cargo test --release --features cuda -p torsion-runtime --test qwen35_gpu -- --ignored --test-threads=1
-cargo test --release -p torsion-runtime --test prefix -- --ignored --test-threads=1
-cargo test --release --features cuda -p torsion-server --test qwen35_gpu -- --ignored --test-threads=1
-cargo test --release -p torsion-tokenizer --test qwen35_model -- --ignored --test-threads=1
+cargo test --release --features cuda -p hyperburn-sys --test qwen35_gpu -- --ignored --test-threads=1
+cargo test --release --features cuda -p hyperburn-sys --test qwen4exp_gpu -- --ignored --test-threads=1
+cargo test --release --features cuda -p hyperburn-runtime --test qwen35_gpu -- --ignored --test-threads=1
+cargo test --release -p hyperburn-runtime --test prefix -- --ignored --test-threads=1
+cargo test --release --features cuda -p hyperburn-server --test qwen35_gpu -- --ignored --test-threads=1
+cargo test --release -p hyperburn-tokenizer --test qwen35_model -- --ignored --test-threads=1
 ```
 
 `cargo test --release --features cuda -- --ignored --test-threads=1` runs all of them, including
-the hardware measurements in `torsion-hw`, whose thresholds are for the author's machine.
+the hardware measurements in `hyperburn-hw`, whose thresholds are for the author's machine.
 
 Kernel bit-equality checks: `native/tools/qgemm_bitcheck/` holds two standalone programs that compare the unpacked-tile int8 GEMMs (`k_mmq4u`, `k_mmq6u`) with the kernels they must equal bit for bit (`k_mmq4`, `k_mmq6`) on random weights, over every tile shape the engine runs, partial tiles, split K and the fused gate + up. They need a GPU and are not part of the cargo or CMake builds. Run them after touching `native/cuda/qgemm.cuh`; each prints `OK: 0 mismatches` and exits 0 (so does `check_qgemv` below):
 
@@ -111,9 +111,9 @@ nvcc -O3 -std=c++17 --use_fast_math -arch=sm_89 -I native/include -I native/cuda
 
 The order of the `-I` options matters: the engine's `error.h` is the one in `native/cuda`. The CPU kernels are the scalar ones here, which give the same bits as the others. With GCC or Clang add the option named above here too.
 
-Prompt-reading speed: `cargo run --release --features cuda -p torsion-sys --example prompt_timing -- [--reps N] [--set name=value]...` prints Torsion's prefill times as JSON, and `python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin>` compares them with `llama-bench` in interleaved rounds.
+Prompt-reading speed: `cargo run --release --features cuda -p hyperburn-sys --example prompt_timing -- [--reps N] [--set name=value]...` prints Hyperburn's prefill times as JSON, and `python bench/prompt_speed.py --model <gguf> --llama-bin <llama.cpp build/bin>` compares them with `llama-bench` in interleaved rounds.
 
-Decode speed: `torsion bench <model> --ctx 32768`, on an otherwise idle PC, and `python bench/llama_baseline.py --server --reps 2 --bin <llama.cpp build/bin> --path-add <CUDA bin> --model <gguf> -- --n-cpu-moe <N>` for llama.cpp on the same prompts. Try several `N`: which one is fastest depends on the free VRAM. What another program holds in VRAM or RAM is missing for the experts, so compare runs of the same day, in turn.
+Decode speed: `hyperburn bench <model> --ctx 32768`, on an otherwise idle PC, and `python bench/llama_baseline.py --server --reps 2 --bin <llama.cpp build/bin> --path-add <CUDA bin> --model <gguf> -- --n-cpu-moe <N>` for llama.cpp on the same prompts. Try several `N`: which one is fastest depends on the free VRAM. What another program holds in VRAM or RAM is missing for the experts, so compare runs of the same day, in turn.
 
 ## Test hooks
 
@@ -121,13 +121,13 @@ These environment variables exist so tests and developers can control the enviro
 
 | Variable | Purpose |
 | --- | --- |
-| `TORSION_HOME` | Overrides the Torsion config and data directory. Without it, Windows keeps `config.toml` in `%APPDATA%\torsion` and `models\` and `hw.json` in `%LOCALAPPDATA%\torsion`; Linux and macOS use `~/.torsion`. |
-| `TORSION_HW_PROFILE` | Path to a JSON hardware profile that replaces detection; the measurement cache is ignored. |
-| `TORSION_CATALOG` | Path to a TOML catalog that replaces the embedded one. |
-| `TORSION_DISK_FREE` | Free disk space in bytes, replacing the real value (download space checks only; `recommend` ignores free space). |
+| `HYPERBURN_HOME` | Overrides the Hyperburn config and data directory (legacy `TORSION_HOME` is also accepted as a fallback). Without it, Windows keeps `config.toml` in `%APPDATA%\hyperburn` and `models\` and `hw.json` in `%LOCALAPPDATA%\hyperburn`; Linux and macOS use `~/.hyperburn`, automatically falling back to legacy `torsion` directories when the Hyperburn directory does not exist yet. |
+| `HYPERBURN_HW_PROFILE` | Path to a JSON hardware profile that replaces detection; the measurement cache is ignored (legacy `TORSION_HW_PROFILE` fallback). |
+| `HYPERBURN_CATALOG` | Path to a TOML catalog that replaces the embedded one (legacy `TORSION_CATALOG` fallback). |
+| `HYPERBURN_DISK_FREE` | Free disk space in bytes, replacing the real value (download space checks only; `recommend` ignores free space; legacy `TORSION_DISK_FREE` fallback). |
 | `HF_ENDPOINT` | Overrides the Hugging Face download endpoint (tests point it at a local server). |
 
-Tests that run the CLI also set `HF_TOKEN=""` and `HF_HOME` to a temp directory, so a real Hugging Face token never reaches a test server, and point `OLLAMA_MODELS`, `LLAMA_CACHE` and `HF_HUB_CACHE` (plus every `paths.*` config key a test does not use) at empty temp directories, so `torsion models` never scans the real user's model folders.
+Tests that run the CLI also set `HF_TOKEN=""` and `HF_HOME` to a temp directory, so a real Hugging Face token never reaches a test server, and point `OLLAMA_MODELS`, `LLAMA_CACHE` and `HF_HUB_CACHE` (plus every `paths.*` config key a test does not use) at empty temp directories, so `hyperburn models` never scans the real user's model folders.
 
 ## License
 
