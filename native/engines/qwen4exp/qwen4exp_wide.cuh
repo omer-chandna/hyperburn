@@ -286,9 +286,9 @@ int ram_place(Q4Engine& e, uint64_t bytes) {
     int best = -1;
     float most = -1.f;
     for (size_t i = 0; i < ex.ram.places.size(); ++i) {
-        const torsion::RamPlace& p = ex.ram.places[i];
+        const hyperburn::RamPlace& p = ex.ram.places[i];
         if (p.bytes != bytes || p.copying || p.reading > 0) continue;
-        if (p.key == torsion::RamPlace::kEmpty) return static_cast<int>(i);
+        if (p.key == hyperburn::RamPlace::kEmpty) return static_cast<int>(i);
         const int sl = ex.slot_of[p.key];
         // A copy from this place may still be under way.
         if (sl < 0 || e.wide.on_loan[sl] || e.wide.slot_copy[sl] > e.wide.copies_ended) continue;
@@ -322,7 +322,7 @@ ak_status host_weights(Q4Engine& e, int layer, int x, const uint8_t** at, int* s
     // No place in the RAM tier, or the read failed.
     TRY(next_stage(e, stage));
     TRY(read_expert(e.io, e.m.layers[layer], x, ex.h_fstage[*stage]));
-    e.bytes_in[TORSION_TIER_FILE] += layer_expert_bytes(e.m.layers[layer]);
+    e.bytes_in[HYPERBURN_TIER_FILE] += layer_expert_bytes(e.m.layers[layer]);
     *at = ex.h_fstage[*stage];
     return AK_OK;
 }
@@ -362,7 +362,7 @@ ak_status copy_expert(Q4Engine& e, WidePass& wp, int x, int sl) {
     w.slot_wave[sl] = 0;
     ex.fill_slot(sl, layer, x);
     wp.at.at[x] = At::kVram;
-    if (in_ram) e.bytes_in[TORSION_TIER_RAM] += eb;
+    if (in_ram) e.bytes_in[HYPERBURN_TIER_RAM] += eb;
     // When the link will have caught up.
     w.link_free = std::max(w.link_free, now_ms()) + static_cast<double>(eb) * w.ms_per_byte;
     return AK_OK;
@@ -574,7 +574,7 @@ ak_status launch_wave(Q4Engine& e, WidePass& wp, int b, const std::vector<int>& 
     const auto* up = tiles_fns<kOneIn>(L.e_up.code);
     const auto* down = tiles_fns<kDown>(L.e_down.code);
     if (!gate || !up || !down) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no tiled q8_1 GEMV for weight codes %d, %d, %d",
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: no tiled q8_1 GEMV for weight codes %d, %d, %d",
                             L.e_gate.code, L.e_up.code, L.e_down.code);
     }
     std::array<std::vector<ExpertTile>, kTileCols.size()> tiles;  // by kind

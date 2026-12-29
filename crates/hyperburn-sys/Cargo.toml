@@ -1,0 +1,34 @@
+[package]
+name = "hyperburn-sys"
+description = "Raw bindings to the Hyperburn native library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+links = "hyperburn_native"
+
+[features]
+# Builds the hyperburn_cuda plugin (needs a CUDA 12.8+ toolkit). The main binary never links CUDA.
+cuda = []
+
+[dependencies]
+libloading = "0.8"
+hyperburn-stream = { path = "../hyperburn-stream" }
+
+[build-dependencies]
+cmake = "0.1"
+cc = "1"
+
+[dev-dependencies]
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+hyperburn-gguf = { path = "../hyperburn-gguf" }
+hyperburn-hw = { path = "../hyperburn-hw" }
+hyperburn-plan = { path = "../hyperburn-plan" }
+hyperburn-tokenizer = { path = "../hyperburn-tokenizer" }
+
+[[example]]
+name = "prompt_timing"
+required-features = ["cuda"]

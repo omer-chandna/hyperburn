@@ -22,7 +22,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace torsion::cpu {
+namespace hyperburn::cpu {
 
 enum class Isa { Scalar = 0, Avx2 = 1, Avx512 = 2 };
 
@@ -85,7 +85,7 @@ void gemv_cols(Isa isa, int code, const uint8_t* W, const ActBlock* const* acts,
 // `isa`. No allocation, no global state.
 void expert_swiglu_quant(Isa isa, const float* gate, const float* up, int8_t* q, float* d, int n);
 
-// One version per instruction set, with the contracts above. avx2 and avx512 exist only where TORSION_CPU_X86 is
+// One version per instruction set, with the contracts above. avx2 and avx512 exist only where HYPERBURN_CPU_X86 is
 // defined.
 namespace scalar {
 void gemv_cols(int code, const uint8_t* W, const ActBlock* const* acts, const int8_t* const* xq,
@@ -132,4 +132,4 @@ static inline ScalesK4 unpack_scales_k4(const uint8_t* packed) {
     return {(a & 0x3f3f3f3fu) | (scale_4_7 << 32), (b & 0x3f3f3f3fu) | (min_4_7 << 32)};
 }
 
-}  // namespace torsion::cpu
+}  // namespace hyperburn::cpu

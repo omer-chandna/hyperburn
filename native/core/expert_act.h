@@ -22,12 +22,12 @@
 
 // Internal linkage: files built for AVX include this too, and must not emit a function others could be linked to.
 #if defined(__CUDACC__)
-#define TORSION_EXPERT_FN static __host__ __device__ __forceinline__
+#define HYPERBURN_EXPERT_FN static __host__ __device__ __forceinline__
 #else
-#define TORSION_EXPERT_FN static inline
+#define HYPERBURN_EXPERT_FN static inline
 #endif
 
-namespace torsion::expert {
+namespace hyperburn::expert {
 
 // exp(y) = 2^n p(r), n = round(y / ln2), r = y - n ln2. p(r) = 1 + r + r^2 (kExp2 + kExp3 r + ... + kExp6 r^4): the
 // minimax polynomial for the relative error on |r| <= ln2 / 2 (Remez), coefficients rounded to float; error 3.8e-9,
@@ -46,7 +46,7 @@ constexpr float kBelowHalf = 0x1.fffffep-2f;  // the largest float below 1/2
 constexpr float kMinNormal = 0x1p-126f;
 constexpr float kMaxFloat = 0x1.fffffep+127f;
 
-TORSION_EXPERT_FN uint32_t float_bits(float x) {
+HYPERBURN_EXPERT_FN uint32_t float_bits(float x) {
 #if defined(__CUDA_ARCH__)
     return __float_as_uint(x);
 #else
@@ -56,7 +56,7 @@ TORSION_EXPERT_FN uint32_t float_bits(float x) {
 #endif
 }
 
-TORSION_EXPERT_FN float bits_float(uint32_t u) {
+HYPERBURN_EXPERT_FN float bits_float(uint32_t u) {
 #if defined(__CUDA_ARCH__)
     return __uint_as_float(u);
 #else
@@ -67,7 +67,7 @@ TORSION_EXPERT_FN float bits_float(uint32_t u) {
 }
 
 // a * b + c, a * b, a + b and a / b, rounded once to nearest even.
-TORSION_EXPERT_FN float fma_rn(float a, float b, float c) {
+HYPERBURN_EXPERT_FN float fma_rn(float a, float b, float c) {
 #if defined(__CUDA_ARCH__)
     return __fmaf_rn(a, b, c);
 #else
@@ -75,7 +75,7 @@ TORSION_EXPERT_FN float fma_rn(float a, float b, float c) {
 #endif
 }
 
-TORSION_EXPERT_FN float mul_rn(float a, float b) {
+HYPERBURN_EXPERT_FN float mul_rn(float a, float b) {
 #if defined(__CUDA_ARCH__)
     return __fmul_rn(a, b);
 #else
@@ -83,7 +83,7 @@ TORSION_EXPERT_FN float mul_rn(float a, float b) {
 #endif
 }
 
-TORSION_EXPERT_FN float add_rn(float a, float b) {
+HYPERBURN_EXPERT_FN float add_rn(float a, float b) {
 #if defined(__CUDA_ARCH__)
     return __fadd_rn(a, b);
 #else
@@ -91,7 +91,7 @@ TORSION_EXPERT_FN float add_rn(float a, float b) {
 #endif
 }
 
-TORSION_EXPERT_FN float div_rn(float a, float b) {
+HYPERBURN_EXPERT_FN float div_rn(float a, float b) {
 #if defined(__CUDA_ARCH__)
     return __fdiv_rn(a, b);
 #else
@@ -101,14 +101,14 @@ TORSION_EXPERT_FN float div_rn(float a, float b) {
 
 // Zero of x's sign if |x| is at most the smallest normal number, else x. That number itself goes too: a result just
 // below it rounds up to it on a CPU, while a GPU that flushes may give either.
-TORSION_EXPERT_FN float expert_flush(float x) {
+HYPERBURN_EXPERT_FN float expert_flush(float x) {
     const uint32_t u = float_bits(x);
     return (u & 0x7fffffffu) <= 0x00800000u ? bits_float(u & 0x80000000u) : x;
 }
 
 // x / (1 + exp(-x)), flushed. The argument of exp is clamped to [-kExpMax, kExpMax], and x from below: large x give
 // themselves, and x below -kExpMax the value at -kExpMax, -1.4e-36.
-TORSION_EXPERT_FN float expert_silu(float x) {
+HYPERBURN_EXPERT_FN float expert_silu(float x) {
     const float c = x > -kExpMax ? x : -kExpMax;
     const float y = -(c < kExpMax ? c : kExpMax);
     // A subnormal y needs no flush: n = 0, and p rounds to 1 with or without it. No later step can meet a subnormal but
@@ -127,7 +127,7 @@ TORSION_EXPERT_FN float expert_silu(float x) {
 }
 
 // up * silu(gate), flushed.
-TORSION_EXPERT_FN float expert_swiglu(float gate, float up) {
+HYPERBURN_EXPERT_FN float expert_swiglu(float gate, float up) {
     return expert_flush(mul_rn(expert_flush(up), expert_silu(gate)));
 }
 
@@ -136,11 +136,11 @@ TORSION_EXPERT_FN float expert_swiglu(float gate, float up) {
 
 // d of a block whose largest |v| is amax. 0 if the block is zero or too small to have a normal d, infinite if a v is:
 // all q are then 0.
-TORSION_EXPERT_FN float expert_quant_scale(float amax) { return expert_flush(div_rn(amax, 127.0f)); }
+HYPERBURN_EXPERT_FN float expert_quant_scale(float amax) { return expert_flush(div_rn(amax, 127.0f)); }
 
 // q of a flushed value v. A subnormal quotient gives 0, flushed or not. So does an infinite d: x is 0, or NaN if v is
 // infinite too, which the range check at the end turns into 0.
-TORSION_EXPERT_FN int8_t expert_quantize(float v, float d) {
+HYPERBURN_EXPERT_FN int8_t expert_quantize(float v, float d) {
     if (d == 0.0f) return 0;
     const float x = div_rn(v, d);
     // Adding 1/2 itself would round 1/2 - 2^-25 up to 1; the float below it is exact on both sides of every half.
@@ -149,7 +149,7 @@ TORSION_EXPERT_FN int8_t expert_quantize(float v, float d) {
 }
 
 // A scale (>= 0, flushed) rounded to the nearest fp16, halves to even, as a float; infinity from 65,520 up.
-TORSION_EXPERT_FN float expert_round_fp16(float d) {
+HYPERBURN_EXPERT_FN float expert_round_fp16(float d) {
     // Below 2^-14 an fp16 is a multiple of 2^-24, which is the unit of the floats in [1/2, 1).
     if (d < 0x1p-14f) return add_rn(add_rn(d, 0.5f), -0.5f);
     const uint32_t u = float_bits(d);
@@ -158,7 +158,7 @@ TORSION_EXPERT_FN float expert_round_fp16(float d) {
 }
 
 // One block of flushed values.
-TORSION_EXPERT_FN void expert_quant_block(const float v[32], int8_t q[32], float* d) {
+HYPERBURN_EXPERT_FN void expert_quant_block(const float v[32], int8_t q[32], float* d) {
     float amax = 0.0f;
     for (int i = 0; i < 32; ++i) {
         const float a = bits_float(float_bits(v[i]) & 0x7fffffffu);
@@ -169,4 +169,4 @@ TORSION_EXPERT_FN void expert_quant_block(const float v[32], int8_t q[32], float
     *d = expert_round_fp16(scale);
 }
 
-}  // namespace torsion::expert
+}  // namespace hyperburn::expert

@@ -26,7 +26,7 @@
 
 #include "host_ram.h"
 
-#include "torsion/engine.h"
+#include "hyperburn/engine.h"
 
 #include <algorithm>
 #include <cmath>
@@ -100,7 +100,7 @@ ak_status nothing_due(const Q4Engine& e) {
     const auto& gdn = e.due.gdn;
     const bool none = std::all_of(gdn.begin(), gdn.end(), [](int n) { return n == 0; });
     if (none && e.due.ple == 0 && e.due.h == 0) return AK_OK;
-    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the recurrent state lacks columns of the last pass");
+    return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: the recurrent state lacks columns of the last pass");
 }
 
 // The first n columns that the last pass computed, of up to kMaxCols, belong to the sequence.
@@ -136,7 +136,7 @@ ak_status reset_state(Q4Engine& e) {
 // The planner counts SNAPSHOT_SLOT_BYTES for a slot, ~0.87 MiB more than it has now.
 
 // Snapshots a pass takes: at column `pos` of what it computes, counted from 1 on, into `slot`.
-using Snaps = std::vector<torsion_snap>;
+using Snaps = std::vector<hyperburn_snap>;
 
 uint64_t slot_floats(const Model& m) {
     const auto linear = std::count_if(m.layers.begin(), m.layers.end(), [](const Layer& L) { return L.linear; });
@@ -169,7 +169,7 @@ void make_slots(Q4Engine& e, int asked, uint64_t margin, uint64_t available) {
     const uint64_t bytes = slot_floats(e.m) * sizeof(float);
     e.slots.state.reserve(asked);
     while (e.slots.count() < asked) {
-        uint64_t now = torsion::available_ram();
+        uint64_t now = hyperburn::available_ram();
         if (available > 0) {
             now = available - e.slots.count() * bytes;
         } else if (now == 0) {
@@ -242,7 +242,7 @@ ak_status load_states(const Q4Engine& e, int slot, int abs_pos) {
 template <class Launch>
 void launch_with_snaps(const Q4Engine& e, int layer, int T, const Snaps& snaps, const Launch& launch) {
     int c0 = 0;
-    for (const torsion_snap& s : snaps) {
+    for (const hyperburn_snap& s : snaps) {
         launch(c0, s.pos - c0);
         save_state(e, s.slot, layer);
         c0 = s.pos;
@@ -253,7 +253,7 @@ void launch_with_snaps(const Q4Engine& e, int layer, int T, const Snaps& snaps, 
 // All T columns that a narrow pass computed at [pos0, pos0 + T) belong to the sequence, and it takes these snapshots.
 ak_status accept_with_snaps(Q4Engine& e, int pos0, int T, const Snaps& snaps) {
     int c0 = 0;
-    for (const torsion_snap& s : snaps) {
+    for (const hyperburn_snap& s : snaps) {
         accept_columns(e, s.pos - c0);
         TRY(flush_replay(e, c0));
         TRY(save_states(e, s.slot, pos0 + s.pos));

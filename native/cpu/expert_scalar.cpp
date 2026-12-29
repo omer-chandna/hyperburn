@@ -15,7 +15,7 @@
 
 #include "cuda/qtypes.h"
 
-namespace torsion::cpu {
+namespace hyperburn::cpu {
 
 void prepare_acts(const int8_t* xq, const float* xd, int K, ActBlock* out) {
     const int blocks = K / 256;
@@ -230,4 +230,4 @@ void gemv_cols(int code, const uint8_t* W, const ActBlock* const* acts, const in
 }
 
 }  // namespace scalar
-}  // namespace torsion::cpu
+}  // namespace hyperburn::cpu

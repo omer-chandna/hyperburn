@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <memory>
 
-namespace torsion::cpu {
+namespace hyperburn::cpu {
 
 // The physical cores this process may use, at least 1. Logical processors where the cores cannot be told apart.
 int physical_core_count();
@@ -64,4 +64,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace torsion::cpu
+}  // namespace hyperburn::cpu

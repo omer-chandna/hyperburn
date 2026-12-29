@@ -1,6 +1,6 @@
 #pragma once
 
-// Weight formats of the CUDA kernels: GGML type ids, Torsion's kernel type codes, and block sizes. Host and device,
+// Weight formats of the CUDA kernels: GGML type ids, Hyperburn's kernel type codes, and block sizes. Host and device,
 // and plain C++ so the CPU reference (native/core/ref) shares it. Block layouts: ggml-common.h, facts §6
 // (docs/specs/2026-12-18-qwen4exp-facts.md).
 

@@ -48,28 +48,28 @@ int g_bad = 0;
 
 void need(bool ok, const char* what) {
     if (ok) return;
-    std::fprintf(stderr, "%s failed: %s\n", what, torsion_last_error());
+    std::fprintf(stderr, "%s failed: %s\n", what, hyperburn_last_error());
     std::exit(1);
 }
 
 // Host reads of the shards. A queued read is done when it is submitted.
 struct Files {
     std::vector<std::ifstream> in;
-    std::vector<torsion_read_done> done;
+    std::vector<hyperburn_read_done> done;
     std::mutex lock;
 
-    torsion_status read(int32_t file, uint64_t offset, uint64_t len, void* dst) {
+    hyperburn_status read(int32_t file, uint64_t offset, uint64_t len, void* dst) {
         in[file].clear();
         in[file].seekg(static_cast<std::streamoff>(offset));
         in[file].read(static_cast<char*>(dst), static_cast<std::streamsize>(len));
-        return in[file] ? TORSION_OK : TORSION_ERR_IO;
+        return in[file] ? HYPERBURN_OK : HYPERBURN_ERR_IO;
     }
 };
 
 Files& files_of(void* ctx) { return *static_cast<Files*>(ctx); }
 
-torsion_host_io host_io(Files* files) {
-    torsion_host_io io{};
+hyperburn_host_io host_io(Files* files) {
+    hyperburn_host_io io{};
     io.ctx = files;
     io.read_at = [](void* ctx, int32_t file, uint64_t offset, uint64_t len, void* dst) {
         const std::lock_guard<std::mutex> hold(files_of(ctx).lock);
@@ -78,15 +78,15 @@ torsion_host_io host_io(Files* files) {
     io.submit = [](void* ctx, int32_t file, uint64_t offset, uint64_t len, void* dst, uint64_t tag) {
         const std::lock_guard<std::mutex> hold(files_of(ctx).lock);
         files_of(ctx).done.push_back({tag, files_of(ctx).read(file, offset, len, dst)});
-        return TORSION_OK;
+        return HYPERBURN_OK;
     };
-    io.poll = [](void* ctx, int32_t, torsion_read_done* done, int32_t cap, int32_t* n) {
+    io.poll = [](void* ctx, int32_t, hyperburn_read_done* done, int32_t cap, int32_t* n) {
         const std::lock_guard<std::mutex> hold(files_of(ctx).lock);
-        std::vector<torsion_read_done>& all = files_of(ctx).done;
+        std::vector<hyperburn_read_done>& all = files_of(ctx).done;
         *n = static_cast<int32_t>(std::min<size_t>(all.size(), cap));
         std::copy_n(all.begin(), *n, done);
         all.erase(all.begin(), all.begin() + *n);
-        return TORSION_OK;
+        return HYPERBURN_OK;
     };
     io.cancel = [](void*) {};
     return io;
@@ -119,7 +119,7 @@ struct FileWeights : R::DraftWeights {
             const Tensor& t = tensor(name);
             const uint64_t n = tensor_bytes(t) / (t.dims.size() == 3 ? t.dims[2] : 1);
             d.resize(n);
-            need(files.read(t.file, t.offset + n * expert, n, d.data()) == TORSION_OK, name.c_str());
+            need(files.read(t.file, t.offset + n * expert, n, d.data()) == HYPERBURN_OK, name.c_str());
         }
         return d.data();
     }
@@ -235,12 +235,12 @@ int main(int argc, char** argv) {
     }
     Files files;
     for (int i = 1; i < argc; ++i) files.in.emplace_back(argv[i], std::ios::binary);
-    const torsion_host_io io = host_io(&files);
-    torsion_placement pl{};
+    const hyperburn_host_io io = host_io(&files);
+    hyperburn_placement pl{};
     pl.vram_expert_bytes = 1ull << 30;
     pl.files = argv + 1;
     pl.n_files = argc - 1;
-    const torsion_engine_desc& desc = torsion_qwen4exp_cuda_desc();
+    const hyperburn_engine_desc& desc = hyperburn_qwen4exp_cuda_desc();
 
     // The draft layer's missing experts on the CPU, or copied to the GPU, there also with the smallest buffers: the
     // draft experts of some files are too large for the VRAM cache and go through these (uncached_experts).
@@ -253,9 +253,9 @@ int main(int argc, char** argv) {
         t[kTExpertCompute] = compute;
         t[kTPfCols] = pf_cols;
         t[kTSnapshotSlots] = 0;
-        torsion_engine* eng = nullptr;
-        torsion_model_info info{};
-        need(desc.create(argv[1], 64, t.data(), &pl, &io, &eng, &info) == TORSION_OK, "create");
+        hyperburn_engine* eng = nullptr;
+        hyperburn_model_info info{};
+        need(desc.create(argv[1], 64, t.data(), &pl, &io, &eng, &info) == HYPERBURN_OK, "create");
         Q4Engine& e = *E(eng);
         const int rows = draft_rows(e);
 
@@ -266,11 +266,11 @@ int main(int argc, char** argv) {
             h.insert(h.end(), R.begin(), R.end());
         };
         std::array<int32_t, kMaxCols> next{}, drafts{};
-        need(desc.prefill(eng, text.data(), 1, 0, nullptr, 0, next.data(), nullptr) == TORSION_OK, "prefill");
+        need(desc.prefill(eng, text.data(), 1, 0, nullptr, 0, next.data(), nullptr) == HYPERBURN_OK, "prefill");
         keep_h(1);
-        need(desc.forward(eng, text.data() + 1, kFirst - 1, 1, next.data()) == TORSION_OK, "forward");
+        need(desc.forward(eng, text.data() + 1, kFirst - 1, 1, next.data()) == HYPERBURN_OK, "forward");
         keep_h(kFirst - 1);
-        need(desc.forward(eng, text.data() + kFirst, n - kFirst, kFirst, next.data()) == TORSION_OK, "forward");
+        need(desc.forward(eng, text.data() + kFirst, n - kFirst, kFirst, next.data()) == HYPERBURN_OK, "forward");
         keep_h(n - kFirst);
         // Chains of one, two and three drafts, for what each draft leaves behind.
         struct Draft {

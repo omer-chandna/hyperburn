@@ -491,7 +491,7 @@ __device__ __forceinline__ void qgemv_dp4a_rows_mc2(const uint8_t* W, const uint
 // combine in float, with the FMAs llama.cpp's -use_fast_math build emits (read from its PTX and SASS) and the way a
 // call's result enters the thread's accumulator in mmvq.cu (`tmp += vec_dot(...)`). Explicit __fmaf_rn / __fmul_rn
 // keep the compiler from contracting differently per instantiation. Which calls a lane makes, their order and the
-// cross-lane reduction are Torsion's (qgemv_dp4a_rows_mc's layout, independent of the column count), so a column's
+// cross-lane reduction are Hyperburn's (qgemv_dp4a_rows_mc's layout, independent of the column count), so a column's
 // result is bit-identical at every batch width. The qwen35 functions above are unchanged.
 // Not mirrored: the fast-math build also flushes subnormals in the dot arithmetic, which real scales never reach.
 // CPU reference: native/core/ref/quant_ref.cpp.

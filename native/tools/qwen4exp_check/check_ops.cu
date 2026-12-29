@@ -28,7 +28,7 @@
 #include "quant_ref.h"
 
 #include "cpu/expert_kernels.h"
-#include "torsion/cpu.h"
+#include "hyperburn/cpu.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -579,7 +579,7 @@ static void check_attn(std::mt19937& rng) {
 
 static __global__ void k_expert_silu_probe(const float* x, float* y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = torsion::expert::expert_silu(x[i]);
+    if (i < n) y[i] = hyperburn::expert::expert_silu(x[i]);
 }
 
 static void check_expert_silu() {
@@ -597,7 +597,7 @@ static void check_expert_silu() {
     CK(cudaGetLastError());
     const std::vector<float> got = to_host(dy, x.size());
     std::vector<float> want(x.size());
-    for (size_t i = 0; i < x.size(); ++i) want[i] = torsion_cpu_expert_silu(x[i]);
+    for (size_t i = 0; i < x.size(); ++i) want[i] = hyperburn_cpu_expert_silu(x[i]);
     expect_bits("expert_silu, every 257th float", got.data(), want.data(), x.size());
     CK(cudaFree(dx));
     CK(cudaFree(dy));
@@ -612,7 +612,7 @@ static void check_expert_swiglu(const std::string& what, const std::vector<float
     CK(cudaGetLastError());
     std::vector<int8_t> q(N);
     std::vector<float> d(N / 32);
-    torsion::cpu::expert_swiglu_quant(torsion::cpu::Isa::Scalar, gate.data(), up.data(), q.data(), d.data(), N);
+    hyperburn::cpu::expert_swiglu_quant(hyperburn::cpu::Isa::Scalar, gate.data(), up.data(), q.data(), d.data(), N);
     expect_bits("expert swiglu q8_1 values, " + what, to_host(dq, N).data(), q.data(), q.size());
     expect_bits("expert swiglu q8_1 scales, " + what, to_host(dd, N / 32).data(), d.data(), d.size());
     CK(cudaFree(dg));
@@ -1529,7 +1529,7 @@ static void check_moe(std::mt19937& rng) {
                         gs[r] = akd::ref::qgemv_ll_dot(akd::kQtIQ4_XS, ep + r * iq4_rb, cq.data(), cd.data(), R::kD);
                         us[r] = akd::ref::qgemv_ll_dot(akd::kQtIQ4_XS, ep + sg_sz + r * iq4_rb, cq.data(), cd.data(), R::kD);
                     }
-                    torsion::cpu::expert_swiglu_quant(torsion::cpu::Isa::Scalar, gs.data(), us.data(), swq.data(),
+                    hyperburn::cpu::expert_swiglu_quant(hyperburn::cpu::Isa::Scalar, gs.data(), us.data(), swq.data(),
                                                       swd.data(), q4x::kFf);
                     for (int r = 0; r < R::kD; ++r) {
                         ybuf[k * R::kD + r] = akd::ref::qgemv_ll_dot(akd::kQtQ5_K, ep + 2 * sg_sz + r * q5_rb, swq.data(),
@@ -2400,7 +2400,7 @@ static void check_sampling(std::mt19937& rng) {
 
         float* d_logits = to_dev(logits);
         int32_t* d_out = dev_n<int32_t>(C);
-        const torsion_sampling cases[] = {
+        const hyperburn_sampling cases[] = {
             {0.8f, 1.0f, 0, 12345ull},
             {0.8f, 1.0f, 40, 23456ull},
             {0.8f, 0.9f, 0, 34567ull},
@@ -2414,12 +2414,12 @@ static void check_sampling(std::mt19937& rng) {
         };
         long mismatches = 0;
         for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
-            const torsion_sampling& s = cases[ci];
+            const hyperburn_sampling& s = cases[ci];
             const int32_t pos0 = static_cast<int32_t>(1000 + ci * 17);
-            CK(torsion::cuda::launch_sample_columns(d_logits, V, C, pos0, s, d_out, nullptr));
+            CK(hyperburn::cuda::launch_sample_columns(d_logits, V, C, pos0, s, d_out, nullptr));
             const std::vector<int32_t> gpu = to_host(d_out, C);
             for (int c = 0; c < C; ++c) {
-                const int32_t cpu = torsion::sample::sample_cpu(logits.data() + static_cast<size_t>(c) * V, V,
+                const int32_t cpu = hyperburn::sample::sample_cpu(logits.data() + static_cast<size_t>(c) * V, V,
                                                                 pos0 + c, s);
                 if (gpu[c] != cpu || gpu[c] < 0 || gpu[c] >= V) {
                     if (mismatches < 4) {
@@ -2451,7 +2451,7 @@ static void check_sampling(std::mt19937& rng) {
 
         const struct {
             const char* name;
-            torsion_sampling s;
+            hyperburn_sampling s;
         } tests[] = {
             {"sample chi2 top-k (20000 draws)", {0.8f, 1.0f, 8, 0x1111ull}},
             {"sample chi2 top-p (20000 draws)", {0.8f, 0.75f, 0, 0x2222ull}},
@@ -2463,7 +2463,7 @@ static void check_sampling(std::mt19937& rng) {
             std::vector<int> order(V);
             std::iota(order.begin(), order.end(), 0);
             std::sort(order.begin(), order.end(), [&](int a, int b) {
-                return torsion::sample::rank_key(fixed[a], a) > torsion::sample::rank_key(fixed[b], b);
+                return hyperburn::sample::rank_key(fixed[a], a) > hyperburn::sample::rank_key(fixed[b], b);
             });
             const float max_l = fixed[order[0]];
             int keep = (tc.s.top_k > 0 && tc.s.top_k < V) ? tc.s.top_k : V;
@@ -2491,7 +2491,7 @@ static void check_sampling(std::mt19937& rng) {
 
             std::vector<int> counts(V, 0);
             for (int step = 0; step < N / B; ++step) {
-                CK(torsion::cuda::launch_sample_columns(d_logits, V, B, step * B, tc.s, d_out, nullptr));
+                CK(hyperburn::cuda::launch_sample_columns(d_logits, V, B, step * B, tc.s, d_out, nullptr));
                 const std::vector<int32_t> h = to_host(d_out, B);
                 for (int32_t tok : h) {
                     if (tok < 0 || tok >= V) {

@@ -41,7 +41,7 @@ constexpr int kReadPollMs = 10;  // between looks at whether the GPU has given u
 
 ak_status check_expert_id(int x) {
     if (x >= 0 && x < kNExp) return AK_OK;
-    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: router chose expert %d", x);
+    return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: router chose expert %d", x);
 }
 
 void count_uses(Q4Engine& e, int layer, int tier, uint64_t n) {
@@ -76,7 +76,7 @@ public:
     Away& operator=(const Away&) = delete;
 
 private:
-    torsion::cpu::StandIn* stand_in;
+    hyperburn::cpu::StandIn* stand_in;
 };
 
 // A hybrid pass is under way as long as one lives.
@@ -89,7 +89,7 @@ public:
     ~Running() {
         e.hy.running = nullptr;
         e.hy.stand_in->end();
-        e.hy.failed = TORSION_OK;  // or the next pass would fail as well, if it is a wide one
+        e.hy.failed = HYPERBURN_OK;  // or the next pass would fail as well, if it is a wide one
     }
     Running(const Running&) = delete;
     Running& operator=(const Running&) = delete;
@@ -153,7 +153,7 @@ std::string describe_give_up(const Q4Engine& e) {
         std::snprintf(host, sizeof(host), "done with all layers for %.0f ms", since);
     }
     double oldest = e.rows_under_way > 0 ? ms_since(e.rows_asked) : 0;
-    for (const torsion::RamPlace& place : e.ex.ram.places) {
+    for (const hyperburn::RamPlace& place : e.ex.ram.places) {
         if (place.reading > 0) oldest = std::max(oldest, ms_since(place.asked));
     }
     char reads[64] = "";
@@ -171,17 +171,17 @@ std::string describe_give_up(const Q4Engine& e) {
 // The error of a call one of whose waits was given up. A drive that is too slow is no fault of the device: a server
 // throws the model away after one, and would load it again from the same drive. The pass runs again (try_twice), so a
 // caller gets this error only if the GPU does not end the first try (Call::start_over). If it is stuck, the next call
-// fails with TORSION_ERR_DEVICE.
+// fails with HYPERBURN_ERR_DEVICE.
 ak_status fail_gave_up(Q4Engine& e) {
     e.hy.timed_out = true;
     constexpr double kSeconds = static_cast<double>(kHandWaitNs) * 1e-9;
     if (e.hy.awaits_files) {
-        return torsion_fail(TORSION_ERR_IO,
+        return hyperburn_fail(HYPERBURN_ERR_IO,
                             "qwen4exp: reading experts from the model files took longer than %.1f s; is the drive slow "
                             "or asleep? (%s)",
                             kSeconds, describe_give_up(e).c_str());
     }
-    return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU gave up waiting for experts after %.1f s (%s)", kSeconds,
+    return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: the GPU gave up waiting for experts after %.1f s (%s)", kSeconds,
                         describe_give_up(e).c_str());
 }
 
@@ -249,15 +249,15 @@ ak_status await_post(Q4Engine& e, const HybridPass& hp, uint64_t number) {
     auto t0 = std::chrono::steady_clock::now();
     auto check = t0 + kHostCheck;
     for (unsigned round = 1; hand_load(e.hy.h->posted) != number; ++round) {
-        torsion::cpu::cpu_pause();
+        hyperburn::cpu::cpu_pause();
         if (round % 64 == 0) TRY(look_ahead(e, hp));
         if (round % 256 != 0) continue;
         if (gave_up(e)) return fail_gave_up(e);
         const auto now = std::chrono::steady_clock::now();
         if (now < check) continue;
         TRY(flush(e, e.stream));  // also reports a failed kernel
-        if (hp.number(hp.served) != number || e.hy.failed != TORSION_OK) return AK_OK;
-        if (now - t0 > kHostWait) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU does not respond");
+        if (hp.number(hp.served) != number || e.hy.failed != HYPERBURN_OK) return AK_OK;
+        if (now - t0 > kHostWait) return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: the GPU does not respond");
         // The time the driver kept this thread is not the GPU's.
         const auto back = std::chrono::steady_clock::now();
         t0 += back - now;
@@ -308,7 +308,7 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
     std::vector<Missed>& missed = of.missed;
     TRY(finish_promotions(e, false));
     // The stand-in has served since: the staging slots may hold other experts now, and the ticks are old.
-    if (hp.served != layer + 1 || e.hy.failed != TORSION_OK) return AK_OK;
+    if (hp.served != layer + 1 || e.hy.failed != HYPERBURN_OK) return AK_OK;
     // The budget is that of a pass through the trunk, spread over its layers, or the first ones would use it up. The
     // draft layer gets as much as one of those.
     const int NL = e.m.cfg.n_layers;
@@ -363,7 +363,7 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         ex.fill_slot(victim, layer, m.x);
         ex.slot_copying[victim] = 1;
         if (place >= 0) ex.ram.places[place].copying = true;
-        if (ram) e.bytes_in[TORSION_TIER_RAM] += eb;
+        if (ram) e.bytes_in[HYPERBURN_TIER_RAM] += eb;
         if (staged) {
             ex.stage_busy[stage] = true;
             --stages;
@@ -398,9 +398,9 @@ bool coin(uint64_t n) {
     return ((z ^ (z >> 31)) & 1) != 0;
 }
 
-void run_jobs(Hybrid& hy, torsion::cpu::ExpertPool* pool = nullptr) {
+void run_jobs(Hybrid& hy, hyperburn::cpu::ExpertPool* pool = nullptr) {
     if (hy.jobs.empty()) return;
-    torsion::cpu::ExpertPool* p = pool ? pool : hy.pool.get();
+    hyperburn::cpu::ExpertPool* p = pool ? pool : hy.pool.get();
     const auto t0 = std::chrono::steady_clock::now();
     p->run(hy.jobs.data(), static_cast<int>(hy.jobs.size()));
     hy.cpu_ms += ms_since(t0);
@@ -462,7 +462,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
             if (place >= 0 && slot[x] < 0 && ex.ram.places[place].read_for == number) ++e.look.used;
         }
         const uint8_t* ram = ex.ram.find(key);
-        count_uses(e, layer, slot[x] >= 0 ? TORSION_TIER_VRAM : ram ? TORSION_TIER_RAM : TORSION_TIER_FILE, 1);
+        count_uses(e, layer, slot[x] >= 0 ? HYPERBURN_TIER_VRAM : ram ? HYPERBURN_TIER_RAM : HYPERBURN_TIER_FILE, 1);
         const bool scattered = hy.scatter && coin(hy.draws++);
         if (slot[x] >= 0 && !scattered) {
             h.ptrs[p] = ex.slot_ptr(slot[x]);
@@ -576,7 +576,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
                 fi = (fi + 1) % kFileStage;
                 if (!ex.stage_busy[fi]) break;
             }
-            if (ex.stage_busy[fi]) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no free staging");
+            if (ex.stage_busy[fi]) return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: no free staging");
             for (Missed& m : missed) {
                 if (m.stage == fi) m.stage = -1;
                 if (m.x == x) m.stage = fi;
@@ -588,7 +588,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
         ++hy.at.direct;
         hy.at.direct_ms += took;
         e.file_wait_ms += took;
-        e.bytes_in[TORSION_TIER_FILE] += eb;
+        e.bytes_in[HYPERBURN_TIER_FILE] += eb;
         add_jobs(x, w);
         run_jobs(hy);
     }
@@ -607,34 +607,34 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
 // If the GPU does not post one soon, it is still computing or not launched yet; there is another call then.
 void serve_instead(Q4Engine& e) {
     Hybrid& hy = e.hy;
-    if (!hy.running || hy.failed != TORSION_OK) return;
+    if (!hy.running || hy.failed != HYPERBURN_OK) return;
     HybridPass& hp = *hy.running;
-    torsion::cpu::set_default_float_env();
-    const torsion_status st = torsion_guard([&]() -> torsion_status {
+    hyperburn::cpu::set_default_float_env();
+    const hyperburn_status st = hyperburn_guard([&]() -> hyperburn_status {
         while (hp.served < hp.launched) {
             const uint64_t number = hp.number(hp.served);
             const auto t0 = std::chrono::steady_clock::now();
             while (hand_load(hy.h->posted) != number) {
-                if (hy.stand_in->wanted() || std::chrono::steady_clock::now() - t0 > kStandInWait) return TORSION_OK;
-                torsion::cpu::cpu_pause();
+                if (hy.stand_in->wanted() || std::chrono::steady_clock::now() - t0 > kStandInWait) return HYPERBURN_OK;
+                hyperburn::cpu::cpu_pause();
             }
-            if (hy.stand_in->wanted() || gave_up(e)) return TORSION_OK;
+            if (hy.stand_in->wanted() || gave_up(e)) return HYPERBURN_OK;
             Served unused;
             TRY(serve_layer(e, hp, &unused));
         }
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
     // A wait that was given up is for the caller's thread to find: it stays given up.
-    if (st == TORSION_OK || std::exchange(hy.timed_out, false)) return;
+    if (st == HYPERBURN_OK || std::exchange(hy.timed_out, false)) return;
     hy.failed = st;
-    hy.failure = torsion_last_error();
+    hy.failure = hyperburn_last_error();
     hand_store(hy.h->aborted, hy.pass);  // or the driver, and with it the caller's thread, would wait for the GPU
 }
 
 // Serves the launched layers in order: those already posted, and the next ones too until at most `lead` are left.
 ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
     for (;;) {
-        if (e.hy.failed != TORSION_OK) return torsion_fail(e.hy.failed, "%s", e.hy.failure.c_str());
+        if (e.hy.failed != HYPERBURN_OK) return hyperburn_fail(e.hy.failed, "%s", e.hy.failure.c_str());
         if (hp.served == hp.launched) return AK_OK;
         const int layer = hp.served;
         const uint64_t number = hp.number(layer);
@@ -648,7 +648,7 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
                 continue;
             }
             TRY(await_post(e, hp, number));
-            if (hp.served != layer || e.hy.failed != TORSION_OK) continue;
+            if (hp.served != layer || e.hy.failed != HYPERBURN_OK) continue;
         }
         if (gave_up(e)) return fail_gave_up(e);
         Served done;

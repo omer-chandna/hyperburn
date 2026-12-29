@@ -1,9 +1,9 @@
-#include "torsion/engine.h"
+#include "hyperburn/engine.h"
 
 extern "C" {
 
-uint32_t torsion_abi_version(void) { return TORSION_ABI_VERSION; }
+uint32_t hyperburn_abi_version(void) { return HYPERBURN_ABI_VERSION; }
 
-const char *torsion_native_version(void) { return TORSION_VERSION_STRING; }
+const char *hyperburn_native_version(void) { return HYPERBURN_VERSION_STRING; }
 
 }

@@ -1,0 +1,16 @@
+[package]
+name = "hyperburn-plan"
+description = "Placement planner: VRAM expert cache, pinned RAM tier and file tier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hyperburn-gguf = { path = "../hyperburn-gguf" }
+hyperburn-hw = { path = "../hyperburn-hw" }
+thiserror = "2"
+
+[dev-dependencies]
+hyperburn-gguf = { path = "../hyperburn-gguf", features = ["testutil"] }
+tempfile = "3"

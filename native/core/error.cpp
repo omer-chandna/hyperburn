@@ -8,7 +8,7 @@ namespace {
 thread_local std::string g_last_error;
 }
 
-torsion_status torsion_fail(torsion_status status, const char *fmt, ...) {
+hyperburn_status hyperburn_fail(hyperburn_status status, const char *fmt, ...) {
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
@@ -18,4 +18,4 @@ torsion_status torsion_fail(torsion_status status, const char *fmt, ...) {
     return status;
 }
 
-extern "C" const char *torsion_last_error(void) { return g_last_error.c_str(); }
+extern "C" const char *hyperburn_last_error(void) { return g_last_error.c_str(); }

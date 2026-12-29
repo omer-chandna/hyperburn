@@ -1,15 +1,15 @@
-#ifndef TORSION_SAMPLE_MATH_H
-#define TORSION_SAMPLE_MATH_H
+#ifndef HYPERBURN_SAMPLE_MATH_H
+#define HYPERBURN_SAMPLE_MATH_H
 
 #include <math.h>
 #include <stdint.h>
 
-#include "torsion/engine.h"
+#include "hyperburn/engine.h"
 
 #ifdef __CUDACC__
-#define TORSION_HD __host__ __device__ __forceinline__
+#define HYPERBURN_HD __host__ __device__ __forceinline__
 #else
-#define TORSION_HD inline
+#define HYPERBURN_HD inline
 #endif
 
 #ifdef __cplusplus
@@ -22,9 +22,9 @@
 #include <intrin.h>
 #endif
 
-namespace torsion::sample {
+namespace hyperburn::sample {
 
-inline bool validate(const torsion_sampling* s, const char** msg) {
+inline bool validate(const hyperburn_sampling* s, const char** msg) {
     if (!s) return true;
     if (std::isnan(s->temperature) || s->temperature < 0.0f) {
         if (msg) *msg = "sampling: temperature must be >= 0 and not NaN";
@@ -41,11 +41,11 @@ inline bool validate(const torsion_sampling* s, const char** msg) {
     return true;
 }
 
-inline bool is_greedy(const torsion_sampling* s) {
+inline bool is_greedy(const hyperburn_sampling* s) {
     return !s || s->temperature == 0.0f || s->top_p == 0.0f || s->top_k == 1;
 }
 
-TORSION_HD uint32_t float_to_bits(float v) {
+HYPERBURN_HD uint32_t float_to_bits(float v) {
 #ifdef __CUDA_ARCH__
     return __float_as_uint(v);
 #else
@@ -57,7 +57,7 @@ TORSION_HD uint32_t float_to_bits(float v) {
 
 // Order-preserving bijection from IEEE-754 float (with -0.0f normalized to +0.0f) to uint32_t.
 // NaN maps to 0 so it ranks below -INFINITY and all finite logits.
-TORSION_HD uint32_t float_to_ordered(float v) {
+HYPERBURN_HD uint32_t float_to_ordered(float v) {
     if (isnan(v)) return 0u;
     if (v == 0.0f) v = 0.0f;  // collapse -0.0f to +0.0f
     const uint32_t b = float_to_bits(v);
@@ -65,14 +65,14 @@ TORSION_HD uint32_t float_to_ordered(float v) {
 }
 
 // Strict total order over (logit descending, token ascending): higher key is better.
-TORSION_HD uint64_t rank_key(float logit, int32_t token) {
+HYPERBURN_HD uint64_t rank_key(float logit, int32_t token) {
     return (static_cast<uint64_t>(float_to_ordered(logit)) << 32) |
            static_cast<uint64_t>(0xffffffffu ^ static_cast<uint32_t>(token));
 }
 
 // (logit - max_logit) / temperature, NaN-free for every finite or +Inf temperature > 0
 // (including subnormals and FLT_MAX under --use_fast_math).
-TORSION_HD float scaled_logit(float logit, float max_logit, float temperature) {
+HYPERBURN_HD float scaled_logit(float logit, float max_logit, float temperature) {
     if (!isfinite(logit)) return -INFINITY;
     if (logit == max_logit || isinf(temperature)) return 0.0f;
 #ifdef __CUDA_ARCH__
@@ -82,7 +82,7 @@ TORSION_HD float scaled_logit(float logit, float max_logit, float temperature) {
 #endif
 }
 
-TORSION_HD int clz64(uint64_t x) {
+HYPERBURN_HD int clz64(uint64_t x) {
 #ifdef __CUDA_ARCH__
     return __clzll(static_cast<long long>(x));
 #elif defined(_MSC_VER) && defined(_M_X64)
@@ -99,7 +99,7 @@ TORSION_HD int clz64(uint64_t x) {
 }
 
 // Counter-based 64-bit hash of (seed, pos, token), avalanching all three inputs.
-TORSION_HD uint64_t counter_hash(uint64_t seed, int32_t pos, int32_t token) {
+HYPERBURN_HD uint64_t counter_hash(uint64_t seed, int32_t pos, int32_t token) {
     uint64_t h = seed + 0x9e3779b97f4a7c15ull * (static_cast<uint64_t>(static_cast<uint32_t>(pos)) + 1ull);
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
     h += static_cast<uint64_t>(static_cast<uint32_t>(token)) * 0x94d049bb133111ebull;
@@ -110,7 +110,7 @@ TORSION_HD uint64_t counter_hash(uint64_t seed, int32_t pos, int32_t token) {
 
 // Pure-FP32 Gumbel(0, 1) variate -ln(-ln(U)) from 64 uniform bits, exact across 63 bits of both
 // lower and upper tails and strictly finite for every 64-bit value of h.
-TORSION_HD float gumbel_noise(uint64_t seed, int32_t pos, int32_t token) {
+HYPERBURN_HD float gumbel_noise(uint64_t seed, int32_t pos, int32_t token) {
     constexpr float kLn2 = 0.6931471805599453094f;
     const uint64_t h = counter_hash(seed, pos, token);
     const uint64_t r = h & 0x7fffffffffffffffull;
@@ -137,7 +137,7 @@ TORSION_HD float gumbel_noise(uint64_t seed, int32_t pos, int32_t token) {
 }
 
 // Exact CPU reference sampler (used by toy_engine and verified against the CUDA kernel).
-inline int32_t sample_cpu(const float* logits, int32_t vocab, int32_t pos, const torsion_sampling& s) {
+inline int32_t sample_cpu(const float* logits, int32_t vocab, int32_t pos, const hyperburn_sampling& s) {
     int32_t argmax_t = 0;
     float max_l = -INFINITY;
     for (int32_t t = 0; t < vocab; ++t) {
@@ -187,7 +187,7 @@ inline int32_t sample_cpu(const float* logits, int32_t vocab, int32_t pos, const
     return best_t;
 }
 
-}  // namespace torsion::sample
+}  // namespace hyperburn::sample
 #endif
 
-#endif /* TORSION_SAMPLE_MATH_H */
+#endif /* HYPERBURN_SAMPLE_MATH_H */

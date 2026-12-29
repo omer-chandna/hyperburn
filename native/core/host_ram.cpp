@@ -17,7 +17,7 @@
 #include <sys/mman.h>
 #endif
 
-namespace torsion {
+namespace hyperburn {
 
 uint64_t available_ram() {
 #if defined(_WIN32)
@@ -33,7 +33,7 @@ uint64_t available_ram() {
                     host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &n) == KERN_SUCCESS;
     mach_port_deallocate(mach_task_self(), host);
     if (!ok) return 0;
-    // As sysinfo, which torsion-hw asks.
+    // As sysinfo, which hyperburn-hw asks.
     const uint64_t pages = static_cast<uint64_t>(vm.free_count) + vm.inactive_count + vm.purgeable_count;
     const uint64_t compressor = vm.compressor_page_count;
     return pages > compressor ? (pages - compressor) * page : 0;
@@ -59,7 +59,7 @@ bool can_commit(uint64_t bytes) {
 #endif
 }
 
-}  // namespace torsion
+}  // namespace hyperburn
 
 // For the host's tests.
-extern "C" uint64_t torsion_available_ram() { return torsion::available_ram(); }
+extern "C" uint64_t hyperburn_available_ram() { return hyperburn::available_ram(); }

@@ -1,0 +1,44 @@
+[package]
+name = "hyperburn-cli"
+description = "Hyperburn command line interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hyperburn"
+path = "src/main.rs"
+
+[features]
+cuda = ["hyperburn-sys/cuda"]
+
+[dependencies]
+hyperburn-sys = { path = "../hyperburn-sys" }
+hyperburn-hw = { path = "../hyperburn-hw" }
+hyperburn-fetch = { path = "../hyperburn-fetch" }
+hyperburn-catalog = { path = "../hyperburn-catalog" }
+hyperburn-gguf = { path = "../hyperburn-gguf" }
+hyperburn-tune = { path = "../hyperburn-tune" }
+hyperburn-server = { path = "../hyperburn-server" }
+hyperburn-runtime = { path = "../hyperburn-runtime" }
+hyperburn-tokenizer = { path = "../hyperburn-tokenizer" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+toml_edit = "0.22"
+dirs = "6"
+indicatif = "0.17"
+sha2 = "0.10"
+jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
+tiny_http = "0.12"
+serde_json = "1"
+hyperburn-gguf = { path = "../hyperburn-gguf", features = ["testutil"] }
