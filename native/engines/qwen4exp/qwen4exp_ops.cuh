@@ -945,13 +945,13 @@ __global__ void __launch_bounds__(256) k_swiglu(const float* gate, const float* 
 }
 
 // One block of k_swiglu for the routed experts, which may also run on the CPU: the arithmetic of core/expert_act.h,
-// equal bit for bit to torsion::cpu::expert_swiglu_quant (native/cpu). Warp w takes values [32 w, 32 w + 32).
+// equal bit for bit to hyperburn::cpu::expert_swiglu_quant (native/cpu). Warp w takes values [32 w, 32 w + 32).
 __device__ __forceinline__ void swiglu_expert_block(const float* gate, const float* up, int8_t* yq, float* yd) {
     const int i = threadIdx.x;
-    const float v = torsion::expert::expert_swiglu(gate[i], up[i]);
-    const float d = torsion::expert::expert_quant_scale(akd::qg_warp_max(fabsf(v)));
-    yq[i] = torsion::expert::expert_quantize(v, d);
-    if ((i & 31) == 0) yd[i >> 5] = torsion::expert::expert_round_fp16(d);
+    const float v = hyperburn::expert::expert_swiglu(gate[i], up[i]);
+    const float d = hyperburn::expert::expert_quant_scale(akd::qg_warp_max(fabsf(v)));
+    yq[i] = hyperburn::expert::expert_quantize(v, d);
+    if ((i & 31) == 0) yd[i >> 5] = hyperburn::expert::expert_round_fp16(d);
 }
 
 // Same arguments and grid as k_swiglu.

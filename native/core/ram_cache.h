@@ -20,14 +20,14 @@
 // A place gives up its expert before it is written to. The new one is found only once all of it is there; a read that
 // fails or is cancelled leaves the place empty.
 
-#include "torsion/engine.h"
+#include "hyperburn/engine.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
-namespace torsion {
+namespace hyperburn {
 
 struct RamPlace {
     static constexpr size_t kEmpty = SIZE_MAX;
@@ -90,9 +90,9 @@ struct RamCache {
     }
 
     // A part of the expert being read into place p has ended. True if the expert is now in RAM.
-    bool end_part(int p, torsion_status status) {
+    bool end_part(int p, hyperburn_status status) {
         RamPlace& at = places[p];
-        if (status != TORSION_OK) at.failed = true;
+        if (status != HYPERBURN_OK) at.failed = true;
         if (--at.reading > 0) return false;
         const bool ok = !at.failed;
         at.failed = false;
@@ -131,4 +131,4 @@ struct RamCache {
     }
 };
 
-}  // namespace torsion
+}  // namespace hyperburn

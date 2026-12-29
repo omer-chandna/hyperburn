@@ -1,5 +1,5 @@
-// Picks the version of the expert kernels for this CPU, and the C entry points of torsion/cpu.h
-// (torsion_cpu_expert_silu is in expert_act.cpp).
+// Picks the version of the expert kernels for this CPU, and the C entry points of hyperburn/cpu.h
+// (hyperburn_cpu_expert_silu is in expert_act.cpp).
 
 // The bits are defined operation by operation. An older MSVC contracts a * b + c into an FMA under /fp:precise.
 #if defined(_MSC_VER)
@@ -13,9 +13,9 @@
 #include "core/ref/quant_ref.h"
 #include "cpu/expert_kernels.h"
 #include "cuda/qtypes.h"
-#include "torsion/cpu.h"
+#include "hyperburn/cpu.h"
 
-#if defined(TORSION_CPU_X86)
+#if defined(HYPERBURN_CPU_X86)
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -23,10 +23,10 @@
 #endif
 #endif
 
-namespace torsion::cpu {
+namespace hyperburn::cpu {
 namespace {
 
-#if defined(TORSION_CPU_X86)
+#if defined(HYPERBURN_CPU_X86)
 
 struct CpuidRegs {
     uint32_t eax, ebx, ecx, edx;
@@ -101,7 +101,7 @@ Isa best_isa() {
 void gemv_cols(Isa isa, int code, const uint8_t* W, const ActBlock* const* acts, const int8_t* const* xq,
                const float* const* xd, float* const* y, int nc, int row0, int row1, int K) {
     switch (isa) {
-#if defined(TORSION_CPU_X86)
+#if defined(HYPERBURN_CPU_X86)
         case Isa::Avx512: return avx512::gemv_cols(code, W, acts, xq, xd, y, nc, row0, row1, K);
         case Isa::Avx2: return avx2::gemv_cols(code, W, acts, xq, xd, y, nc, row0, row1, K);
 #endif
@@ -109,55 +109,55 @@ void gemv_cols(Isa isa, int code, const uint8_t* W, const ActBlock* const* acts,
     }
 }
 
-}  // namespace torsion::cpu
+}  // namespace hyperburn::cpu
 
-extern "C" int32_t torsion_cpu_best_isa(void) { return static_cast<int32_t>(torsion::cpu::best_isa()); }
+extern "C" int32_t hyperburn_cpu_best_isa(void) { return static_cast<int32_t>(hyperburn::cpu::best_isa()); }
 
 // What both products below require of their arguments but the columns.
-static torsion_status check_gemv(int32_t isa, int32_t code, int32_t row0, int32_t row1, int32_t k) {
-    using namespace torsion::cpu;
-    if (!is_expert_format(code)) return torsion_fail(TORSION_ERR_INVALID, "weight format code %d", code);
-    if (row0 < 0 || row1 < row0) return torsion_fail(TORSION_ERR_INVALID, "rows %d to %d", row0, row1);
+static hyperburn_status check_gemv(int32_t isa, int32_t code, int32_t row0, int32_t row1, int32_t k) {
+    using namespace hyperburn::cpu;
+    if (!is_expert_format(code)) return hyperburn_fail(HYPERBURN_ERR_INVALID, "weight format code %d", code);
+    if (row0 < 0 || row1 < row0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "rows %d to %d", row0, row1);
     if (k <= 0 || k % 256 != 0) {
-        return torsion_fail(TORSION_ERR_INVALID, "rows of %d values: need whole super-blocks of 256", k);
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "rows of %d values: need whole super-blocks of 256", k);
     }
     if (isa < -1 || isa > static_cast<int32_t>(Isa::Avx512)) {
-        return torsion_fail(TORSION_ERR_INVALID, "instruction set %d", isa);
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "instruction set %d", isa);
     }
     if (isa > static_cast<int32_t>(best_isa())) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "this CPU or OS lacks instruction set %d", isa);
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "this CPU or OS lacks instruction set %d", isa);
     }
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
-extern "C" torsion_status torsion_cpu_gemv(int32_t isa, int32_t code, const uint8_t* w, const int8_t* xq,
+extern "C" hyperburn_status hyperburn_cpu_gemv(int32_t isa, int32_t code, const uint8_t* w, const int8_t* xq,
                                            const float* xd, float* y, int32_t row0, int32_t row1, int32_t k) {
-    return torsion_guard([&]() -> torsion_status {
-        if (isa != -1) return torsion_cpu_gemv_cols(isa, code, w, &xq, &xd, &y, 1, row0, row1, k);
-        if (!w || !xq || !xd || !y) return torsion_fail(TORSION_ERR_INVALID, "null argument");
-        const torsion_status st = check_gemv(isa, code, row0, row1, k);
-        if (st != TORSION_OK) return st;
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (isa != -1) return hyperburn_cpu_gemv_cols(isa, code, w, &xq, &xd, &y, 1, row0, row1, k);
+        if (!w || !xq || !xd || !y) return hyperburn_fail(HYPERBURN_ERR_INVALID, "null argument");
+        const hyperburn_status st = check_gemv(isa, code, row0, row1, k);
+        if (st != HYPERBURN_OK) return st;
         const size_t row_bytes = akd::qt_bytes(code, static_cast<size_t>(k));
         for (int32_t r = row0; r < row1; ++r) {
             y[r] = akd::ref::qgemv_ll_dot(code, w + static_cast<size_t>(r) * row_bytes, xq, xd, k);
         }
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
-extern "C" torsion_status torsion_cpu_gemv_cols(int32_t isa, int32_t code, const uint8_t* w, const int8_t* const* xq,
+extern "C" hyperburn_status hyperburn_cpu_gemv_cols(int32_t isa, int32_t code, const uint8_t* w, const int8_t* const* xq,
                                                 const float* const* xd, float* const* y, int32_t nc, int32_t row0,
                                                 int32_t row1, int32_t k) {
-    using namespace torsion::cpu;
-    return torsion_guard([&]() -> torsion_status {
-        if (!w || !xq || !xd || !y) return torsion_fail(TORSION_ERR_INVALID, "null argument");
-        if (nc < 1 || nc > kMaxGemvCols) return torsion_fail(TORSION_ERR_INVALID, "%d columns", nc);
+    using namespace hyperburn::cpu;
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!w || !xq || !xd || !y) return hyperburn_fail(HYPERBURN_ERR_INVALID, "null argument");
+        if (nc < 1 || nc > kMaxGemvCols) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%d columns", nc);
         for (int32_t c = 0; c < nc; ++c) {
-            if (!xq[c] || !xd[c] || !y[c]) return torsion_fail(TORSION_ERR_INVALID, "null argument");
+            if (!xq[c] || !xd[c] || !y[c]) return hyperburn_fail(HYPERBURN_ERR_INVALID, "null argument");
         }
-        const torsion_status st = check_gemv(isa, code, row0, row1, k);
-        if (st != TORSION_OK) return st;
-        if (isa == -1) return torsion_fail(TORSION_ERR_INVALID, "the reference takes one column");
+        const hyperburn_status st = check_gemv(isa, code, row0, row1, k);
+        if (st != HYPERBURN_OK) return st;
+        if (isa == -1) return hyperburn_fail(HYPERBURN_ERR_INVALID, "the reference takes one column");
         const size_t blocks = (static_cast<size_t>(k) / 256 + 1) / 2;
         std::vector<ActBlock> acts(blocks * static_cast<size_t>(nc));
         const ActBlock* of_column[kMaxGemvCols];
@@ -167,23 +167,23 @@ extern "C" torsion_status torsion_cpu_gemv_cols(int32_t isa, int32_t code, const
             of_column[c] = a;
         }
         gemv_cols(static_cast<Isa>(isa), code, w, of_column, xq, xd, y, nc, row0, row1, k);
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
-extern "C" torsion_status torsion_cpu_expert_swiglu_quant(int32_t isa, const float* gate, const float* up, int8_t* q,
+extern "C" hyperburn_status hyperburn_cpu_expert_swiglu_quant(int32_t isa, const float* gate, const float* up, int8_t* q,
                                                           float* d, int32_t n) {
-    using namespace torsion::cpu;
-    return torsion_guard([&]() -> torsion_status {
-        if (!gate || !up || !q || !d) return torsion_fail(TORSION_ERR_INVALID, "null argument");
-        if (n < 0 || n % 32 != 0) return torsion_fail(TORSION_ERR_INVALID, "%d values: need whole blocks of 32", n);
+    using namespace hyperburn::cpu;
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!gate || !up || !q || !d) return hyperburn_fail(HYPERBURN_ERR_INVALID, "null argument");
+        if (n < 0 || n % 32 != 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%d values: need whole blocks of 32", n);
         if (isa < 0 || isa > static_cast<int32_t>(Isa::Avx512)) {
-            return torsion_fail(TORSION_ERR_INVALID, "instruction set %d", isa);
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "instruction set %d", isa);
         }
         if (isa > static_cast<int32_t>(best_isa())) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "this CPU or OS lacks instruction set %d", isa);
+            return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "this CPU or OS lacks instruction set %d", isa);
         }
         expert_swiglu_quant(static_cast<Isa>(isa), gate, up, q, d, n);
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }

@@ -155,12 +155,12 @@ struct Wide {
 // What the hybrid pass keeps between layers and calls.
 struct Hybrid {
     Handoff* h = nullptr;  // pinned
-    std::unique_ptr<torsion::cpu::ExpertPool> pool;
-    std::unique_ptr<torsion::cpu::ExpertPool> wide_pool;  // SMT pool for wide passes when cpu_threads == 0
+    std::unique_ptr<hyperburn::cpu::ExpertPool> pool;
+    std::unique_ptr<hyperburn::cpu::ExpertPool> wide_pool;  // SMT pool for wide passes when cpu_threads == 0
     int threads = 0;        // asked of the pool
     int wide_threads = 0;   // asked of wide_pool (0 = use pool)
     bool on = false;        // expert_compute 1 or 2; needs h and pool
-    std::vector<torsion::cpu::ExpertJob> jobs;
+    std::vector<hyperburn::cpu::ExpertJob> jobs;
     bool scatter = false;   // expert_compute 2
     int promote_max = 0;
     uint64_t draws = 0;     // of scatter
@@ -188,9 +188,9 @@ struct Hybrid {
     uint64_t promoted = 0;
     double cpu_ms = 0;
     // Serves layers while the caller's thread is stuck in the driver (qwen4exp_serve.cuh, "Who serves").
-    std::unique_ptr<torsion::cpu::StandIn> stand_in;
+    std::unique_ptr<hyperburn::cpu::StandIn> stand_in;
     HybridPass* running = nullptr;  // the pass under way
-    torsion_status failed = TORSION_OK;  // how the stand-in failed in this pass, and its message
+    hyperburn_status failed = HYPERBURN_OK;  // how the stand-in failed in this pass, and its message
     std::string failure;
 };
 
@@ -326,8 +326,8 @@ struct KvTierCache {
 
 struct Q4Engine {
     Model m;
-    torsion_host_io io{};
-    torsion::HostReads reads;  // through the queue of `io`: n-gram rows and experts
+    hyperburn_host_io io{};
+    hyperburn::HostReads reads;  // through the queue of `io`: n-gram rows and experts
     size_t rows_under_way = 0;  // of `reads`, the n-gram rows
     std::chrono::steady_clock::time_point rows_asked{};  // when the first of them was submitted
     int dev = 0;
@@ -378,7 +378,7 @@ struct Q4Engine {
     bool stuck = false;                  // the GPU did not finish its work in time: nothing may be reused or freed
     int p = 0;                           // committed positions
     int round = 0;                       // columns of a round that waits for its commit
-    double prof_ms[kProfileKinds] = {};  // of all rounds: first, chain and verify, as torsion_round_out has them
+    double prof_ms[kProfileKinds] = {};  // of all rounds: first, chain and verify, as hyperburn_round_out has them
     int prof_n[kProfileKinds] = {};      // rounds, drafts after a round's first, rounds
     Due due;
     // The tokens whose keys and values the attention caches hold: those of the committed positions, which PLE's n-gram
@@ -399,7 +399,7 @@ struct Q4Engine {
     std::vector<uint64_t> layer_hits;
     UseCounts before;
     bool sampling_on = false;
-    torsion_sampling sampling{};
+    hyperburn_sampling sampling{};
 };
 
 // Tags of `reads`: the number of an n-gram row, or this bit and the number of the place in the RAM tier that a part of
@@ -411,7 +411,7 @@ constexpr uint64_t kExpertTag = 1ull << 63;
 bool submit_expert(Q4Engine& e, int layer, int x, int p) {
     const Layer& L = e.m.layers[layer];
     const ExpertLayout at = expert_layout(L);
-    torsion::RamCache& ram = e.ex.ram;
+    hyperburn::RamCache& ram = e.ex.ram;
     uint8_t* to = ram.places[p].at;
     ram.empty(p);
     ram.fill(p, ExpertManager::key(layer, x), e.ex.lfu_tick);
@@ -419,7 +419,7 @@ bool submit_expert(Q4Engine& e, int layer, int x, int p) {
     const std::pair<const ExpertMat*, uint64_t> parts[] = {{&L.e_gate, 0}, {&L.e_up, at.up}, {&L.e_down, at.down}};
     for (const auto& [m, off] : parts) {
         if (e.reads.submit(m->file, m->offset + static_cast<uint64_t>(x) * m->slice, m->slice, to + off,
-                           kExpertTag | static_cast<uint64_t>(p)) == TORSION_OK) {
+                           kExpertTag | static_cast<uint64_t>(p)) == HYPERBURN_OK) {
             ram.begin_part(p);
             continue;
         }
@@ -433,16 +433,16 @@ bool submit_expert(Q4Engine& e, int layer, int x, int p) {
 // read failed: a layer that needs it reads it again. An n-gram row that could not be read is an error.
 ak_status take_reads(Q4Engine& e, int wait_ms) {
     ak_status failed = AK_OK;
-    TRY(e.reads.poll(wait_ms, [&](uint64_t tag, torsion_status st) {
+    TRY(e.reads.poll(wait_ms, [&](uint64_t tag, hyperburn_status st) {
         if (tag & kExpertTag) {
             const int p = static_cast<int>(tag & ~kExpertTag);
-            const torsion::RamPlace& place = e.ex.ram.places[p];
-            if (e.ex.ram.end_part(p, st)) e.bytes_in[TORSION_TIER_FILE] += place.bytes;
+            const hyperburn::RamPlace& place = e.ex.ram.places[p];
+            if (e.ex.ram.end_part(p, st)) e.bytes_in[HYPERBURN_TIER_FILE] += place.bytes;
             if (place.reading == 0 && place.read_for != 0) --e.look.under_way;
             return;
         }
         --e.rows_under_way;
-        if (st != TORSION_OK) failed = torsion::HostReads::fail(tag, st);
+        if (st != HYPERBURN_OK) failed = hyperburn::HostReads::fail(tag, st);
     }));
     return failed;
 }
@@ -467,7 +467,7 @@ ak_status reset_experts(Q4Engine& e) {
     e.wide.forget();
     TRY(preload_slots(ex, e.m, e.io, e.copy_stream));
     const int places = static_cast<int>(ex.ram_home.size());
-    const uint64_t read = e.bytes_in[TORSION_TIER_FILE];  // the statistics count what passes read
+    const uint64_t read = e.bytes_in[HYPERBURN_TIER_FILE];  // the statistics count what passes read
     auto away = [&](int p) { return ex.ram.places[p].key != ex.ram_home[p]; };
     auto home = [&](int p) {
         const size_t key = ex.ram_home[p];
@@ -481,7 +481,7 @@ ak_status reset_experts(Q4Engine& e) {
     }
     ak_status st = AK_OK;
     while (e.reads.under_way() && st == AK_OK) st = take_reads(e, 100);
-    e.bytes_in[TORSION_TIER_FILE] = read;
+    e.bytes_in[HYPERBURN_TIER_FILE] = read;
     if (st != AK_OK) {
         e.reads.cancel();
         ex.ram.drop_reads();

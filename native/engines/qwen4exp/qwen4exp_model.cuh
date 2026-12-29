@@ -10,7 +10,7 @@
 #include "ple_hash.h"
 #include "qtypes.h"
 
-#include "torsion/engine.h"
+#include "hyperburn/engine.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -37,7 +37,7 @@ std::filesystem::path utf8_path(const char* path) { return std::filesystem::u8pa
 ak_status ck(cudaError_t e) {
     if (e != cudaSuccess) {
         const ak_status st = e == cudaErrorMemoryAllocation ? AK_ERR_OOM : AK_ERR_CUDA;
-        (void)torsion_fail(st, "qwen4exp: CUDA: %s", cudaGetErrorString(e));
+        (void)hyperburn_fail(st, "qwen4exp: CUDA: %s", cudaGetErrorString(e));
         return st;
     }
     return AK_OK;
@@ -124,9 +124,9 @@ struct Rd {
 ak_status parse_one(const char* path, int file, Header* h) {
     Rd r;
     r.in.open(utf8_path(path), std::ios::binary);
-    if (!r.in) return torsion_fail(TORSION_ERR_IO, "qwen4exp: cannot open %s", path);
+    if (!r.in) return hyperburn_fail(HYPERBURN_ERR_IO, "qwen4exp: cannot open %s", path);
     if (r.get<uint32_t>() != 0x46554747u || r.get<uint32_t>() < 2) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: %s is not a GGUF v2+ file", path);
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: %s is not a GGUF v2+ file", path);
     }
     const uint64_t n_tensors = r.get<uint64_t>();
     const uint64_t n_kv = r.get<uint64_t>();
@@ -167,7 +167,7 @@ ak_status parse_one(const char* path, int file, Header* h) {
     }
     const auto split = num.find("split.no");
     if (split != num.end() && split->second != file) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: %s is shard %g, expected shard %d (placement.files order)",
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: %s is shard %g, expected shard %d (placement.files order)",
                             path, split->second, file);
     }
     if (file == 0) h->num = num;
@@ -176,20 +176,20 @@ ak_status parse_one(const char* path, int file, Header* h) {
         std::string name = r.s();
         Tensor t;
         const uint32_t nd = r.get<uint32_t>();
-        if (nd > 4) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: tensor %s has %u dims", name.c_str(), nd);
+        if (nd > 4) return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: tensor %s has %u dims", name.c_str(), nd);
         for (uint32_t k = 0; k < nd; ++k) t.dims.push_back(r.get<uint64_t>());
         t.type = r.get<uint32_t>();
         t.offset = r.get<uint64_t>();
         t.file = file;
         ts.emplace_back(std::move(name), t);
     }
-    if (!r.in) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: %s: truncated header", path);
+    if (!r.in) return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: %s: truncated header", path);
     uint64_t align = 32;
     const auto a = num.find("general.alignment");
     if (a != num.end()) {
         if (!(a->second >= 1 && a->second <= (1 << 20)) ||
             a->second != static_cast<double>(static_cast<uint64_t>(a->second))) {
-            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: general.alignment %g is not an integer in 1..%d",
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: general.alignment %g is not an integer in 1..%d",
                                 a->second, 1 << 20);
         }
         align = static_cast<uint64_t>(a->second);
@@ -202,21 +202,21 @@ ak_status parse_one(const char* path, int file, Header* h) {
     }
     std::error_code ec;
     const uint64_t size = std::filesystem::file_size(utf8_path(path), ec);
-    if (ec) return torsion_fail(TORSION_ERR_IO, "qwen4exp: cannot stat %s", path);
+    if (ec) return hyperburn_fail(HYPERBURN_ERR_IO, "qwen4exp: cannot stat %s", path);
     h->file_size.push_back(size);
     return AK_OK;
 }
 
 // The header of gguf (shard 0) and, when a placement names them, of every shard.
-ak_status parse_all(const char* gguf, const torsion_placement* pl, Header* h) {
+ak_status parse_all(const char* gguf, const hyperburn_placement* pl, Header* h) {
     std::vector<const char*> files{gguf};
     if (pl && pl->n_files > 0) {
-        if (!pl->files || !pl->files[0]) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: placement.files is NULL");
+        if (!pl->files || !pl->files[0]) return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: placement.files is NULL");
         // The header comes from gguf, the data through files[0]: they must be the same file.
         std::error_code ec;
         if (std::strcmp(pl->files[0], gguf) != 0 &&
             !std::filesystem::equivalent(utf8_path(pl->files[0]), utf8_path(gguf), ec)) {
-            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: placement.files[0] (%s) is not the gguf passed to create (%s)",
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: placement.files[0] (%s) is not the gguf passed to create (%s)",
                                 pl->files[0], gguf);
         }
         for (int32_t i = 1; i < pl->n_files; ++i) files.push_back(pl->files[i]);
@@ -225,7 +225,7 @@ ak_status parse_all(const char* gguf, const torsion_placement* pl, Header* h) {
     const auto sc = h->num.find("split.count");
     const size_t want = sc == h->num.end() ? 1 : static_cast<size_t>(sc->second);
     if (pl && files.size() != want) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: the model has %zu shards, placement.files names %zu", want,
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: the model has %zu shards, placement.files names %zu", want,
                             files.size());
     }
     return AK_OK;
@@ -285,14 +285,14 @@ struct Config {
     float theta_scale = 0.f;
     std::vector<bool> linear;  // by layer, the draft layer included
     int ple_layer = 1;
-    torsion::PleHashParams ple;
+    hyperburn::PleHashParams ple;
 };
 
 ak_status read_config(const Header& h, Config* c) {
     const auto s = h.str.find("general.architecture");
     const std::string arch = s == h.str.end() ? "" : s->second;
     if (arch != "qwen4exp") {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: architecture '%s' is not qwen4exp", arch.c_str());
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: architecture '%s' is not qwen4exp", arch.c_str());
     }
     auto num = [&](const char* key, double* out) {
         const auto it = h.num.find(std::string("qwen4exp.") + key);
@@ -331,19 +331,19 @@ ak_status read_config(const Header& h, Config* c) {
     for (const auto& f : fixed) {
         double v = 0;
         if (!num(f.key, &v) || v != f.want) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: qwen4exp.%s is %g, this engine supports %g", f.key,
+            return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: qwen4exp.%s is %g, this engine supports %g", f.key,
                                 v, f.want);
         }
     }
     double blocks = 0, nextn = 0, theta = 0, eps = 0;
     if (!num("block_count", &blocks) || !num("rope.freq_base", &theta) ||
         !num("attention.layer_norm_rms_epsilon", &eps)) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: block_count, rope.freq_base or the rms epsilon is missing");
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: block_count, rope.freq_base or the rms epsilon is missing");
     }
     num("nextn_predict_layers", &nextn);
     c->n_layers = static_cast<int>(blocks - nextn);
     if (c->n_layers < 1 || c->n_layers > 256) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: %d trunk layers", c->n_layers);
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: %d trunk layers", c->n_layers);
     }
     // Asked as the planner asks (ModelLayout::from_gguf): both must count the same layers.
     c->draft_layer = nextn > 0 && h.tensors.count("blk." + std::to_string(c->n_layers) + ".ffn_gate_exps.weight") > 0;
@@ -358,7 +358,7 @@ ak_status read_config(const Header& h, Config* c) {
     } else {
         double iv = 0;
         if (!num("full_attention_interval", &iv) || iv < 1) {
-            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: neither recurrent_layers nor full_attention_interval");
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: neither recurrent_layers nor full_attention_interval");
         }
         for (int l = 0; l < c->n_layers; ++l) c->linear[l] = (l + 1) % static_cast<int>(iv) != 0;
     }
@@ -368,7 +368,7 @@ ak_status read_config(const Header& h, Config* c) {
             const auto cr = h.arr.find("qwen4exp.attention.compress_ratios");
             if (cr == h.arr.end() || cr->second.size() < c->linear.size() ||
                 cr->second[l] != static_cast<double>(kIdxPool)) {
-                return torsion_fail(TORSION_ERR_UNSUPPORTED,
+                return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED,
                                     "qwen4exp: attention.compress_ratios[%d] must be %d on attention layers", l,
                                     kIdxPool);
             }
@@ -378,19 +378,19 @@ ak_status read_config(const Header& h, Config* c) {
     const int te_code = te == h.tensors.end() ? -1 : akd::qt_code(te->second.type);
     if (te == h.tensors.end() || te->second.dims.size() != 2 || te->second.dims[0] != kD ||
         (te_code != akd::kQtQ5_K && te_code != akd::kQtQ6_K)) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: token_embd.weight must be Q5_K or Q6_K [%d, vocab]",
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: token_embd.weight must be Q5_K or Q6_K [%d, vocab]",
                             kD);
     }
     c->vocab = static_cast<int>(te->second.dims[1]);
     // §1, §3.6: PLE metadata.
     const auto pl_layers = h.arr.find("qwen4exp.ple.layers");
     if (pl_layers == h.arr.end() || pl_layers->second.size() != 1 || pl_layers->second[0] != 1.0) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: ple.layers must be [1]");
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: ple.layers must be [1]");
     }
     c->ple_layer = 1;
     double ple_eos = 0;
     if (!num("ple.eos_token_id", &ple_eos) || ple_eos < 0 || ple_eos >= c->vocab) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: ple.eos_token_id is missing or out of range");
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: ple.eos_token_id is missing or out of range");
     }
     c->ple.eos_token_id = static_cast<int32_t>(ple_eos);
     const auto mults = h.arr_u64.find("qwen4exp.ple.layer_multipliers");
@@ -398,11 +398,11 @@ ak_status read_config(const Header& h, Config* c) {
     const auto vocs = h.arr_u64.find("qwen4exp.ple.head_vocab_sizes");
     if (mults == h.arr_u64.end() || mults->second.size() != kPleNgram || offs == h.arr_u64.end() ||
         offs->second.size() != kPleHeads || vocs == h.arr_u64.end() || vocs->second.size() != kPleHeads) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: PLE hash metadata arrays are missing or wrong length");
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: PLE hash metadata arrays are missing or wrong length");
     }
     for (int i = 0; i < kPleNgram; ++i) c->ple.multipliers[i] = mults->second[i];
     for (int i = 0; i < kPleHeads; ++i) {
-        if (vocs->second[i] == 0) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: ple.head_vocab_sizes[%d] is 0", i);
+        if (vocs->second[i] == 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: ple.head_vocab_sizes[%d] is 0", i);
         c->ple.head_offsets[i] = offs->second[i];
         c->ple.head_vocab_sizes[i] = vocs->second[i];
     }
@@ -431,12 +431,12 @@ bool gemv_code(int code) {
 
 ak_status add_f16_mat(const Header& h, const std::string& name, int d0, int d1, Mat* m, WeightPlan* wp) {
     const auto it = h.tensors.find(name);
-    if (it == h.tensors.end()) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: tensor %s is missing", name.c_str());
+    if (it == h.tensors.end()) return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: tensor %s is missing", name.c_str());
     const Tensor& t = it->second;
     const int code = akd::qt_code(t.type);
     if (t.dims.size() != 2 || t.dims[0] != static_cast<uint64_t>(d0) || t.dims[1] != static_cast<uint64_t>(d1) ||
         code != akd::kQtF16) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %s must be F16 [%d, %d]", name.c_str(), d0, d1);
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: %s must be F16 [%d, %d]", name.c_str(), d0, d1);
     }
     m->code = code;
     m->rows = d1;
@@ -449,7 +449,7 @@ ak_status add_f16_mat(const Header& h, const std::string& name, int d0, int d1, 
 
 ak_status add_mat(const Header& h, const std::string& name, int K, int rows, bool vec, Mat* m, WeightPlan* wp) {
     const auto it = h.tensors.find(name);
-    if (it == h.tensors.end()) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: tensor %s is missing", name.c_str());
+    if (it == h.tensors.end()) return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: tensor %s is missing", name.c_str());
     const Tensor& t = it->second;
     const int code = akd::qt_code(t.type);
     const bool shape = vec ? (t.dims.size() >= 1 && t.dims[0] == static_cast<uint64_t>(K) &&
@@ -457,7 +457,7 @@ ak_status add_mat(const Header& h, const std::string& name, int K, int rows, boo
                            : (t.dims.size() == 2 && t.dims[0] == static_cast<uint64_t>(K) &&
                               t.dims[1] == static_cast<uint64_t>(rows) && gemv_code(code));
     if (!shape) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %s has an unexpected shape or type %u (want [%d, %d])",
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: %s has an unexpected shape or type %u (want [%d, %d])",
                             name.c_str(), t.type, K, rows);
     }
     m->code = code;
@@ -471,12 +471,12 @@ ak_status add_mat(const Header& h, const std::string& name, int K, int rows, boo
 
 ak_status add_experts(const Header& h, const std::string& name, int K, int rows, ExpertMat* e) {
     const auto it = h.tensors.find(name);
-    if (it == h.tensors.end()) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: tensor %s is missing", name.c_str());
+    if (it == h.tensors.end()) return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: tensor %s is missing", name.c_str());
     const Tensor& t = it->second;
     const int code = akd::qt_code(t.type);
     if (t.dims.size() != 3 || t.dims[0] != static_cast<uint64_t>(K) || t.dims[1] != static_cast<uint64_t>(rows) ||
         t.dims[2] != kNExp || !gemv_code(code) || code == akd::kQtF32) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %s has an unexpected shape or type %u", name.c_str(),
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: %s has an unexpected shape or type %u", name.c_str(),
                             t.type);
     }
     e->code = code;
@@ -495,7 +495,7 @@ ak_status check_inside(const Header& h) {
         const uint64_t size = h.file_size[t.file];
         const uint64_t b = tensor_bytes(t);
         if (t.offset > size || b > size - t.offset) {
-            return torsion_fail(TORSION_ERR_IO, "qwen4exp: the data of %s lies past the end of shard %d; is it truncated?",
+            return hyperburn_fail(HYPERBURN_ERR_IO, "qwen4exp: the data of %s lies past the end of shard %d; is it truncated?",
                                 name.c_str(), t.file);
         }
     }
@@ -563,7 +563,7 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
             TRY(add_mat(h, p + "indexer.q_norm.weight", kIdxHd, 1, true, &L.idx_q_norm, wp));
             TRY(add_mat(h, p + "indexer.k_norm.weight", kIdxHd, 1, true, &L.idx_k_norm, wp));
             if (L.idx_q_proj.code != akd::kQtBF16 || L.idx_k_proj.code != akd::kQtBF16) {
-                return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %sindexer.{q,k}_proj.weight must be BF16",
+                return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: %sindexer.{q,k}_proj.weight must be BF16",
                                     p.c_str());
             }
         }
@@ -577,10 +577,10 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
         TRY(add_experts(h, p + "ffn_up_exps.weight", kD, kFf, &L.e_up));
         TRY(add_experts(h, p + "ffn_down_exps.weight", kFf, kD, &L.e_down));
         if (L.router.code != akd::kQtF32) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %sffn_gate_inp.weight must be F32", p.c_str());
+            return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: %sffn_gate_inp.weight must be F32", p.c_str());
         }
         if (L.linear && L.conv_w.code != akd::kQtF32) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: %sssm_conv1d.weight must be F32", p.c_str());
+            return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: %sssm_conv1d.weight must be F32", p.c_str());
         }
     }
     if (m->cfg.draft_layer) {  // §3.10
@@ -603,7 +603,7 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
         TRY(add_mat(h, pp + "ple_norm_conv.weight", kDH, 1, true, &m->ple_norm_conv, wp));
         TRY(add_f16_mat(h, pp + "ple_conv1d.weight", kPleConvK, kDH, &m->ple_conv1d, wp));
         if (m->ple_key.code != akd::kQtBF16 || m->ple_value.code != akd::kQtBF16) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: ple_key and ple_value must be BF16");
+            return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: ple_key and ple_value must be BF16");
         }
         const auto pt = h.tensors.find("per_layer_token_embd.weight");
         if (pt != h.tensors.end()) {
@@ -611,7 +611,7 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
             const int code = akd::qt_code(t.type);
             if (t.dims.size() != 2 || t.dims[0] != kPleHeadDim ||
                 (code != akd::kQtIQ4_NL && code != akd::kQtQ8_0)) {
-                return torsion_fail(TORSION_ERR_UNSUPPORTED,
+                return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED,
                                     "qwen4exp: per_layer_token_embd.weight must be IQ4_NL or Q8_0 [%d, rows]",
                                     kPleHeadDim);
             }
@@ -622,7 +622,7 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
             m->ple_n_rows = t.dims[1];
             for (int i = 0; i < kPleHeads; ++i) {
                 if (m->cfg.ple.head_offsets[i] + m->cfg.ple.head_vocab_sizes[i] > m->ple_n_rows) {
-                    return torsion_fail(TORSION_ERR_INVALID,
+                    return hyperburn_fail(HYPERBURN_ERR_INVALID,
                                         "qwen4exp: PLE head %d range exceeds per_layer_token_embd rows", i);
                 }
             }
@@ -634,7 +634,7 @@ ak_status describe(const Header& h, Model* m, WeightPlan* wp) {
     TRY(add_mat(h, "output_hc_up.weight", kLow, kDH, false, &m->out_hc_up, wp));
     TRY(add_mat(h, "output.weight", kD, m->cfg.vocab, false, &m->output, wp));
     for (const Mat* mm : {&m->out_hc_down, &m->out_hc_up, &m->output}) {
-        if (mm->code == akd::kQtF32) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: F32 output head matrices");
+        if (mm->code == akd::kQtF32) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: F32 output head matrices");
     }
     const Tensor& te = h.tensors.at("token_embd.weight");
     m->embd_offset = te.offset;

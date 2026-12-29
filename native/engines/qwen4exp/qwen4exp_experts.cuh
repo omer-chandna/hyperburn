@@ -29,15 +29,15 @@ constexpr uint64_t kRamChunkMax = 256ull << 20;  // the RAM tier is allocated in
 constexpr uint64_t kHostReserve = 512ull << 20;
 
 ak_status check_reserve(bool refuse = false) {
-    if (!refuse && torsion::can_commit(kHostReserve)) return AK_OK;
-    return torsion_fail(TORSION_ERR_OOM, "qwen4exp: the system has less than %.0f MiB of memory left for this process",
+    if (!refuse && hyperburn::can_commit(kHostReserve)) return AK_OK;
+    return hyperburn_fail(HYPERBURN_ERR_OOM, "qwen4exp: the system has less than %.0f MiB of memory left for this process",
                         kHostReserve / kMiB);
 }
 
 // Pinned memory, or null if the driver refuses it or it would not leave the reserve.
 void* try_pin(uint64_t bytes) {
     void* p = nullptr;
-    if (!torsion::can_commit(bytes + kHostReserve)) return nullptr;
+    if (!hyperburn::can_commit(bytes + kHostReserve)) return nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) == cudaSuccess) return p;
     cudaGetLastError();
     return nullptr;
@@ -46,7 +46,7 @@ void* try_pin(uint64_t bytes) {
 ak_status pin(uint64_t bytes, const char* what, void** out) {
     *out = try_pin(bytes);
     if (!*out) {
-        return torsion_fail(TORSION_ERR_OOM, "qwen4exp: cannot pin %.1f MiB of host memory for %s", bytes / kMiB, what);
+        return hyperburn_fail(HYPERBURN_ERR_OOM, "qwen4exp: cannot pin %.1f MiB of host memory for %s", bytes / kMiB, what);
     }
     return AK_OK;
 }
@@ -59,10 +59,10 @@ ak_status alloc_vram(uint64_t bytes, T** owner, bool refuse) {
     return check_reserve(refuse);
 }
 
-ak_status read_at(const torsion_host_io& io, int file, uint64_t off, uint64_t len, void* dst) {
-    const torsion_status st = io.read_at(io.ctx, file, off, len, dst);
-    if (st != TORSION_OK) {
-        return torsion_fail(st, "qwen4exp: reading %llu bytes at %llu of shard %d failed",
+ak_status read_at(const hyperburn_host_io& io, int file, uint64_t off, uint64_t len, void* dst) {
+    const hyperburn_status st = io.read_at(io.ctx, file, off, len, dst);
+    if (st != HYPERBURN_OK) {
+        return hyperburn_fail(st, "qwen4exp: reading %llu bytes at %llu of shard %d failed",
                             static_cast<unsigned long long>(len), static_cast<unsigned long long>(off), file);
     }
     return AK_OK;
@@ -86,7 +86,7 @@ struct ExpertManager {
     // staging slot first, like one from the files (stage_ram).
     std::vector<uint8_t*> pinned_chunks;
     std::vector<std::unique_ptr<uint8_t, FreeOrdinary>> ordinary_chunks;
-    torsion::RamCache ram;
+    hyperburn::RamCache ram;
     std::vector<size_t> ram_home;  // by place of `ram`, the expert it held when the engine was created
     uint64_t pinned_bytes = 0;
     uint64_t ordinary_bytes = 0;
@@ -259,7 +259,7 @@ struct ExpertManager {
     }
 };
 
-ak_status read_expert(const torsion_host_io& io, const Layer& L, int x, uint8_t* dst) {
+ak_status read_expert(const hyperburn_host_io& io, const Layer& L, int x, uint8_t* dst) {
     const ExpertLayout at = expert_layout(L);
     TRY(read_at(io, L.e_gate.file, L.e_gate.offset + static_cast<uint64_t>(x) * L.e_gate.slice, L.e_gate.slice, dst));
     TRY(read_at(io, L.e_up.file, L.e_up.offset + static_cast<uint64_t>(x) * L.e_up.slice, L.e_up.slice, dst + at.up));
@@ -287,8 +287,8 @@ struct RamLimits {
 // the driver is asked. When not even one expert can be pinned, the tier goes on in ordinary memory, up to
 // placement.ram_pageable_bytes. The experts that find no place start in the file tier (every expert is readable from
 // the files, so this changes no bit). The allocations that are required (token_embd, staging, host buffers) were made
-// before and fail with TORSION_ERR_OOM.
-ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io& io, const torsion_placement& pl,
+// before and fail with HYPERBURN_ERR_OOM.
+ak_status load_ram_tier(ExpertManager& ex, const Model& m, const hyperburn_host_io& io, const hyperburn_placement& pl,
                         const RamLimits& limits) {
     struct Item {
         int l, x;
@@ -298,7 +298,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
     uint64_t needed = 0;
     for (int x = 0; x < kNExp; ++x) {
         for (int l = 0; l < m.expert_layers(); ++l) {
-            if (ex.home_tier[ExpertManager::key(l, x)] != TORSION_TIER_RAM) continue;
+            if (ex.home_tier[ExpertManager::key(l, x)] != HYPERBURN_TIER_RAM) continue;
             items.push_back({l, x, layer_expert_bytes(m.layers[l])});
             needed += items.back().bytes;
         }
@@ -311,7 +311,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
     // Bytes that may be taken now.
     auto room = [&]() -> uint64_t {
         const uint64_t used = ex.pinned_bytes + ex.ordinary_bytes;
-        uint64_t now = torsion::available_ram();
+        uint64_t now = hyperburn::available_ram();
         if (limits.available > 0) {
             now = limits.available - std::min(limits.available, used);
         } else if (now == 0) {
@@ -333,7 +333,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
             if (end == idx) break;
             void* chunk = nullptr;
             if (ordinary) {
-                if (torsion::can_commit(want + kHostReserve)) chunk = ::operator new(want, kPage, std::nothrow);
+                if (hyperburn::can_commit(want + kHostReserve)) chunk = ::operator new(want, kPage, std::nothrow);
             } else if (limits.pin_limit == 0 || used + want <= limits.pin_limit) {
                 chunk = try_pin(want);
             }
@@ -352,7 +352,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
             for (; idx < end; ++idx) {
                 const Item& it = items[idx];
                 TRY(read_expert(io, m.layers[it.l], it.x, at));
-                torsion::RamPlace place;
+                hyperburn::RamPlace place;
                 place.at = at;
                 place.bytes = it.bytes;
                 place.ordinary = ordinary;
@@ -365,7 +365,7 @@ ak_status load_ram_tier(ExpertManager& ex, const Model& m, const torsion_host_io
     }
     if (idx == items.size()) return AK_OK;
     for (size_t k = idx; k < items.size(); ++k) {
-        ex.home_tier[ExpertManager::key(items[k].l, items[k].x)] = TORSION_TIER_FILE;
+        ex.home_tier[ExpertManager::key(items[k].l, items[k].x)] = HYPERBURN_TIER_FILE;
     }
     std::fprintf(stderr,
                  "qwen4exp: the RAM tier got %.1f of %.1f MiB (%.1f pinned, %.1f ordinary memory): %zu experts start in "
@@ -382,7 +382,7 @@ void stage_ram(ExpertManager& ex, size_t key, uint64_t bytes, int fi) {
 
 // Fills the first empty slots of each size class with the experts whose tier is VRAM, as far as they fit. If it fails,
 // the slots filled so far hold what they say: their copies have ended.
-ak_status preload_slots(ExpertManager& ex, const Model& m, const torsion_host_io& io, cudaStream_t copy_stream) {
+ak_status preload_slots(ExpertManager& ex, const Model& m, const hyperburn_host_io& io, cudaStream_t copy_stream) {
     std::vector<int> filled;
     auto fill = [&]() -> ak_status {
         for (int l = 0; l < m.expert_layers(); ++l) {
@@ -393,7 +393,7 @@ ak_status preload_slots(ExpertManager& ex, const Model& m, const torsion_host_io
             if (want == 0) continue;
             int sl = 0;
             for (int x = 0; x < kNExp; ++x) {
-                if (ex.home_tier[ExpertManager::key(l, x)] != TORSION_TIER_VRAM) continue;
+                if (ex.home_tier[ExpertManager::key(l, x)] != HYPERBURN_TIER_VRAM) continue;
                 while (sl < ex.n_slots && (ex.slot_cap[sl] != want || ex.owner_layer[sl] >= 0)) ++sl;
                 if (sl >= ex.n_slots) break;
                 const int fi = ex.fstage_next;
@@ -421,11 +421,11 @@ ak_status preload_slots(ExpertManager& ex, const Model& m, const torsion_host_io
 
 // Initializes the VRAM slot cache (or full VRAM preload) and the staging ring. The RAM tier is left to load_ram_tier:
 // until then its experts read as misses of the file tier.
-ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io& io, const torsion_placement* pl,
+ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_io& io, const hyperburn_placement* pl,
                        cudaStream_t copy_stream, size_t free_b, size_t total_b, bool refuse_vram) {
     const int NL = m.expert_layers();
     const size_t total_ex = static_cast<size_t>(NL) * kNExp;
-    ex.home_tier.assign(total_ex, TORSION_TIER_FILE);
+    ex.home_tier.assign(total_ex, HYPERBURN_TIER_FILE);
     ex.ram.place_of.assign(total_ex, -1);
     ex.slot_of.assign(total_ex, -1);
     ex.freq.assign(total_ex, 0);
@@ -437,13 +437,13 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
     // 1. Validate / build starting tiers (exclusive: VRAM, RAM, or FILE).
     if (pl->expert_tier) {
         if (pl->n_moe_layers != NL || pl->n_experts != kNExp) {
-            return torsion_fail(TORSION_ERR_INVALID,
+            return hyperburn_fail(HYPERBURN_ERR_INVALID,
                                 "qwen4exp: placement.expert_tier has %d x %d entries, expected %d x %d",
                                 pl->n_moe_layers, pl->n_experts, NL, kNExp);
         }
         for (size_t i = 0; i < total_ex; ++i) {
-            if (pl->expert_tier[i] > TORSION_TIER_FILE) {
-                return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: invalid tier %u at expert %zu", pl->expert_tier[i], i);
+            if (pl->expert_tier[i] > HYPERBURN_TIER_FILE) {
+                return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: invalid tier %u at expert %zu", pl->expert_tier[i], i);
             }
             ex.home_tier[i] = pl->expert_tier[i];
         }
@@ -454,7 +454,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
             for (int l = 0; l < NL; ++l) {
                 const uint64_t eb = layer_expert_bytes(m.layers[l]);
                 if (left >= eb) {
-                    ex.home_tier[static_cast<size_t>(l) * kNExp + x] = TORSION_TIER_RAM;
+                    ex.home_tier[static_cast<size_t>(l) * kNExp + x] = HYPERBURN_TIER_RAM;
                     left -= eb;
                 }
             }
@@ -467,12 +467,12 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
         const uint64_t eb = layer_expert_bytes(m.layers[l]);
         for (int x = 0; x < kNExp; ++x) {
             const uint8_t t = ex.home_tier[static_cast<size_t>(l) * kNExp + x];
-            if (t == TORSION_TIER_RAM) needed_ram += eb;
-            if (t == TORSION_TIER_VRAM) ++n_vram_pre;
+            if (t == HYPERBURN_TIER_RAM) needed_ram += eb;
+            if (t == HYPERBURN_TIER_VRAM) ++n_vram_pre;
         }
     }
     if (needed_ram > ram_budget) {
-        return torsion_fail(TORSION_ERR_OOM,
+        return hyperburn_fail(HYPERBURN_ERR_OOM,
                             "qwen4exp: RAM-tier experts need %.1f MiB, exceeding placement.ram_expert_bytes + "
                             "ram_pageable_bytes, %.1f MiB",
                             needed_ram / kMiB, ram_budget / kMiB);
@@ -487,19 +487,19 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
     ex.full_preload = (n_vram_pre == total_ex);
     if (ex.full_preload) {
         if (pl->vram_expert_bytes > 0 && pl->vram_expert_bytes < all_bytes) {
-            return torsion_fail(TORSION_ERR_OOM,
+            return hyperburn_fail(HYPERBURN_ERR_OOM,
                                 "qwen4exp: preloading all experts needs %.1f MiB, placement.vram_expert_bytes is %.1f MiB",
                                 all_bytes / kMiB, pl->vram_expert_bytes / kMiB);
         }
         if (all_bytes > usable_vram) {
-            return torsion_fail(TORSION_ERR_OOM,
+            return hyperburn_fail(HYPERBURN_ERR_OOM,
                                 "qwen4exp: preloading all experts needs %.0f MiB of VRAM, but only %.0f MiB are free",
                                 all_bytes / kMiB, usable_vram / kMiB);
         }
         ex.vram_bytes = all_bytes;
     } else if (pl->vram_expert_bytes > 0) {
         if (pl->vram_expert_bytes / slot < kNUsed) {
-            return torsion_fail(TORSION_ERR_OOM,
+            return hyperburn_fail(HYPERBURN_ERR_OOM,
                                 "qwen4exp: placement.vram_expert_bytes (%.1f MiB) cannot hold %d experts (need at least "
                                 "%.1f MiB)",
                                 pl->vram_expert_bytes / kMiB, kNUsed, (kNUsed * slot) / kMiB);
@@ -507,7 +507,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
         const uint64_t budget = std::min<uint64_t>(pl->vram_expert_bytes, usable_vram);
         const uint64_t uniform_slots = budget / slot;
         if (uniform_slots < kNUsed) {
-            return torsion_fail(TORSION_ERR_OOM,
+            return hyperburn_fail(HYPERBURN_ERR_OOM,
                                 "qwen4exp: expert cache needs at least %.1f MiB (%d experts), only %.1f MiB of %.0f MiB "
                                 "VRAM remain after dense weights and caches",
                                 (kNUsed * slot) / kMiB, kNUsed, usable_vram / kMiB, total_b / kMiB);
@@ -613,7 +613,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
         for (int sl = 0; sl < ex.n_slots; ++sl) ex.slot_off[sl] = static_cast<uint64_t>(sl) * cap;
         ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * cap;
         if (ex.vram_bytes > usable_vram) {
-            return torsion_fail(TORSION_ERR_OOM,
+            return hyperburn_fail(HYPERBURN_ERR_OOM,
                                 "qwen4exp: fallback expert staging needs %.1f MiB, only %.1f MiB VRAM remain",
                                 ex.vram_bytes / kMiB, usable_vram / kMiB);
         }
@@ -672,7 +672,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
         }
         TRY(preload_slots(ex, m, io, copy_stream));
         for (size_t i = 0; i < total_ex; ++i) {  // the VRAM-tier experts that found no slot, or are too large for one
-            if (ex.home_tier[i] == TORSION_TIER_VRAM && ex.slot_of[i] < 0) ex.home_tier[i] = TORSION_TIER_FILE;
+            if (ex.home_tier[i] == HYPERBURN_TIER_VRAM && ex.slot_of[i] < 0) ex.home_tier[i] = HYPERBURN_TIER_FILE;
         }
     }
     return AK_OK;

@@ -16,7 +16,7 @@
 
 #include <cstdint>
 
-namespace torsion::cuda {
+namespace hyperburn::cuda {
 
 constexpr int kSampleThreads = 1024;
 constexpr int kSampleWarps = kSampleThreads / 32;
@@ -134,7 +134,7 @@ k_sample_columns(const float* logits, int32_t vocab, int32_t pos0, float tempera
             const uint64_t prefix = s_prefix;
             const uint64_t mask = s_mask;
             for (int t = tid; t < vocab; t += kSampleThreads) {
-                const uint64_t key = torsion::sample::rank_key(row[t], t);
+                const uint64_t key = hyperburn::sample::rank_key(row[t], t);
                 if ((key & mask) == prefix) {
                     atomicAdd(&s_cnt[static_cast<int>((key >> shift) & 0xffu)], 1);
                 }
@@ -165,8 +165,8 @@ k_sample_columns(const float* logits, int32_t vocab, int32_t pos0, float tempera
         double local_sum = 0.0;
         for (int t = tid; t < vocab; t += kSampleThreads) {
             const float v = row[t];
-            if (torsion::sample::rank_key(v, t) >= k_min_key) {
-                const float sc = torsion::sample::scaled_logit(v, max_l, temperature);
+            if (hyperburn::sample::rank_key(v, t) >= k_min_key) {
+                const float sc = hyperburn::sample::scaled_logit(v, max_l, temperature);
                 local_sum += static_cast<double>(expf(sc));
             }
         }
@@ -188,10 +188,10 @@ k_sample_columns(const float* logits, int32_t vocab, int32_t pos0, float tempera
             const uint64_t mask = s_mask;
             for (int t = tid; t < vocab; t += kSampleThreads) {
                 const float v = row[t];
-                const uint64_t key = torsion::sample::rank_key(v, t);
+                const uint64_t key = hyperburn::sample::rank_key(v, t);
                 if (key >= k_min_key && (key & mask) == prefix) {
                     const int b = static_cast<int>((key >> shift) & 0xffu);
-                    const float sc = torsion::sample::scaled_logit(v, max_l, temperature);
+                    const float sc = hyperburn::sample::scaled_logit(v, max_l, temperature);
                     atomicAdd(&s_cnt[b], 1);
                     atomicAdd(&s_mass[b], static_cast<double>(expf(sc)));
                 }
@@ -221,9 +221,9 @@ k_sample_columns(const float* logits, int32_t vocab, int32_t pos0, float tempera
     int best_t = argmax_t;
     for (int t = tid; t < vocab; t += kSampleThreads) {
         const float v = row[t];
-        if (min_key != 0ull && torsion::sample::rank_key(v, t) < min_key) continue;
-        const float sc = torsion::sample::scaled_logit(v, max_l, temperature);
-        const float score = sc + torsion::sample::gumbel_noise(seed, pos, t);
+        if (min_key != 0ull && hyperburn::sample::rank_key(v, t) < min_key) continue;
+        const float sc = hyperburn::sample::scaled_logit(v, max_l, temperature);
+        const float score = sc + hyperburn::sample::gumbel_noise(seed, pos, t);
         if (score > best_score || (score == best_score && t < best_t)) {
             best_score = score;
             best_t = t;
@@ -236,11 +236,11 @@ k_sample_columns(const float* logits, int32_t vocab, int32_t pos0, float tempera
 }
 
 inline cudaError_t launch_sample_columns(const float* logits, int32_t vocab, int32_t n_cols, int32_t pos0,
-                                         const torsion_sampling& s, int32_t* out, cudaStream_t stream) {
+                                         const hyperburn_sampling& s, int32_t* out, cudaStream_t stream) {
     if (n_cols <= 0) return cudaSuccess;
     k_sample_columns<<<static_cast<unsigned>(n_cols), kSampleThreads, 0, stream>>>(
         logits, vocab, pos0, s.temperature, s.top_p, s.top_k, s.seed, out);
     return cudaGetLastError();
 }
 
-}  // namespace torsion::cuda
+}  // namespace hyperburn::cuda

@@ -11,7 +11,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  TORSION_CUDA_ARCHS: "80-real;86-real;89-real;90-real;120-real;120-virtual"
+  HYPERBURN_CUDA_ARCHS: "80-real;86-real;89-real;90-real;120-real;120-virtual"
 
 jobs:
   build-linux:
@@ -41,11 +41,11 @@ jobs:
             ver="dry-run-${GITHUB_SHA::7}"
           fi
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
-          echo "stem=torsion-${ver}-x86_64-unknown-linux-gnu" >> "$GITHUB_OUTPUT"
+          echo "stem=hyperburn-${ver}-x86_64-unknown-linux-gnu" >> "$GITHUB_OUTPUT"
       - name: Build release binary and CUDA plugin
         run: |
           rustup show active-toolchain || rustup toolchain install
-          cargo build --release --features cuda -p torsion-cli
+          cargo build --release --features cuda -p hyperburn-cli
       - name: Package archive and checksum
         env:
           STEM: ${{ steps.meta.outputs.stem }}
@@ -53,8 +53,8 @@ jobs:
           stage="$RUNNER_TEMP/stage/$STEM"
           dist="$RUNNER_TEMP/dist"
           mkdir -p "$stage" "$dist"
-          cp target/release/torsion "$stage/torsion"
-          cp target/release/libtorsion_cuda.so "$stage/libtorsion_cuda.so"
+          cp target/release/hyperburn "$stage/hyperburn"
+          cp target/release/libhyperburn_cuda.so "$stage/libhyperburn_cuda.so"
           cp -L /usr/local/cuda/lib64/libcublas.so.12 "$stage/libcublas.so.12"
           cp -L /usr/local/cuda/lib64/libcublasLt.so.12 "$stage/libcublasLt.so.12"
           cp LICENSE README.md "$stage/"
@@ -69,17 +69,17 @@ jobs:
           home="$RUNNER_TEMP/smoke-home"
           mkdir -p "$smoke" "$home"
           tar -xzf "$RUNNER_TEMP/dist/${STEM}.tar.gz" -C "$smoke"
-          test -x "$smoke/$STEM/torsion"
-          test -f "$smoke/$STEM/libtorsion_cuda.so"
+          test -x "$smoke/$STEM/hyperburn"
+          test -f "$smoke/$STEM/libhyperburn_cuda.so"
           test -f "$smoke/$STEM/libcublas.so.12"
           test -f "$smoke/$STEM/libcublasLt.so.12"
-          # Verify libtorsion_cuda.so resolves bundled cuBLAS via $ORIGIN without CUDA_PATH.
-          ldd_out="$(env -u LD_LIBRARY_PATH ldd "$smoke/$STEM/libtorsion_cuda.so")"
+          # Verify libhyperburn_cuda.so resolves bundled cuBLAS via $ORIGIN without CUDA_PATH.
+          ldd_out="$(env -u LD_LIBRARY_PATH ldd "$smoke/$STEM/libhyperburn_cuda.so")"
           echo "$ldd_out"
           echo "$ldd_out" | grep -F "libcublas.so.12 => $smoke/$STEM/libcublas.so.12"
           echo "$ldd_out" | grep -F "libcublasLt.so.12 => $smoke/$STEM/libcublasLt.so.12"
-          TORSION_HOME="$home" "$smoke/$STEM/torsion" --version
-          TORSION_HOME="$home" "$smoke/$STEM/torsion" recommend
+          HYPERBURN_HOME="$home" "$smoke/$STEM/hyperburn" --version
+          HYPERBURN_HOME="$home" "$smoke/$STEM/hyperburn" recommend
       - name: Upload Linux archive
         uses: actions/upload-artifact@v4
         with:
@@ -115,13 +115,13 @@ jobs:
             $ver = "dry-run-" + $env:GITHUB_SHA.Substring(0, 7)
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "stem=torsion-$ver-x86_64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "stem=hyperburn-$ver-x86_64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Build release binary and CUDA plugin
         shell: pwsh
         run: |
           if (-not $env:CUDA_PATH) { throw "CUDA_PATH is not set" }
-          $env:TORSION_CUDA_PATH = $env:CUDA_PATH
-          cargo build --release --features cuda -p torsion-cli
+          $env:HYPERBURN_CUDA_PATH = $env:CUDA_PATH
+          cargo build --release --features cuda -p hyperburn-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package archive and checksum
         shell: pwsh
@@ -132,8 +132,8 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP "stage\$stem"
           $dist = Join-Path $env:RUNNER_TEMP "dist"
           New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
-          Copy-Item "target\release\torsion.exe" (Join-Path $stage "torsion.exe")
-          Copy-Item "target\release\torsion_cuda.dll" (Join-Path $stage "torsion_cuda.dll")
+          Copy-Item "target\release\hyperburn.exe" (Join-Path $stage "hyperburn.exe")
+          Copy-Item "target\release\hyperburn_cuda.dll" (Join-Path $stage "hyperburn_cuda.dll")
           $cudaBin = Join-Path $env:CUDA_PATH "bin"
           foreach ($lib in @("cublas64_12.dll", "cublasLt64_12.dll")) {
             $src = Join-Path $cudaBin $lib
@@ -157,12 +157,12 @@ jobs:
           $homeDir = Join-Path $env:RUNNER_TEMP "smoke-home"
           New-Item -ItemType Directory -Force -Path $smoke, $homeDir | Out-Null
           Expand-Archive -Path (Join-Path $env:RUNNER_TEMP "dist\$stem.zip") -DestinationPath $smoke -Force
-          $exe = Join-Path $smoke "$stem\torsion.exe"
-          foreach ($f in @("torsion.exe", "torsion_cuda.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
+          $exe = Join-Path $smoke "$stem\hyperburn.exe"
+          foreach ($f in @("hyperburn.exe", "hyperburn_cuda.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
             $p = Join-Path $smoke "$stem\$f"
             if (-not (Test-Path $p)) { throw "missing $p" }
           }
-          $env:TORSION_HOME = $homeDir
+          $env:HYPERBURN_HOME = $homeDir
           & $exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $exe recommend

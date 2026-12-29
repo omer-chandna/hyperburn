@@ -58,7 +58,7 @@ CONFIGS = {
         ["--split", "chunk", "--batch", "512", "--ubatch", "1", "--fa", "on", "--n-cpu-moe", "40"],
         "1",
         "every prompt token in its own ubatch, so the prompt takes the decode arithmetic (MMVQ with "
-        "q8_1 activations, f32 activations into the BF16 products), as Torsion computes every column",
+        "q8_1 activations, f32 activations into the BF16 products), as Hyperburn computes every column",
     ),
     "A-ncmoe35": (
         ["--split", "server", "--fa", "on", "--n-cpu-moe", "35"],
@@ -72,7 +72,7 @@ CONFIGS = {
     ),
 }
 
-# Config C first: the one the others, and Torsion, are measured against. Each takes about 3 minutes,
+# Config C first: the one the others, and Hyperburn, are measured against. Each takes about 3 minutes,
 # except ubatch1-fa1, which reads the prompts one token at a time and takes about 27.
 LOGIT_CONFIGS = ["server-fa1", "server-fa0", "chunk512-fa1", "chunk512-fa0", "A-ncmoe35", "B-ncmoe40", "ubatch1-fa1"]
 

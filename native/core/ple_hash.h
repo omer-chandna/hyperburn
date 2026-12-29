@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-namespace torsion {
+namespace hyperburn {
 
 struct PleHashParams {
     int32_t eos_token_id = 248044;
@@ -53,4 +53,4 @@ inline void ple_rows(const PleHashParams& p, const int32_t* tokens, int32_t rank
     ple_rows_for(p, c0, c1, c2, out);
 }
 
-}  // namespace torsion
+}  // namespace hyperburn

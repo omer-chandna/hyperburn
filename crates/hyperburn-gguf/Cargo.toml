@@ -1,0 +1,16 @@
+[package]
+name = "hyperburn-gguf"
+description = "GGUF model file parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+testutil = []
+
+[dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+hyperburn-gguf = { path = ".", features = ["testutil"] }

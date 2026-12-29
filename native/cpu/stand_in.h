@@ -14,7 +14,7 @@
 #include <functional>
 #include <memory>
 
-namespace torsion::cpu {
+namespace hyperburn::cpu {
 
 class StandIn {
 public:
@@ -39,4 +39,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace torsion::cpu
+}  // namespace hyperburn::cpu

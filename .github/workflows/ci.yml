@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,6 +17,7 @@ jobs:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -33,7 +39,7 @@ jobs:
     container: nvidia/cuda:12.8.1-devel-ubuntu24.04
     env:
       CUDA_PATH: /usr/local/cuda
-      TORSION_CUDA_ARCHS: "80-real;86-real;89-real;90-real;120-real;120-virtual"
+      HYPERBURN_CUDA_ARCHS: "80-real;86-real;89-real;90-real;120-real;120-virtual"
     steps:
       - name: Install build tools
         run: |

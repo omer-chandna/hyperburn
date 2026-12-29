@@ -775,6 +775,185 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyperburn-catalog"
+version = "0.1.0"
+dependencies = [
+ "hyperburn-fetch",
+ "hyperburn-gguf",
+ "hyperburn-hw",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tiny_http",
+ "toml",
+]
+
+[[package]]
+name = "hyperburn-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assert_cmd",
+ "clap",
+ "dirs",
+ "hyperburn-catalog",
+ "hyperburn-fetch",
+ "hyperburn-gguf",
+ "hyperburn-hw",
+ "hyperburn-runtime",
+ "hyperburn-server",
+ "hyperburn-sys",
+ "hyperburn-tokenizer",
+ "hyperburn-tune",
+ "indicatif",
+ "jsonc-parser",
+ "predicates",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tiny_http",
+ "tokio",
+ "toml",
+ "toml_edit",
+]
+
+[[package]]
+name = "hyperburn-fetch"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "fs4",
+ "hyperburn-gguf",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tiny_http",
+ "walkdir",
+]
+
+[[package]]
+name = "hyperburn-gguf"
+version = "0.1.0"
+dependencies = [
+ "hyperburn-gguf",
+ "thiserror",
+]
+
+[[package]]
+name = "hyperburn-hw"
+version = "0.1.0"
+dependencies = [
+ "hyperburn-stream",
+ "libloading",
+ "raw-cpuid",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "hyperburn-plan"
+version = "0.1.0"
+dependencies = [
+ "hyperburn-gguf",
+ "hyperburn-hw",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "hyperburn-runtime"
+version = "0.1.0"
+dependencies = [
+ "hyperburn-gguf",
+ "hyperburn-sys",
+ "hyperburn-tokenizer",
+ "serde_json",
+]
+
+[[package]]
+name = "hyperburn-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "brotli",
+ "brotli-decompressor",
+ "flate2",
+ "hyperburn-gguf",
+ "hyperburn-hw",
+ "hyperburn-plan",
+ "hyperburn-runtime",
+ "hyperburn-sys",
+ "hyperburn-tokenizer",
+ "hyperburn-tune",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
+name = "hyperburn-stream"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "hyperburn-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "cmake",
+ "hyperburn-gguf",
+ "hyperburn-hw",
+ "hyperburn-plan",
+ "hyperburn-stream",
+ "hyperburn-tokenizer",
+ "libloading",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "hyperburn-tokenizer"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "hyperburn-gguf",
+ "minijinja",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "hyperburn-tune"
+version = "0.1.0"
+dependencies = [
+ "hyperburn-gguf",
+ "hyperburn-hw",
+ "hyperburn-plan",
+ "hyperburn-sys",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1877,185 +2056,6 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
-
-[[package]]
-name = "torsion-catalog"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "tiny_http",
- "toml",
- "torsion-fetch",
- "torsion-gguf",
- "torsion-hw",
-]
-
-[[package]]
-name = "torsion-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "assert_cmd",
- "clap",
- "dirs",
- "indicatif",
- "jsonc-parser",
- "predicates",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tiny_http",
- "tokio",
- "toml",
- "toml_edit",
- "torsion-catalog",
- "torsion-fetch",
- "torsion-gguf",
- "torsion-hw",
- "torsion-runtime",
- "torsion-server",
- "torsion-sys",
- "torsion-tokenizer",
- "torsion-tune",
-]
-
-[[package]]
-name = "torsion-fetch"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "fs4",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tiny_http",
- "torsion-gguf",
- "walkdir",
-]
-
-[[package]]
-name = "torsion-gguf"
-version = "0.1.0"
-dependencies = [
- "thiserror",
- "torsion-gguf",
-]
-
-[[package]]
-name = "torsion-hw"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "raw-cpuid",
- "serde",
- "serde_json",
- "sysinfo",
- "tempfile",
- "thiserror",
- "torsion-stream",
-]
-
-[[package]]
-name = "torsion-plan"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "thiserror",
- "torsion-gguf",
- "torsion-hw",
-]
-
-[[package]]
-name = "torsion-runtime"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "torsion-gguf",
- "torsion-sys",
- "torsion-tokenizer",
-]
-
-[[package]]
-name = "torsion-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "brotli",
- "brotli-decompressor",
- "flate2",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-stream",
- "torsion-gguf",
- "torsion-hw",
- "torsion-plan",
- "torsion-runtime",
- "torsion-sys",
- "torsion-tokenizer",
- "torsion-tune",
-]
-
-[[package]]
-name = "torsion-stream"
-version = "0.1.0"
-dependencies = [
- "libc",
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "torsion-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
- "cmake",
- "libloading",
- "serde_json",
- "sha2",
- "tempfile",
- "torsion-gguf",
- "torsion-hw",
- "torsion-plan",
- "torsion-stream",
- "torsion-tokenizer",
-]
-
-[[package]]
-name = "torsion-tokenizer"
-version = "0.1.0"
-dependencies = [
- "fancy-regex",
- "minijinja",
- "serde",
- "serde_json",
- "thiserror",
- "torsion-gguf",
-]
-
-[[package]]
-name = "torsion-tune"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "torsion-gguf",
- "torsion-hw",
- "torsion-plan",
- "torsion-sys",
-]
 
 [[package]]
 name = "tower"

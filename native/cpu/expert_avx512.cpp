@@ -20,7 +20,7 @@
 #include "core/expert_act.h"
 #include "cuda/qtypes.h"
 
-namespace torsion::cpu::avx512 {
+namespace hyperburn::cpu::avx512 {
 namespace {
 
 // Bytes of weights fetched ahead of the ones being multiplied; the hardware prefetcher stops at every 4 KiB page.
@@ -486,4 +486,4 @@ void gemv_cols(int code, const uint8_t* W, const ActBlock* const* acts, const in
     }
 }
 
-}  // namespace torsion::cpu::avx512
+}  // namespace hyperburn::cpu::avx512

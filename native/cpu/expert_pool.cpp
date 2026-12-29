@@ -1,4 +1,4 @@
-// The worker pool of expert_pool.h, and its C entry points of torsion/cpu.h.
+// The worker pool of expert_pool.h, and its C entry points of hyperburn/cpu.h.
 //
 // Jobs with the same expert form a group, so that its weights are read and decoded once for up to kMaxGemvCols columns.
 // An expert with more columns gives several groups. They follow each other, and so find its weights in the L3 cache, if
@@ -41,7 +41,7 @@
 
 #include "core/error.h"
 #include "cpu/expert_kernels.h"
-#include "torsion/cpu.h"
+#include "hyperburn/cpu.h"
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -64,7 +64,7 @@
 #include <cstdio>
 #endif
 
-namespace torsion::cpu {
+namespace hyperburn::cpu {
 namespace {
 
 // ---- Physical cores: none are listed where threads cannot be pinned, and pinning may fail without harm.
@@ -569,61 +569,61 @@ void ExpertPool::end() { impl_->end(); }
 void ExpertPool::run(const ExpertJob* jobs, int n) { impl_->run(jobs, n); }
 int ExpertPool::threads() const { return impl_->threads(); }
 
-}  // namespace torsion::cpu
+}  // namespace hyperburn::cpu
 
-struct torsion_cpu_pool {
-    explicit torsion_cpu_pool(int threads) : pool(threads) {}
-    torsion::cpu::ExpertPool pool;
+struct hyperburn_cpu_pool {
+    explicit hyperburn_cpu_pool(int threads) : pool(threads) {}
+    hyperburn::cpu::ExpertPool pool;
 };
 
-extern "C" torsion_status torsion_cpu_pool_create(int32_t threads, torsion_cpu_pool** out) {
-    return torsion_guard([&]() -> torsion_status {
-        if (!out) return torsion_fail(TORSION_ERR_INVALID, "null argument");
+extern "C" hyperburn_status hyperburn_cpu_pool_create(int32_t threads, hyperburn_cpu_pool** out) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!out) return hyperburn_fail(HYPERBURN_ERR_INVALID, "null argument");
         *out = nullptr;
-        if (threads < 1 || threads > 1024) return torsion_fail(TORSION_ERR_INVALID, "%d threads", threads);
-        *out = new torsion_cpu_pool(threads);
-        return TORSION_OK;
+        if (threads < 1 || threads > 1024) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%d threads", threads);
+        *out = new hyperburn_cpu_pool(threads);
+        return HYPERBURN_OK;
     });
 }
 
-extern "C" void torsion_cpu_pool_destroy(torsion_cpu_pool* pool) { delete pool; }
+extern "C" void hyperburn_cpu_pool_destroy(hyperburn_cpu_pool* pool) { delete pool; }
 
-extern "C" int32_t torsion_cpu_pool_threads(const torsion_cpu_pool* pool) { return pool ? pool->pool.threads() : 0; }
+extern "C" int32_t hyperburn_cpu_pool_threads(const hyperburn_cpu_pool* pool) { return pool ? pool->pool.threads() : 0; }
 
-extern "C" torsion_status torsion_cpu_pool_begin(torsion_cpu_pool* pool) {
-    return torsion_guard([&]() -> torsion_status {
-        if (!pool) return torsion_fail(TORSION_ERR_INVALID, "null argument");
+extern "C" hyperburn_status hyperburn_cpu_pool_begin(hyperburn_cpu_pool* pool) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!pool) return hyperburn_fail(HYPERBURN_ERR_INVALID, "null argument");
         pool->pool.begin();
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
-extern "C" torsion_status torsion_cpu_pool_end(torsion_cpu_pool* pool) {
-    return torsion_guard([&]() -> torsion_status {
-        if (!pool) return torsion_fail(TORSION_ERR_INVALID, "null argument");
+extern "C" hyperburn_status hyperburn_cpu_pool_end(hyperburn_cpu_pool* pool) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!pool) return hyperburn_fail(HYPERBURN_ERR_INVALID, "null argument");
         pool->pool.end();
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
-extern "C" torsion_status torsion_cpu_pool_run(torsion_cpu_pool* pool, const torsion_cpu_expert_job* jobs, int32_t n) {
-    using namespace torsion::cpu;
-    return torsion_guard([&]() -> torsion_status {
-        if (!pool || (n > 0 && !jobs)) return torsion_fail(TORSION_ERR_INVALID, "null argument");
-        if (n < 0) return torsion_fail(TORSION_ERR_INVALID, "%d jobs", n);
+extern "C" hyperburn_status hyperburn_cpu_pool_run(hyperburn_cpu_pool* pool, const hyperburn_cpu_expert_job* jobs, int32_t n) {
+    using namespace hyperburn::cpu;
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!pool || (n > 0 && !jobs)) return hyperburn_fail(HYPERBURN_ERR_INVALID, "null argument");
+        if (n < 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%d jobs", n);
         std::vector<ExpertJob> batch;
         batch.reserve(static_cast<size_t>(n));
         for (int32_t i = 0; i < n; ++i) {
-            const torsion_cpu_expert_job& j = jobs[i];
+            const hyperburn_cpu_expert_job& j = jobs[i];
             if (!j.w[0] || !j.w[1] || !j.w[2] || !j.xq || !j.xd || !j.out) {
-                return torsion_fail(TORSION_ERR_INVALID, "job %d has a null pointer", i);
+                return hyperburn_fail(HYPERBURN_ERR_INVALID, "job %d has a null pointer", i);
             }
             for (const int32_t code : j.code) {
-                if (!is_expert_format(code)) return torsion_fail(TORSION_ERR_INVALID, "weight format code %d", code);
+                if (!is_expert_format(code)) return hyperburn_fail(HYPERBURN_ERR_INVALID, "weight format code %d", code);
             }
             batch.push_back({{j.w[0], j.w[1], j.w[2]}, {j.code[0], j.code[1], j.code[2]}, j.xq, j.xd, j.out});
         }
         pool->pool.run(batch.data(), n);
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }

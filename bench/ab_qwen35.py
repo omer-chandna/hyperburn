@@ -1,20 +1,20 @@
-"""Interleaved A/B: qwen-coder-kernel's decode_bench against `torsion bench` on the same model.
+"""Interleaved A/B: qwen-coder-kernel's decode_bench against `hyperburn bench` on the same model.
 
-    python bench/ab_qwen35.py --model <gguf path or torsion model name> --qck-dir <qwen-coder-kernel checkout>
-        [--torsion <torsion binary>] [--python <python of qwen-coder-kernel>] [--rounds 3] [--reps 2]
+    python bench/ab_qwen35.py --model <gguf path or hyperburn model name> --qck-dir <qwen-coder-kernel checkout>
+        [--hyperburn <hyperburn binary>] [--python <python of qwen-coder-kernel>] [--rounds 3] [--reps 2]
         [--out-dir <folder for the raw JSON of every run>] [--reference bench/data/qwen38_9b_reference.json]
 
-Each round runs qwen-coder-kernel (`python -m benchmarks.decode_bench --ctx 32768`) and then `torsion bench`, one after
+Each round runs qwen-coder-kernel (`python -m benchmarks.decode_bench --ctx 32768`) and then `hyperburn bench`, one after
 the other and never at the same time; the order alternates from round to round, so a slow drift of the machine
 (clocks, background load) lands on both sides alike. Per task the best of --reps runs counts inside each run, the
 median over the rounds is reported, and the geometric mean of those medians is the aggregate (the spec's speed
 criterion).
 
-The gate: the geometric mean of torsion's medians is at least 0.97 of qwen-coder-kernel's, and the 256 greedy tokens
-of every task are equal in every run, torsion's to the frozen reference's `greedy_tokens` and qwen-coder-kernel's to
+The gate: the geometric mean of hyperburn's medians is at least 0.97 of qwen-coder-kernel's, and the 256 greedy tokens
+of every task are equal in every run, hyperburn's to the frozen reference's `greedy_tokens` and qwen-coder-kernel's to
 the reference's `qck_greedy_tokens` (or `greedy_tokens` where a task has none). A task where the two differ is one
-whose reference was re-frozen from Torsion after a deliberate change of arithmetic (see the reference's `revisions`);
-whether torsion's tokens equal qwen-coder-kernel's is reported for every task. Exit status 0 if both hold, 1 otherwise.
+whose reference was re-frozen from Hyperburn after a deliberate change of arithmetic (see the reference's `revisions`);
+whether hyperburn's tokens equal qwen-coder-kernel's is reported for every task. Exit status 0 if both hold, 1 otherwise.
 
 Both sides must load the same GGUF: qwen-coder-kernel loads the file it is configured with (its DEFAULT_MODEL), so
 point --model at that file or at the same model by name.
@@ -55,12 +55,12 @@ def run_qck(python: str, qck_dir: Path, ctx: int, reps: int, out: Path, env: dic
     return {name: {"tps": max(t["decode_tps"]), "tokens": t["tokens"]} for name, t in res["tasks"].items()}
 
 
-def run_torsion(exe: Path, model: str, reps: int, out: Path, env: dict) -> dict:
+def run_hyperburn(exe: Path, model: str, reps: int, out: Path, env: dict) -> dict:
     cmd = [str(exe), "bench", model, "--reps", str(reps), "--output", str(out)]
     p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
     if p.returncode != 0:
-        die(f"torsion bench failed ({p.returncode}):\n{p.stdout[-1500:]}\n{p.stderr[-2500:]}")
+        die(f"hyperburn bench failed ({p.returncode}):\n{p.stdout[-1500:]}\n{p.stderr[-2500:]}")
     res = json.loads(out.read_text(encoding="utf-8"))
     tasks = res["tasks"]
     if isinstance(tasks, dict):
@@ -70,10 +70,10 @@ def run_torsion(exe: Path, model: str, reps: int, out: Path, env: dict) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", required=True, help="GGUF path or a name from `torsion models` (for torsion bench)")
+    ap.add_argument("--model", required=True, help="GGUF path or a name from `hyperburn models` (for hyperburn bench)")
     ap.add_argument("--qck-dir", default=os.environ.get("QCK_DIR"),
                     help="qwen-coder-kernel checkout, built (default: $QCK_DIR)")
-    ap.add_argument("--torsion", default=None, help="torsion binary (default: target/release/torsion)")
+    ap.add_argument("--hyperburn", default=None, help="hyperburn binary (default: target/release/hyperburn)")
     ap.add_argument("--python", default=sys.executable, help="python that runs qwen-coder-kernel")
     ap.add_argument("--rounds", type=int, default=3, help="interleaved rounds, at least 3 (default 3)")
     ap.add_argument("--reps", type=int, default=2, help="runs per task inside one bench run; the best counts")
@@ -91,9 +91,9 @@ def main() -> None:
     qck_dir = Path(args.qck_dir)
     if not (qck_dir / "benchmarks" / "decode_bench.py").is_file():
         die(f"{qck_dir} has no benchmarks/decode_bench.py")
-    exe = Path(args.torsion) if args.torsion else ROOT / "target" / "release" / ("torsion.exe" if os.name == "nt" else "torsion")
+    exe = Path(args.hyperburn) if args.hyperburn else ROOT / "target" / "release" / ("hyperburn.exe" if os.name == "nt" else "hyperburn")
     if not exe.is_file():
-        die(f"{exe} not found; build it with `cargo build --release --features cuda` or pass --torsion")
+        die(f"{exe} not found; build it with `cargo build --release --features cuda` or pass --hyperburn")
     ref_path = Path(args.reference)
     if not ref_path.is_file():
         die(f"reference {ref_path} not found")
@@ -105,21 +105,21 @@ def main() -> None:
     env = dict(os.environ)
 
     qck_runs: list[dict] = []
-    tor_runs: list[dict] = []
+    hb_runs: list[dict] = []
     for r in range(args.rounds):
-        order = ["qck", "torsion"] if r % 2 == 0 else ["torsion", "qck"]
+        order = ["qck", "hyperburn"] if r % 2 == 0 else ["hyperburn", "qck"]
         for side in order:
             t0 = time.time()
             if side == "qck":
                 qck_runs.append(run_qck(args.python, qck_dir, args.ctx, args.reps, out_dir / f"qck_{r}.json", env))
             else:
-                tor_runs.append(run_torsion(exe, args.model, args.reps, out_dir / f"torsion_{r}.json", env))
-            runs = qck_runs if side == "qck" else tor_runs
+                hb_runs.append(run_hyperburn(exe, args.model, args.reps, out_dir / f"hyperburn_{r}.json", env))
+            runs = qck_runs if side == "qck" else hb_runs
             g = geomean([t["tps"] for t in runs[-1].values()])
             print(f"round {r + 1}/{args.rounds} {side:8s} geomean {g:7.1f} tok/s ({time.time() - t0:.0f} s)", flush=True)
 
     names = list(reference)
-    for runs, who in ((qck_runs, "qwen-coder-kernel"), (tor_runs, "torsion")):
+    for runs, who in ((qck_runs, "qwen-coder-kernel"), (hb_runs, "hyperburn")):
         for run in runs:
             if sorted(run) != sorted(names):
                 die(f"{who} reported tasks {sorted(run)}, expected {sorted(names)}")
@@ -128,23 +128,23 @@ def main() -> None:
     all_equal = True
     for n in names:
         q = statistics.median(run[n]["tps"] for run in qck_runs)
-        t = statistics.median(run[n]["tps"] for run in tor_runs)
-        vs_qck = all(run[n]["tokens"] == qrun[n]["tokens"] for run in tor_runs for qrun in qck_runs)
-        vs_ref = all(run[n]["tokens"] == reference[n] for run in tor_runs)
+        t = statistics.median(run[n]["tps"] for run in hb_runs)
+        vs_qck = all(run[n]["tokens"] == qrun[n]["tokens"] for run in hb_runs for qrun in qck_runs)
+        vs_ref = all(run[n]["tokens"] == reference[n] for run in hb_runs)
         qck_ref = all(run[n]["tokens"] == qck_reference[n] for run in qck_runs)
         equal = vs_ref and qck_ref
         all_equal &= equal
-        rows.append({"task": n, "qck": q, "torsion": t, "ratio": t / q, "tokens_equal_qck": vs_qck,
+        rows.append({"task": n, "qck": q, "hyperburn": t, "ratio": t / q, "tokens_equal_qck": vs_qck,
                      "tokens_equal_reference": vs_ref, "qck_equals_reference": qck_ref,
-                     "qck_all": [run[n]["tps"] for run in qck_runs], "torsion_all": [run[n]["tps"] for run in tor_runs]})
+                     "qck_all": [run[n]["tps"] for run in qck_runs], "hyperburn_all": [run[n]["tps"] for run in hb_runs]})
     gq = geomean([r["qck"] for r in rows])
-    gt = geomean([r["torsion"] for r in rows])
+    gt = geomean([r["hyperburn"] for r in rows])
     ratio = gt / gq
 
-    print(f"\n{'task':14s} {'qck':>8s} {'torsion':>8s} {'ratio':>7s}  "
-          "tokens equal (torsion vs qck / torsion vs reference / qck vs its reference)")
+    print(f"\n{'task':14s} {'qck':>8s} {'hyperburn':>8s} {'ratio':>7s}  "
+          "tokens equal (hyperburn vs qck / hyperburn vs reference / qck vs its reference)")
     for r in rows:
-        print(f"{r['task']:14s} {r['qck']:8.1f} {r['torsion']:8.1f} {r['ratio']:7.3f}  "
+        print(f"{r['task']:14s} {r['qck']:8.1f} {r['hyperburn']:8.1f} {r['ratio']:7.3f}  "
               f"{'yes' if r['tokens_equal_qck'] else 'no'} / {'yes' if r['tokens_equal_reference'] else 'NO'} / "
               f"{'yes' if r['qck_equals_reference'] else 'NO'}")
     print(f"{'geomean':14s} {gq:8.1f} {gt:8.1f} {ratio:7.3f}")
@@ -154,7 +154,7 @@ def main() -> None:
     print(f"raw results: {out_dir}")
     if args.output:
         Path(args.output).write_text(json.dumps({"rounds": args.rounds, "reps": args.reps, "tasks": rows,
-                                                 "geomean_qck": gq, "geomean_torsion": gt, "ratio": ratio,
+                                                 "geomean_qck": gq, "geomean_hyperburn": gt, "ratio": ratio,
                                                  "speed_gate": ok_speed, "tokens_equal": all_equal}, indent=1) + "\n",
                                      encoding="utf-8")
     sys.exit(0 if ok_speed and all_equal else 1)

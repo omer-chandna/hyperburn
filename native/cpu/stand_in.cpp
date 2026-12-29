@@ -1,4 +1,4 @@
-// The stand-in of stand_in.h, and its C entry points of torsion/cpu.h.
+// The stand-in of stand_in.h, and its C entry points of hyperburn/cpu.h.
 //
 // `turn_` is the turn. `trips_` counts the owner's comings and goings: odd while it is away. The thread looks at it
 // every `patience` and steps in when the owner is away on the same trip as at the last look. It checks that again with
@@ -35,9 +35,9 @@
 #endif
 
 #include "core/error.h"
-#include "torsion/cpu.h"
+#include "hyperburn/cpu.h"
 
-namespace torsion::cpu {
+namespace hyperburn::cpu {
 
 struct StandIn::Impl {
     void watch();
@@ -209,27 +209,27 @@ void StandIn::come_back() {
 
 bool StandIn::wanted() const { return impl_->wanted_.load(std::memory_order_relaxed); }
 
-}  // namespace torsion::cpu
+}  // namespace hyperburn::cpu
 
-struct torsion_cpu_stand_in {
-    torsion_cpu_stand_in(int32_t patience_ms, void (*work)(void*, const torsion_cpu_stand_in*), void* ctx)
+struct hyperburn_cpu_stand_in {
+    hyperburn_cpu_stand_in(int32_t patience_ms, void (*work)(void*, const hyperburn_cpu_stand_in*), void* ctx)
         : stand_in(std::chrono::milliseconds(patience_ms), [work, ctx, this] { work(ctx, this); }) {}
-    torsion::cpu::StandIn stand_in;
+    hyperburn::cpu::StandIn stand_in;
 };
 
-extern "C" torsion_status torsion_cpu_stand_in_create(int32_t patience_ms,
-                                                      void (*work)(void* ctx, const torsion_cpu_stand_in* s), void* ctx,
-                                                      torsion_cpu_stand_in** out) {
-    return torsion_guard([&]() -> torsion_status {
-        if (!work || !out || patience_ms < 1) return torsion_fail(TORSION_ERR_INVALID, "stand-in: bad argument");
-        *out = new torsion_cpu_stand_in(patience_ms, work, ctx);
-        return TORSION_OK;
+extern "C" hyperburn_status hyperburn_cpu_stand_in_create(int32_t patience_ms,
+                                                      void (*work)(void* ctx, const hyperburn_cpu_stand_in* s), void* ctx,
+                                                      hyperburn_cpu_stand_in** out) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!work || !out || patience_ms < 1) return hyperburn_fail(HYPERBURN_ERR_INVALID, "stand-in: bad argument");
+        *out = new hyperburn_cpu_stand_in(patience_ms, work, ctx);
+        return HYPERBURN_OK;
     });
 }
 
-extern "C" void torsion_cpu_stand_in_destroy(torsion_cpu_stand_in* s) { delete s; }
-extern "C" void torsion_cpu_stand_in_begin(torsion_cpu_stand_in* s) { s->stand_in.begin(); }
-extern "C" void torsion_cpu_stand_in_end(torsion_cpu_stand_in* s) { s->stand_in.end(); }
-extern "C" void torsion_cpu_stand_in_leave(torsion_cpu_stand_in* s) { s->stand_in.leave(); }
-extern "C" void torsion_cpu_stand_in_come_back(torsion_cpu_stand_in* s) { s->stand_in.come_back(); }
-extern "C" int32_t torsion_cpu_stand_in_wanted(const torsion_cpu_stand_in* s) { return s->stand_in.wanted() ? 1 : 0; }
+extern "C" void hyperburn_cpu_stand_in_destroy(hyperburn_cpu_stand_in* s) { delete s; }
+extern "C" void hyperburn_cpu_stand_in_begin(hyperburn_cpu_stand_in* s) { s->stand_in.begin(); }
+extern "C" void hyperburn_cpu_stand_in_end(hyperburn_cpu_stand_in* s) { s->stand_in.end(); }
+extern "C" void hyperburn_cpu_stand_in_leave(hyperburn_cpu_stand_in* s) { s->stand_in.leave(); }
+extern "C" void hyperburn_cpu_stand_in_come_back(hyperburn_cpu_stand_in* s) { s->stand_in.come_back(); }
+extern "C" int32_t hyperburn_cpu_stand_in_wanted(const hyperburn_cpu_stand_in* s) { return s->stand_in.wanted() ? 1 : 0; }

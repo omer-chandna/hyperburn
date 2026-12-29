@@ -30,7 +30,7 @@
 // keys and a 32-entry raw indexer key ring for the ten attention layers and the draft layer, f32 GDN states, a 9-token
 // PLE conv history, and the residual that the draft layer goes on from. Snapshots of the recurrent states plus the 0..3
 // open-block raw indexer keys are in pinned memory (qwen4exp_state.cuh). Everything is read through
-// torsion_host_io from the shards placement->files names, a pass's n-gram rows through its queue and the rest with
+// hyperburn_host_io from the shards placement->files names, a pass's n-gram rows through its queue and the rest with
 // read_at; the model is never mapped.
 //
 // This file and the headers of its folder are one translation unit: qwen4exp_model.cuh (GGUF headers, model
@@ -61,7 +61,7 @@
 #include "qgemm_ll.cuh"
 #include "qtypes.h"
 
-#include "torsion/engine.h"
+#include "hyperburn/engine.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -126,7 +126,7 @@ const char* const kKvModeNames[] = {"fp16", "kv8", "k8v4"};
 // gemv_cols: the widest tiles of a matrix product. From 8 on all are used, from 4 on those of 4 columns (gemv_tile).
 // pin_limit_mib is a test hook: the RAM tier behaves as if the driver refused pinned memory past that many MiB
 // (0 = no limit), so that a refusal can be tested on any machine. What is called a test hook here can be set like the
-// others (`torsion bench --set`), but is no stable interface: it may change or go at any time.
+// others (`hyperburn bench --set`), but is no stable interface: it may change or go at any time.
 // ram_margin_mib is the RAM the RAM tier leaves available when it is allocated, whatever the placement allows. The host
 // sets it to the margin it planned with. The snapshot slots leave as much. ram_available_mib is a test hook: that many
 // MiB were available before the slots and the RAM tier were allocated (0 = ask the system). refuse_vram is one too:
@@ -144,15 +144,15 @@ const char* const kKvModeNames[] = {"fp16", "kv8", "k8v4"};
 // draft_vocab: drafts are chosen among this many tokens from the start of the vocabulary, the common ones. The draft
 // layer never guesses one beyond; the trunk decides among all of them as ever.
 // kv_mode (create-only enum): KV cache format (0 = fp16, 1 = kv8 symmetric int8 K/V, 2 = k8v4 int8 K + asymmetric
-// uint4 V per 32-dim group). Changing it via set_tunables returns TORSION_ERR_UNSUPPORTED.
+// uint4 V per 32-dim group). Changing it via set_tunables returns HYPERBURN_ERR_UNSUPPORTED.
 // kv_vram_mib (create-only int): VRAM budget in MiB for the KV cache blocks across all attention layers (0 = keep the
 // entire KV cache in VRAM). When > 0 and smaller than the full KV cache, blocks beyond the 2,052-token dense prefix
 // live in pinned RAM and VRAM caches the hottest 4-token blocks (design §4.8). Bit-equal to untiered.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a drive too slow for that a prefill from position 0 runs again as with
-// expert_compute 0, which has no such limit; any other call fails with TORSION_ERR_IO.
-const torsion_tunable kTunables[kTCount] = {
+// expert_compute 0, which has no such limit; any other call fails with HYPERBURN_ERR_IO.
+const hyperburn_tunable kTunables[kTCount] = {
     {"pf_cols", 0, 1, 8192, kPfColsDefault, nullptr},
     {"gemv_cols", 0, 1, kMaxCols, kGemvColsDefault, nullptr},
     {"lfu_age", 0, 0, 65536, kLfuAgeDefault, nullptr},
@@ -173,17 +173,17 @@ const torsion_tunable kTunables[kTCount] = {
     {"kv_vram_mib", 0, 0, 1 << 20, 0, nullptr},
 };
 
-torsion_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
+hyperburn_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
     for (int i = 0; i < kTCount; ++i) {
-        const torsion_tunable& t = kTunables[i];
+        const hyperburn_tunable& t = kTunables[i];
         const int32_t v = in ? in[i] : t.def;
         if (v < t.min || v > t.max) {
-            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: tunable %s = %d is outside %d..%d", t.name, v, t.min,
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: tunable %s = %d is outside %d..%d", t.name, v, t.min,
                                 t.max);
         }
         (*out)[i] = v;
     }
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -227,7 +227,7 @@ ak_status kv_tier_plan(const Model& m, int max_seq, int kv_mode, int kv_vram_mib
     const uint64_t min_b = static_cast<uint64_t>(n_attn) * kKvMinSlots * blk_b;
     if (budget_b < min_b) {
         const uint64_t min_mib = (min_b + (1ull << 20) - 1) >> 20;
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: kv_vram_mib %d is below the minimum %llu MiB for %s",
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: kv_vram_mib %d is below the minimum %llu MiB for %s",
                             kv_vram_mib, static_cast<unsigned long long>(min_mib), kKvModeNames[kv_mode]);
     }
     *tiered = true;
@@ -541,7 +541,7 @@ Launcher<GroupFn> group_fn(int code) {
 // ------------------------------------------------------------------------------------------------
 
 // Pins `rows` rows of `row_bytes`: one allocation if the driver grants it, else chunks halving down to 1 MiB, then
-// TORSION_ERR_OOM naming the sizes.
+// HYPERBURN_ERR_OOM naming the sizes.
 ak_status pin_rows(uint64_t rows, uint64_t row_bytes, PinnedRows* p) {
     const uint64_t total = rows * row_bytes;
     uint64_t chunk_rows = rows;
@@ -567,7 +567,7 @@ ak_status pin_rows(uint64_t rows, uint64_t row_bytes, PinnedRows* p) {
         }
         p->release();
         if (chunk_rows <= min_rows) {
-            return torsion_fail(TORSION_ERR_OOM,
+            return hyperburn_fail(HYPERBURN_ERR_OOM,
                                 "qwen4exp: cannot pin %.1f MiB of host memory for token_embd (refused down to %.1f MiB "
                                 "chunks)",
                                 total / kMiB, chunk_rows * static_cast<double>(row_bytes) / kMiB);
@@ -582,7 +582,7 @@ ak_status pin_rows(uint64_t rows, uint64_t row_bytes, PinnedRows* p) {
 
 std::atomic<bool> g_live{false};  // one instance per process (engine.h)
 
-Q4Engine* E(torsion_engine* e) { return reinterpret_cast<Q4Engine*>(e); }
+Q4Engine* E(hyperburn_engine* e) { return reinterpret_cast<Q4Engine*>(e); }
 
 void destroy_engine(Q4Engine* e) {
     if (!e) return;
@@ -684,7 +684,7 @@ ak_status flush_stall(Q4Engine& e) {
 ak_status stall_mark(Q4Engine& e, int* at) {
     ExpertManager& ex = e.ex;
     if (ex.stall_next >= static_cast<int>(ex.ev_stall.size())) {
-        return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: stall event pool exhausted");
+        return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: stall event pool exhausted");
     }
     *at = ex.stall_next++;
     return ck(cudaEventRecord(ex.ev_stall[*at], e.stream));
@@ -704,14 +704,14 @@ Tile gemv_tile(const Q4Engine& e, const Mat& m, int ncols) {
 
 ak_status check_tile(Tile tile, const Mat& m, int ncols) {
     if (tile_fits(tile, m.rows, m.K, ncols)) return AK_OK;
-    return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no room for tile %d in a product of %d x %d by %d columns",
+    return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: no room for tile %d in a product of %d x %d by %d columns",
                         static_cast<int>(tile), m.rows, m.K, ncols);
 }
 
 ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* xd, float* y, int ystride, int ncols) {
     if (m.code == akd::kQtQ8_0) {
         if (m.K % 256 != 0) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: Q8_0 matrix rows of %d not a multiple of 256",
+            return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: Q8_0 matrix rows of %d not a multiple of 256",
                                 m.K);
         }
         if (e.gemv_nc < 4) {
@@ -720,13 +720,13 @@ ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* x
             return AK_OK;
         }
         if (!launch_q8_0_s32(m.w, xq, xd, y, ystride, m.rows, m.K, ncols, e.stream)) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no Q8_0 tensor-core GEMV for rows of %d", m.K);
+            return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: no Q8_0 tensor-core GEMV for rows of %d", m.K);
         }
         return AK_OK;
     }
     const TileFns<LlFn>* t = ll_fns(m.code, m.K);
     if (!t) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d, rows of %d", m.code,
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: no q8_1 GEMV for weight code %d, rows of %d", m.code,
                             m.K);
     }
     const Tile tile = gemv_tile(e, m, ncols);
@@ -738,7 +738,7 @@ ak_status gemv(const Q4Engine& e, const Mat& m, const int8_t* xq, const float* x
 ak_status fgemv(const Q4Engine& e, const Mat& m, const float* x, float* y, int ystride, int ncols) {
     const TileFns<FFn>* t = f_fns(m.code, m.K);
     if (!t) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no f32-activation GEMV for weight code %d, rows of %d",
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: no f32-activation GEMV for weight code %d, rows of %d",
                             m.code, m.K);
     }
     const Tile tile = gemv_tile(e, m, ncols);
@@ -807,7 +807,7 @@ ak_status hc_mix_many(const Q4Engine& e, float* R, bool combine, const Mat& norm
     cudaStream_t s = e.stream;
     const HcMixFn mix = hc_mix_fn(up.code);
     if (!mix || up.K != kLow) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no up_gate kernel for weight code %d, rows of %d",
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: no up_gate kernel for weight code %d, rows of %d",
                             up.code, up.K);
     }
     if (combine) {
@@ -851,7 +851,7 @@ ak_status indexer_keys(const Q4Engine& e, const Layer& L, int layer, int T, int 
         k_idx_pool_ring<<<(nb + 3) / 4, 128, 0, s>>>(raw, L.idx_k_raw, fp(L.idx_k_norm), L.idx_k_pool, pos0, b_start,
                                                      nb, e.m.cfg.eps, e.m.cfg.theta_scale);
     }
-    for (const torsion_snap& sn : snaps) {
+    for (const hyperburn_snap& sn : snaps) {
         const int abs_pos = pos0 + sn.pos;
         if ((abs_pos & (kIdxPool - 1)) != 0) {
             k_idx_save_from_pass<<<1, 256, 0, s>>>(raw, L.idx_k_raw, idx_in_slot(e, sn.slot, layer), pos0, abs_pos);
@@ -947,7 +947,7 @@ ak_status kv_tier_write(Q4Engine& e, const Layer& L, int layer, bool prep_q, con
             const int blk = b0 + i;
             bool missed = false;
             const int slot = kc.pin_block(blk, &missed);
-            if (slot < 0) return torsion_fail(TORSION_ERR_OOM, "qwen4exp: tiered KV write cache full");
+            if (slot < 0) return hyperburn_fail(HYPERBURN_ERR_OOM, "qwen4exp: tiered KV write cache full");
             h_ws[i] = slot;
             if (missed && i == 0 && ((p0 & (kIdxPool - 1)) != 0)) {
                 TRY(ck(cudaMemcpyAsync(kc.vram + static_cast<size_t>(slot) * kc.block_bytes,
@@ -1059,7 +1059,7 @@ ak_status kv_tier_sparse_batch(Q4Engine& e, const Layer& L, int layer, const flo
             for (int i = 0; i < kIdxTopBlocks; ++i) {
                 bool missed = false;
                 const int slot = kc.pin_block(sel_c[i], &missed);
-                if (slot < 0) return torsion_fail(TORSION_ERR_OOM, "qwen4exp: tiered KV read cache full");
+                if (slot < 0) return hyperburn_fail(HYPERBURN_ERR_OOM, "qwen4exp: tiered KV read cache full");
                 dst_c[i] = slot;
                 if (missed) misses.emplace_back(sel_c[i], slot);
             }
@@ -1068,7 +1068,7 @@ ak_status kv_tier_sparse_batch(Q4Engine& e, const Layer& L, int layer, const flo
                 const int tail_blk = (bp + c) >> 2;
                 bool missed = false;
                 const int slot = kc.pin_block(tail_blk, &missed);
-                if (slot < 0) return torsion_fail(TORSION_ERR_OOM, "qwen4exp: tiered KV tail cache full");
+                if (slot < 0) return hyperburn_fail(HYPERBURN_ERR_OOM, "qwen4exp: tiered KV tail cache full");
                 e.h_tail_slots[c - sub0] = slot;
                 if (missed) misses.emplace_back(tail_blk, slot);
             } else {
@@ -1228,7 +1228,7 @@ ak_status expert_group_of(const Layer& L, ExpertGroup* g) {
     g->up = fused ? Launcher<GroupFn>{} : group_fn<1>(L.e_up.code);
     g->down = group_fn<1>(L.e_down.code);
     if (!g->gate_up.launch || !(fused || g->up.launch) || !g->down.launch) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: no grouped q8_1 GEMV for weight codes %d, %d, %d",
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: no grouped q8_1 GEMV for weight codes %d, %d, %d",
                             L.e_gate.code, L.e_up.code, L.e_down.code);
     }
     return AK_OK;
@@ -1321,7 +1321,7 @@ void launch_fused_experts(const Q4Engine& e, const Layer& L, const FusedExperts&
 ak_status expert_group(const Q4Engine& e, const Layer& L, int T, int group,
                        const std::array<const uint8_t*, kNExp>& weights) {
     if (group >= kMaxGroups) {
-        return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: more than %d groups of experts in a layer", kMaxGroups);
+        return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: more than %d groups of experts in a layer", kMaxGroups);
     }
     ExpertGroup g;
     TRY(expert_group_of(L, &g));
@@ -1374,7 +1374,7 @@ ak_status uncached_experts(Q4Engine& e, const Layer& L, int layer, const std::ve
             const size_t key = ExpertManager::key(layer, x);
             ex.touch(key, e.lfu_age);
             const uint8_t* ram = ex.ram.find(key);
-            const int tier = ram ? TORSION_TIER_RAM : TORSION_TIER_FILE;
+            const int tier = ram ? HYPERBURN_TIER_RAM : HYPERBURN_TIER_FILE;
             const int fi = ex.fstage_next;
             ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
             TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
@@ -1431,7 +1431,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         for (const int x : used) {
             weights[x] = ex.preload_ptr[ExpertManager::key(layer, x)];
             ++ex.uses[ExpertManager::key(layer, x)];
-            count_uses(e, layer, TORSION_TIER_VRAM, static_cast<uint64_t>(count[x]));
+            count_uses(e, layer, HYPERBURN_TIER_VRAM, static_cast<uint64_t>(count[x]));
         }
         TRY(expert_group(e, L, T, 0, weights));
         launch_moe_out(e, T);
@@ -1446,7 +1446,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
 
     const size_t wave_cap = static_cast<size_t>(ex.class_slots(eb));
     if (wave_cap == 0) {
-        return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no VRAM expert slots for size class");
+        return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: no VRAM expert slots for size class");
     }
     std::vector<int> wave_slot;
     std::vector<uint8_t> wave_copied;
@@ -1520,12 +1520,12 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             int sl = wave_slot[k];
             if (sl >= 0) {
                 ex.slot_last[sl] = ex.lfu_tick;
-                count_uses(e, layer, TORSION_TIER_VRAM, static_cast<uint64_t>(count[x]));
+                count_uses(e, layer, HYPERBURN_TIER_VRAM, static_cast<uint64_t>(count[x]));
                 continue;
             }
 
             sl = ex.coldest_slot(UINT64_MAX, eb);
-            if (sl < 0) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no unpinned VRAM expert slot");
+            if (sl < 0) return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: no unpinned VRAM expert slot");
             // The victim's weights are about to be overwritten: it is nobody's slot until the copy is enqueued.
             ex.empty_slot(sl);
             ex.slot_pinned[sl] = 1;
@@ -1535,7 +1535,7 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
             // Do not overwrite this VRAM slot until the compute stream finishes any earlier read from it.
             TRY(ck(cudaStreamWaitEvent(cs, ex.ev_slot_used[sl], 0)));
             const uint8_t* ram = ex.ram.find(key);
-            const int tier = ram ? TORSION_TIER_RAM : TORSION_TIER_FILE;
+            const int tier = ram ? HYPERBURN_TIER_RAM : HYPERBURN_TIER_FILE;
             if (ram && !ex.ram.ordinary(key)) {
                 TRY(ck(cudaMemcpyAsync(dst, ram, eb, cudaMemcpyHostToDevice, cs)));
             } else {
@@ -1646,7 +1646,7 @@ ak_status submit_ple_rows(Q4Engine& e, const int32_t* tokens, int T, int pos0) {
     for (int c = 0; c < T; ++c) {
         const int rank = pos0 + c;
         int32_t rows[kPleHeads];
-        torsion::ple_rows_for(e.m.cfg.ple, tok_at(rank), tok_at(rank - 1), tok_at(rank - 2), rows);
+        hyperburn::ple_rows_for(e.m.cfg.ple, tok_at(rank), tok_at(rank - 1), tok_at(rank - 2), rows);
         for (int h = 0; h < kPleHeads; ++h) {
             const size_t to = static_cast<size_t>(c) * kPleHeads + h;
             const auto [it, first] = seen.emplace(rows[h], to);
@@ -1765,7 +1765,7 @@ ak_status output_head(const Q4Engine& e, int T, int pos0, int n_out) {
     Mat output = e.m.output;
     output.rows = vocab;
     TRY(gemv(e, output, b.cq, b.cd, b.logits, vocab, n_out));
-    return ck(torsion::cuda::launch_sample_columns(b.logits, vocab, n_out, pos0 + (T - n_out), e.sampling, b.arg,
+    return ck(hyperburn::cuda::launch_sample_columns(b.logits, vocab, n_out, pos0 + (T - n_out), e.sampling, b.arg,
                                                    e.stream));
 }
 
@@ -1811,7 +1811,7 @@ ak_status mtp_fill(Q4Engine& e, int T, int pos0, const Snaps& snaps = {}) {
             TRY(hc_mix(e, R, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, true, nullptr, n));
         }
         chunk_snaps.clear();
-        for (const torsion_snap& sn : snaps) {
+        for (const hyperburn_snap& sn : snaps) {
             if (sn.pos > c0 && sn.pos <= c0 + n) chunk_snaps.push_back({sn.pos - c0, sn.slot});
         }
         float* kin = b.qkvz;
@@ -1927,11 +1927,11 @@ ak_status take_routes(Q4Engine& e, WidePass& wp, int b) {
             const int sl = ex.full_preload ? -1 : ex.slot_of[key];
             if (ex.full_preload || sl >= 0) {
                 at.at[x] = At::kVram;
-                at.tier[x] = TORSION_TIER_VRAM;
+                at.tier[x] = HYPERBURN_TIER_VRAM;
                 if (sl >= 0) ex.slot_last[sl] = ex.lfu_tick;
             } else {
                 at.at[x] = At::kMissing;
-                at.tier[x] = ex.ram.find(key) ? TORSION_TIER_RAM : TORSION_TIER_FILE;
+                at.tier[x] = ex.ram.find(key) ? HYPERBURN_TIER_RAM : HYPERBURN_TIER_FILE;
                 if (ex.ram.place_of[key] < 0) {
                     const int place = ram_place(e, layer_expert_bytes(e.m.layers[at.layer]));
                     if (place >= 0) (void)submit_expert(e, at.layer, x, place);  // if refused, read directly later
@@ -2020,7 +2020,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
                 }
             }
             if (waits && experts.empty()) {
-                return torsion_fail(TORSION_ERR_OOM, "qwen4exp: no VRAM slot for an expert of layer %d", layer);
+                return hyperburn_fail(HYPERBURN_ERR_OOM, "qwen4exp: no VRAM slot for an expert of layer %d", layer);
             }
             if (!ex.full_preload) TRY(await_copies(e, wp, experts));
             if (gap >= 0) {
@@ -2114,7 +2114,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
         const auto keep = [&](int pos, float* to) {
             move_words(e.b.R + static_cast<size_t>(pos - 1) * kDH, to, sizeof(float) * kDH, e.stream);
         };
-        for (const torsion_snap& s : snaps) keep(s.pos, h_in_slot(e, s.slot));
+        for (const hyperburn_snap& s : snaps) keep(s.pos, h_in_slot(e, s.slot));
         keep(T, e.b.mtp_h);
         if (!ex.full_preload) age_draft_experts(e, T);
         // The next pass fills h_rows, from which mtp_fill copies.
@@ -2285,7 +2285,7 @@ ak_status load_kernels(const Model& m, const std::set<std::pair<int, int>>& shap
         kernel_of(k_hand_post), kernel_of(k_hand_table), kernel_of(k_hand_wait), kernel_of(k_hand_fetch),
         kernel_of(k_predict),
         // Output
-        kernel_of(k_argmax), kernel_of(k_argmax_final), kernel_of(torsion::cuda::k_sample_columns),
+        kernel_of(k_argmax), kernel_of(k_argmax_final), kernel_of(hyperburn::cuda::k_sample_columns),
     };
     collect_tc_kernels(kernels);
     for (const auto& [code, K] : shapes) {
@@ -2402,7 +2402,7 @@ ak_status try_twice(Q4Engine& e, Call& call, const std::string& what, const Run&
     for (const size_t key : before.since) --e.ex.uses[key];
     e.hy.cpu_uses = before.cpu_uses;
     ++e.hy.repeated;
-    std::fprintf(stderr, "%s; %s runs again (%llu so far)\n", torsion_last_error(), what.c_str(),
+    std::fprintf(stderr, "%s; %s runs again (%llu so far)\n", hyperburn_last_error(), what.c_str(),
                  static_cast<unsigned long long>(e.hy.repeated));
     return run();
 }
@@ -2436,7 +2436,7 @@ ak_status mtp_draft(Q4Engine& e, Call& call, const float* h, int32_t token, int 
 // fails. The sequence stays as it is then too: what drafts write lies behind it.
 ak_status draft_chain(Q4Engine& e, int32_t token, int from, int k, int32_t* out, float* logits, int* made) {
     *made = from;
-    if (!e.m.cfg.draft_layer) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: this model has no draft layer");
+    if (!e.m.cfg.draft_layer) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: this model has no draft layer");
     e.seq_tokens.resize(static_cast<size_t>(e.p));  // a restore leaves more, which the drafts overwrite
     Call call(e);
     settle_h(e);
@@ -2468,65 +2468,65 @@ struct Plan {
 int pass_cols(const std::array<int32_t, kTCount>& t) { return std::max<int>(t[kTPfCols], kMaxCols); }
 int block_cols(const std::array<int32_t, kTCount>& t) { return std::min<int>(t[kTPfBlock], pass_cols(t)); }
 
-torsion_status plan(const char* gguf, int32_t max_seq, const std::array<int32_t, kTCount>& t,
-                    const torsion_placement* placement, Plan* pl) {
-    if (max_seq < kMaxCols) return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: max_seq %d is below %d", max_seq, kMaxCols);
+hyperburn_status plan(const char* gguf, int32_t max_seq, const std::array<int32_t, kTCount>& t,
+                    const hyperburn_placement* placement, Plan* pl) {
+    if (max_seq < kMaxCols) return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: max_seq %d is below %d", max_seq, kMaxCols);
     TRY(parse_all(gguf, placement, &pl->h));
     TRY(describe(pl->h, &pl->m, &pl->wp));
     TRY(kv_tier_plan(pl->m, max_seq, t[kTKvMode], t[kTKvVramMib], &pl->kv_tiered, &pl->kv_n_slots));
     pl->buffers = buffer_bytes(pl->m, pass_cols(t), block_cols(t), max_seq, t[kTKvMode], pl->kv_tiered, pl->kv_n_slots);
     pl->total = pl->wp.bytes + pl->buffers + kReserve;
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
-torsion_status q_vram_bytes(const char* gguf, int32_t max_seq, const int32_t* tunables,
-                            const torsion_placement* placement, uint64_t* out) {
-    return torsion_guard([&]() -> torsion_status {
-        if (!gguf || !out) return torsion_fail(TORSION_ERR_INVALID, "vram_bytes: NULL argument");
+hyperburn_status q_vram_bytes(const char* gguf, int32_t max_seq, const int32_t* tunables,
+                            const hyperburn_placement* placement, uint64_t* out) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!gguf || !out) return hyperburn_fail(HYPERBURN_ERR_INVALID, "vram_bytes: NULL argument");
         *out = 0;
         std::array<int32_t, kTCount> t{};
         TRY(read_tunables(tunables, &t));
         Plan pl;
         TRY(plan(gguf, max_seq, t, placement, &pl));
         *out = pl.total;
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
-torsion_status init_device(int* dev, size_t* free_b, size_t* total_b) {
+hyperburn_status init_device(int* dev, size_t* free_b, size_t* total_b) {
     int n = 0;
     const cudaError_t err = cudaGetDeviceCount(&n);
     if (err != cudaSuccess || n < 1) {
         cudaGetLastError();
-        return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no CUDA device (%s)",
+        return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: no CUDA device (%s)",
                             err != cudaSuccess ? cudaGetErrorString(err) : "none found");
     }
     *dev = 0;
-    if (ck(cudaSetDevice(*dev)) != AK_OK || ck(cudaFree(nullptr)) != AK_OK) return TORSION_ERR_DEVICE;
+    if (ck(cudaSetDevice(*dev)) != AK_OK || ck(cudaFree(nullptr)) != AK_OK) return HYPERBURN_ERR_DEVICE;
     int major = 0, minor = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, *dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, *dev);
     if (major * 10 + minor < 80) {
-        return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: needs compute capability 8.0 or newer; device %d is %d.%d",
+        return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: needs compute capability 8.0 or newer; device %d is %d.%d",
                             *dev, major, minor);
     }
-    return ck(cudaMemGetInfo(free_b, total_b)) == AK_OK ? TORSION_OK : TORSION_ERR_DEVICE;
+    return ck(cudaMemGetInfo(free_b, total_b)) == AK_OK ? HYPERBURN_OK : HYPERBURN_ERR_DEVICE;
 }
 
 // Checks that the device code was built with --use_fast_math (CMake's per-source flag); without it the arithmetic is
 // not llama.cpp's.
-torsion_status check_fast_math(cudaStream_t s) {
+hyperburn_status check_fast_math(cudaStream_t s) {
     int* d = nullptr;
     int ok = 0;
-    if (ck(cudaMalloc(&d, sizeof(int))) != AK_OK) return TORSION_ERR_DEVICE;
+    if (ck(cudaMalloc(&d, sizeof(int))) != AK_OK) return HYPERBURN_ERR_DEVICE;
     k_fast_math_probe<<<1, 1, 0, s>>>(d);
     ak_status st = ck(cudaGetLastError());
     if (st == AK_OK) st = ck(cudaMemcpyAsync(&ok, d, sizeof(int), cudaMemcpyDeviceToHost, s));
     if (st == AK_OK) st = ck(cudaStreamSynchronize(s));
     cudaFree(d);
     if (st != AK_OK) return st;
-    if (!ok) return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: the plugin was built without --use_fast_math");
-    return TORSION_OK;
+    if (!ok) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: the plugin was built without --use_fast_math");
+    return HYPERBURN_OK;
 }
 
 // Sets what a live engine can change between calls. Allocates only if the number of CPU threads changes.
@@ -2538,17 +2538,17 @@ void apply_tunables(Q4Engine& e, const std::array<int32_t, kTCount>& t) {
     Hybrid& hy = e.hy;
     if (!hy.h) return;
     const int threads = t[kTCpuThreads] > 0 ? t[kTCpuThreads]
-                                            : std::min(kCpuThreadsDefault, torsion::cpu::physical_core_count());
+                                            : std::min(kCpuThreadsDefault, hyperburn::cpu::physical_core_count());
     if (threads != hy.threads) {
-        hy.pool.reset(new torsion::cpu::ExpertPool(threads));
+        hy.pool.reset(new hyperburn::cpu::ExpertPool(threads));
         hy.threads = threads;
     }
     const int wide_threads = t[kTCpuThreads] > 0
                                  ? threads
-                                 : std::min(kCpuThreadsDefault * 2, torsion::cpu::logical_core_count());
+                                 : std::min(kCpuThreadsDefault * 2, hyperburn::cpu::logical_core_count());
     if (wide_threads > threads) {
         if (wide_threads != hy.wide_threads) {
-            hy.wide_pool.reset(new torsion::cpu::ExpertPool(wide_threads));
+            hy.wide_pool.reset(new hyperburn::cpu::ExpertPool(wide_threads));
             hy.wide_threads = wide_threads;
         }
     } else {
@@ -2561,21 +2561,21 @@ void apply_tunables(Q4Engine& e, const std::array<int32_t, kTCount>& t) {
     set_lookahead(e, t[kTLookahead], kNUsed + t[kTLookaheadExtra]);
 }
 
-torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tunables,
-                           const torsion_placement* placement, const torsion_host_io* io, torsion_engine** out,
-                           torsion_model_info* info) {
+hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tunables,
+                           const hyperburn_placement* placement, const hyperburn_host_io* io, hyperburn_engine** out,
+                           hyperburn_model_info* info) {
     std::array<int32_t, kTCount> t{};
     TRY(read_tunables(tunables, &t));
     if (!io || !io->read_at || !io->submit || !io->poll || !io->cancel) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: create needs the host I/O (it reads the model through it)");
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: create needs the host I/O (it reads the model through it)");
     }
     if (!placement || placement->n_files < 1) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: create needs a placement naming every shard");
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: create needs a placement naming every shard");
     }
     std::unique_ptr<Plan> pl(new Plan());
     TRY(plan(gguf, max_seq, t, placement, pl.get()));
     if (pl->m.ple_file < 0) {
-        return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: per_layer_token_embd.weight is missing (shard 2 required)");
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: per_layer_token_embd.weight is missing (shard 2 required)");
     }
     TRY(check_inside(pl->h));
     int dev = 0;
@@ -2610,7 +2610,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     }
     TRY(check_reserve());
     if (pl->total > free_b) {
-        return torsion_fail(TORSION_ERR_OOM,
+        return hyperburn_fail(HYPERBURN_ERR_OOM,
                             "qwen4exp: needs %.0f MiB of VRAM (dense weights %.0f MiB, buffers and caches %.0f MiB for "
                             "max_seq %d and pf_cols %d), but only %.0f MiB of %.0f MiB are free",
                             pl->total / kMiB, pl->wp.bytes / kMiB, pl->buffers / kMiB, max_seq, t[kTPfCols],
@@ -2686,7 +2686,7 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
         TRY(pin(sizeof(Handoff), "the experts' handoff", &q));
         std::memset(q, 0, sizeof(Handoff));
         e->hy.h = static_cast<Handoff*>(q);
-        e->hy.stand_in.reset(new torsion::cpu::StandIn(kPatience, [engine = e.get()] { serve_instead(*engine); }));
+        e->hy.stand_in.reset(new hyperburn::cpu::StandIn(kPatience, [engine = e.get()] { serve_instead(*engine); }));
         TRY(ck(cudaMemsetAsync(e->b.hand_idle, 0, sizeof(unsigned long long) * 2, e->stream)));
         TRY(pin(sizeof(Prediction) * kMaxLookahead, "the lookahead's predictions", &q));
         std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
@@ -2753,119 +2753,119 @@ torsion_status create_impl(const char* gguf, int32_t max_seq, const int32_t* tun
     info->max_cols = kMaxCols;
     info->n_snapshot_slots = e->slots.count();
     info->vram_bytes = e->vram;
-    *out = reinterpret_cast<torsion_engine*>(e.release());
-    return TORSION_OK;
+    *out = reinterpret_cast<hyperburn_engine*>(e.release());
+    return HYPERBURN_OK;
 }
 
-torsion_status q_create(const char* gguf, int32_t max_seq, const int32_t* tunables, const torsion_placement* placement,
-                        const torsion_host_io* io, torsion_engine** out, torsion_model_info* info) {
-    return torsion_guard([&]() -> torsion_status {
-        if (!gguf || !out || !info) return torsion_fail(TORSION_ERR_INVALID, "create: NULL argument");
+hyperburn_status q_create(const char* gguf, int32_t max_seq, const int32_t* tunables, const hyperburn_placement* placement,
+                        const hyperburn_host_io* io, hyperburn_engine** out, hyperburn_model_info* info) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!gguf || !out || !info) return hyperburn_fail(HYPERBURN_ERR_INVALID, "create: NULL argument");
         *out = nullptr;
         bool expect = false;
         if (!g_live.compare_exchange_strong(expect, true)) {
-            return torsion_fail(TORSION_ERR_INVALID, "qwen4exp: one instance per process; destroy the live one first");
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "qwen4exp: one instance per process; destroy the live one first");
         }
-        // Released unless create succeeds, also when create_impl throws (torsion_guard catches it above us).
+        // Released unless create succeeds, also when create_impl throws (hyperburn_guard catches it above us).
         struct Release {
             bool keep = false;
             ~Release() {
                 if (!keep) g_live = false;
             }
         } release;
-        const torsion_status st = create_impl(gguf, max_seq, tunables, placement, io, out, info);
-        release.keep = st == TORSION_OK;
+        const hyperburn_status st = create_impl(gguf, max_seq, tunables, placement, io, out, info);
+        release.keep = st == HYPERBURN_OK;
         return st;
     });
 }
 
-void q_destroy(torsion_engine* e) {
+void q_destroy(hyperburn_engine* e) {
     if (!e) return;
     destroy_engine(E(e));
     g_live = false;
 }
 
-torsion_status use_device(const Q4Engine& e) {
-    if (e.stuck) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: the GPU did not finish an earlier call");
+hyperburn_status use_device(const Q4Engine& e) {
+    if (e.stuck) return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: the GPU did not finish an earlier call");
     const cudaError_t err = cudaSetDevice(e.dev);
-    if (err != cudaSuccess) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: cudaSetDevice: %s", cudaGetErrorString(err));
-    return TORSION_OK;
+    if (err != cudaSuccess) return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: cudaSetDevice: %s", cudaGetErrorString(err));
+    return HYPERBURN_OK;
 }
 
-torsion_status check_tokens(const Q4Engine& e, const int32_t* tokens, int32_t n, const char* fn) {
+hyperburn_status check_tokens(const Q4Engine& e, const int32_t* tokens, int32_t n, const char* fn) {
     for (int32_t i = 0; i < n; ++i) {
         if (tokens[i] < 0 || tokens[i] >= e.m.cfg.vocab) {
-            return torsion_fail(TORSION_ERR_INVALID, "%s: token %d at %d outside the vocabulary", fn, tokens[i], i);
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: token %d at %d outside the vocabulary", fn, tokens[i], i);
         }
     }
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
 // After a round, nothing goes on from it before the caller has said what of it counts.
-torsion_status check_committed(const Q4Engine& e, const char* fn) {
-    if (e.round == 0) return TORSION_OK;
-    return torsion_fail(TORSION_ERR_INVALID, "%s: the previous round has not been committed (call commit)", fn);
+hyperburn_status check_committed(const Q4Engine& e, const char* fn) {
+    if (e.round == 0) return HYPERBURN_OK;
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: the previous round has not been committed (call commit)", fn);
 }
 
-torsion_status check_slot(const Q4Engine& e, int32_t slot, const char* fn) {
-    if (slot >= 0 && slot < e.slots.count()) return TORSION_OK;
-    return torsion_fail(TORSION_ERR_INVALID, "%s: slot %d outside 0..%d", fn, slot, e.slots.count() - 1);
+hyperburn_status check_slot(const Q4Engine& e, int32_t slot, const char* fn) {
+    if (slot >= 0 && slot < e.slots.count()) return HYPERBURN_OK;
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: slot %d outside 0..%d", fn, slot, e.slots.count() - 1);
 }
 
 // For snapshot, restore and drop_slot.
-torsion_status check_slot_call(const torsion_engine* eng, int32_t slot, const char* fn) {
-    if (!eng) return torsion_fail(TORSION_ERR_INVALID, "%s: NULL engine", fn);
+hyperburn_status check_slot_call(const hyperburn_engine* eng, int32_t slot, const char* fn) {
+    if (!eng) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: NULL engine", fn);
     const Q4Engine& e = *reinterpret_cast<const Q4Engine*>(eng);
-    if (e.slots.count() == 0) return torsion_fail(TORSION_ERR_UNSUPPORTED, "%s: this engine has no snapshot slots", fn);
+    if (e.slots.count() == 0) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "%s: this engine has no snapshot slots", fn);
     return check_slot(e, slot, fn);
 }
 
-torsion_status check_snaps(const Q4Engine& e, const torsion_snap* snaps, int32_t n_snaps, int32_t start, int32_t n) {
+hyperburn_status check_snaps(const Q4Engine& e, const hyperburn_snap* snaps, int32_t n_snaps, int32_t start, int32_t n) {
     if (n_snaps > 0 && e.slots.count() == 0) {
-        return torsion_fail(TORSION_ERR_INVALID, "prefill: this engine has no snapshot slots");
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: this engine has no snapshot slots");
     }
     int32_t before = start;
     for (int32_t i = 0; i < n_snaps; ++i) {
         const auto [pos, slot] = snaps[i];
         TRY(check_slot(e, slot, "prefill"));
         if (pos <= before || pos >= n) {
-            return torsion_fail(TORSION_ERR_INVALID, "prefill: snapshot pos %d (slot %d) outside %d..%d", pos, slot,
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: snapshot pos %d (slot %d) outside %d..%d", pos, slot,
                                 before + 1, n - 1);
         }
         before = pos;
     }
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
-torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, int32_t start,
-                         const torsion_snap* snaps, int32_t n_snaps, int32_t* first, float* last_logits) {
-    return torsion_guard([&]() -> torsion_status {
+hyperburn_status q_prefill(hyperburn_engine* eng, const int32_t* tokens, int32_t n, int32_t start,
+                         const hyperburn_snap* snaps, int32_t n_snaps, int32_t* first, float* last_logits) {
+    return hyperburn_guard([&]() -> hyperburn_status {
         if (!eng || !tokens || !first || (n_snaps > 0 && !snaps)) {
-            return torsion_fail(TORSION_ERR_INVALID, "prefill: NULL argument");
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: NULL argument");
         }
-        if (n_snaps < 0) return torsion_fail(TORSION_ERR_INVALID, "prefill: n_snaps %d", n_snaps);
+        if (n_snaps < 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: n_snaps %d", n_snaps);
         Q4Engine& e = *E(eng);
-        if (n < 1 || n > e.max_seq) return torsion_fail(TORSION_ERR_INVALID, "prefill: n %d outside 1..%d", n, e.max_seq);
+        if (n < 1 || n > e.max_seq) return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: n %d outside 1..%d", n, e.max_seq);
         if (start < 0 || start >= n) {
-            return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d outside 0..%d", start, n - 1);
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: start %d outside 0..%d", start, n - 1);
         }
         TRY(check_snaps(e, snaps, n_snaps, start, n));
         TRY(check_tokens(e, tokens, n, "prefill"));
         // The only position to continue from is the committed end, which restore moves.
         if (start > 0) {
-            if (!e.ready) return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d but no sequence is loaded", start);
+            if (!e.ready) return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: start %d but no sequence is loaded", start);
             TRY(check_committed(e, "prefill"));
             if (start != e.p) {
-                return torsion_fail(TORSION_ERR_INVALID, "prefill: start %d but the engine holds %d tokens", start, e.p);
+                return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: start %d but the engine holds %d tokens", start, e.p);
             }
             if (!std::equal(tokens, tokens + start, e.seq_tokens.begin())) {
-                return torsion_fail(TORSION_ERR_INVALID,
+                return hyperburn_fail(HYPERBURN_ERR_INVALID,
                                     "prefill: tokens [0, %d) differ from the sequence the engine holds", start);
             }
         }
         TRY(use_device(e));
         e.ready = false;
-        for (const torsion_snap* s = snaps; s != snaps + n_snaps; ++s) e.slots.drop(s->slot);
+        for (const hyperburn_snap* s = snaps; s != snaps + n_snaps; ++s) e.slots.drop(s->slot);
         int32_t f0 = 0;
         Call call(e);
         if (start == 0) {
@@ -2874,7 +2874,7 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         }
         // From here on the attention caches hold no more than the passes that ended have written.
         e.seq_tokens.resize(static_cast<size_t>(start));
-        const torsion_snap* next = snaps;
+        const hyperburn_snap* next = snaps;
         Snaps here;
         for (int c0 = start; c0 < n; c0 += e.pf_cols) {
             const int T = std::min(e.pf_cols, n - c0);
@@ -2890,7 +2890,7 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
             }
             e.seq_tokens.insert(e.seq_tokens.end(), tokens + c0, tokens + c0 + T);
         }
-        for (const torsion_snap* s = snaps; s != snaps + n_snaps; ++s) {
+        for (const hyperburn_snap* s = snaps; s != snaps + n_snaps; ++s) {
             e.slots.prefix[s->slot].assign(tokens, tokens + s->pos);
         }
         call.ok = true;
@@ -2898,12 +2898,12 @@ torsion_status q_prefill(torsion_engine* eng, const int32_t* tokens, int32_t n, 
         e.ready = true;
         e.restored = false;
         *first = f0;
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
 // A narrow pass at the end of the sequence, and the argmax of its columns. The caller says how many of them count.
-torsion_status decode(Q4Engine& e, const int32_t* tokens, int T, int32_t* argmax) {
+hyperburn_status decode(Q4Engine& e, const int32_t* tokens, int T, int32_t* argmax) {
     TRY(use_device(e));
     e.ready = false;
     e.seq_tokens.resize(static_cast<size_t>(e.p));  // a restore leaves more
@@ -2912,34 +2912,34 @@ torsion_status decode(Q4Engine& e, const int32_t* tokens, int T, int32_t* argmax
     call.ok = true;
     e.seq_tokens.insert(e.seq_tokens.end(), tokens, tokens + T);
     e.ready = true;
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
-torsion_status q_forward(torsion_engine* eng, const int32_t* tokens, int32_t n, int32_t pos, int32_t* argmax) {
-    return torsion_guard([&]() -> torsion_status {
-        if (!eng || !tokens || !argmax) return torsion_fail(TORSION_ERR_INVALID, "forward: NULL argument");
+hyperburn_status q_forward(hyperburn_engine* eng, const int32_t* tokens, int32_t n, int32_t pos, int32_t* argmax) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!eng || !tokens || !argmax) return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: NULL argument");
         Q4Engine& e = *E(eng);
-        if (!e.ready) return torsion_fail(TORSION_ERR_INVALID, "forward: no sequence (call prefill)");
+        if (!e.ready) return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: no sequence (call prefill)");
         TRY(check_committed(e, "forward"));
-        if (n < 1 || n > kMaxCols) return torsion_fail(TORSION_ERR_INVALID, "forward: n %d outside 1..%d", n, kMaxCols);
+        if (n < 1 || n > kMaxCols) return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: n %d outside 1..%d", n, kMaxCols);
         if (pos != e.p) {
-            return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d is not the committed end %d", pos, e.p);
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: pos %d is not the committed end %d", pos, e.p);
         }
         if (pos + n > e.max_seq) {
-            return torsion_fail(TORSION_ERR_INVALID, "forward: pos %d + n %d exceeds max_seq %d", pos, n, e.max_seq);
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: pos %d + n %d exceeds max_seq %d", pos, n, e.max_seq);
         }
         TRY(check_tokens(e, tokens, n, "forward"));
         TRY(decode(e, tokens, n, argmax));
         accept_columns(e, n);
         e.p += n;
         e.restored = false;
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
-torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
-    return torsion_guard([&]() -> torsion_status {
-        if (!eng) return torsion_fail(TORSION_ERR_INVALID, "set_tunables: NULL argument");
+hyperburn_status q_set_tunables(hyperburn_engine* eng, const int32_t* tunables) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!eng) return hyperburn_fail(HYPERBURN_ERR_INVALID, "set_tunables: NULL argument");
         Q4Engine& e = *E(eng);
         std::array<int32_t, kTCount> t{};
         TRY(read_tunables(tunables, &t));
@@ -2952,7 +2952,7 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
                 (hybrid && (e.hy.h || e.ex.full_preload))) {
                 continue;
             }
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "qwen4exp: this engine cannot change %s after create",
+            return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: this engine cannot change %s after create",
                                 kTunables[i].name);
         }
         e.ready = false;
@@ -2962,7 +2962,7 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
         TRY(finish_promotions(e, true));
         TRY(reset_experts(e));
         apply_tunables(e, t);
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
@@ -2971,7 +2971,7 @@ torsion_status q_set_tunables(torsion_engine* eng, const int32_t* tunables) {
 int make_drafts(Q4Engine& e, int32_t g, int from, int k, int32_t* out) {
     int made = from;
     if (draft_chain(e, g, from, k, out, nullptr, &made) != AK_OK) {
-        std::fprintf(stderr, "%s; the round goes on with the %d drafts before that\n", torsion_last_error(), made);
+        std::fprintf(stderr, "%s; the round goes on with the %d drafts before that\n", hyperburn_last_error(), made);
     }
     return made;
 }
@@ -2979,40 +2979,40 @@ int make_drafts(Q4Engine& e, int32_t g, int from, int k, int32_t* out) {
 // A round makes its drafts first, from the residual of the last column that counts. Then one pass verifies them and
 // fills the draft layer's caches for them. The columns that the round before left due are replayed by that pass, as by
 // any other: a draft needs only the residual.
-torsion_status q_round(torsion_engine* eng, const torsion_round_in* in, torsion_round_out* out) {
-    return torsion_guard([&]() -> torsion_status {
-        if (!eng || !in || !out) return torsion_fail(TORSION_ERR_INVALID, "round: NULL argument");
+hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hyperburn_round_out* out) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!eng || !in || !out) return hyperburn_fail(HYPERBURN_ERR_INVALID, "round: NULL argument");
         Q4Engine& e = *E(eng);
-        if (!e.ready) return torsion_fail(TORSION_ERR_INVALID, "round: no sequence (call prefill)");
+        if (!e.ready) return hyperburn_fail(HYPERBURN_ERR_INVALID, "round: no sequence (call prefill)");
         TRY(check_committed(e, "round"));
         if (e.restored) {
-            return torsion_fail(TORSION_ERR_INVALID, "round: a slot was just restored; call prefill (start = %d) or "
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "round: a slot was just restored; call prefill (start = %d) or "
                                 "forward first", e.p);
         }
-        if (in->kind < TORSION_ROUND_MTP || in->kind > TORSION_ROUND_LOOKUP_GATED) {
-            return torsion_fail(TORSION_ERR_INVALID, "round: unknown kind %d", in->kind);
+        if (in->kind < HYPERBURN_ROUND_MTP || in->kind > HYPERBURN_ROUND_LOOKUP_GATED) {
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "round: unknown kind %d", in->kind);
         }
         if (in->k < 0 || in->k >= kMaxCols || in->k_mtp < 0 || in->k_mtp >= kMaxCols) {
-            return torsion_fail(TORSION_ERR_INVALID, "round: k %d / k_mtp %d outside 0..%d", in->k, in->k_mtp,
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "round: k %d / k_mtp %d outside 0..%d", in->k, in->k_mtp,
                                 kMaxCols - 1);
         }
-        const bool gate = in->kind == TORSION_ROUND_LOOKUP_GATED;
+        const bool gate = in->kind == HYPERBURN_ROUND_LOOKUP_GATED;
         if (gate && (in->k == 0 || in->k_mtp == 0)) {
-            return torsion_fail(TORSION_ERR_INVALID,
+            return hyperburn_fail(HYPERBURN_ERR_INVALID,
                                 "round: LOOKUP_GATED needs k > 0 and k_mtp > 0 (got k %d, k_mtp %d); use LOOKUP", in->k,
                                 in->k_mtp);
         }
-        if (in->kind != TORSION_ROUND_LOOKUP && !e.m.cfg.draft_layer) {
-            return torsion_fail(TORSION_ERR_UNSUPPORTED, "round: this model has no draft layer (has_mtp = 0); use LOOKUP");
+        if (in->kind != HYPERBURN_ROUND_LOOKUP && !e.m.cfg.draft_layer) {
+            return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "round: this model has no draft layer (has_mtp = 0); use LOOKUP");
         }
-        const int n_lookup = in->kind == TORSION_ROUND_MTP ? 0 : in->k;
-        const int n_mtp = in->kind == TORSION_ROUND_LOOKUP ? 0 : in->k_mtp;
+        const int n_lookup = in->kind == HYPERBURN_ROUND_MTP ? 0 : in->k;
+        const int n_mtp = in->kind == HYPERBURN_ROUND_LOOKUP ? 0 : in->k_mtp;
         if (n_lookup > 0 && !in->lookup) {
-            return torsion_fail(TORSION_ERR_INVALID, "round: lookup is NULL with k %d", in->k);
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "round: lookup is NULL with k %d", in->k);
         }
         const int widest = std::max(n_lookup, n_mtp) + 1;
         if (widest > e.max_seq - e.p) {
-            return torsion_fail(TORSION_ERR_INVALID, "round: %d tokens + %d columns exceed max_seq %d", e.p, widest,
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "round: %d tokens + %d columns exceed max_seq %d", e.p, widest,
                                 e.max_seq);
         }
         std::array<int32_t, kMaxCols> tokens{in->g};
@@ -3065,27 +3065,27 @@ torsion_status q_round(torsion_engine* eng, const torsion_round_in* in, torsion_
             e.prof_ms[i] += ms[i];
             e.prof_n[i] += count[i];
         }
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
-torsion_status q_commit(torsion_engine* eng, int32_t n) {
-    if (!eng) return torsion_fail(TORSION_ERR_INVALID, "commit: NULL engine");
+hyperburn_status q_commit(hyperburn_engine* eng, int32_t n) {
+    if (!eng) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: NULL engine");
     Q4Engine& e = *E(eng);
-    if (!e.ready || e.round == 0) return torsion_fail(TORSION_ERR_INVALID, "commit: no round to commit");
-    if (n < 1 || n > e.round) return torsion_fail(TORSION_ERR_INVALID, "commit: %d outside 1..%d", n, e.round);
+    if (!e.ready || e.round == 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: no round to commit");
+    if (n < 1 || n > e.round) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: %d outside 1..%d", n, e.round);
     accept_columns(e, n);
     e.p += n;
     e.seq_tokens.resize(static_cast<size_t>(e.p));
     e.round = 0;
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
-torsion_status q_snapshot(torsion_engine* eng, int32_t slot) {
-    return torsion_guard([&]() -> torsion_status {
+hyperburn_status q_snapshot(hyperburn_engine* eng, int32_t slot) {
+    return hyperburn_guard([&]() -> hyperburn_status {
         TRY(check_slot_call(eng, slot, "snapshot"));
         Q4Engine& e = *E(eng);
-        if (!e.ready) return torsion_fail(TORSION_ERR_INVALID, "snapshot: no sequence (call prefill)");
+        if (!e.ready) return hyperburn_fail(HYPERBURN_ERR_INVALID, "snapshot: no sequence (call prefill)");
         TRY(check_committed(e, "snapshot"));
         TRY(use_device(e));
         e.slots.drop(slot);
@@ -3097,18 +3097,18 @@ torsion_status q_snapshot(torsion_engine* eng, int32_t slot) {
         call.ok = true;
         e.slots.prefix[slot].assign(e.seq_tokens.begin(), e.seq_tokens.begin() + e.p);
         e.ready = true;
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
-torsion_status q_restore(torsion_engine* eng, int32_t slot) {
-    return torsion_guard([&]() -> torsion_status {
+hyperburn_status q_restore(hyperburn_engine* eng, int32_t slot) {
+    return hyperburn_guard([&]() -> hyperburn_status {
         TRY(check_slot_call(eng, slot, "restore"));
         Q4Engine& e = *E(eng);
         const std::vector<int32_t>& prefix = e.slots.prefix[slot];
-        if (prefix.empty()) return torsion_fail(TORSION_ERR_INVALID, "restore: slot %d is empty", slot);
+        if (prefix.empty()) return hyperburn_fail(HYPERBURN_ERR_INVALID, "restore: slot %d is empty", slot);
         if (e.seq_tokens.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), e.seq_tokens.begin())) {
-            return torsion_fail(TORSION_ERR_INVALID,
+            return hyperburn_fail(HYPERBURN_ERR_INVALID,
                                 "restore: the KV cache no longer holds the %zu tokens of slot %d (prefill them again)",
                                 prefix.size(), slot);
         }
@@ -3123,28 +3123,28 @@ torsion_status q_restore(torsion_engine* eng, int32_t slot) {
         e.p = static_cast<int>(prefix.size());
         e.restored = true;
         e.ready = true;
-        return TORSION_OK;
+        return HYPERBURN_OK;
     });
 }
 
-torsion_status q_drop_slot(torsion_engine* eng, int32_t slot) {
+hyperburn_status q_drop_slot(hyperburn_engine* eng, int32_t slot) {
     TRY(check_slot_call(eng, slot, "drop_slot"));
     E(eng)->slots.drop(slot);
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
-torsion_status q_profile(torsion_engine* eng, float* ms, int32_t* count, int32_t n_kinds) {
-    if (!eng || !ms || !count || n_kinds < 0) return torsion_fail(TORSION_ERR_INVALID, "profile: bad argument");
+hyperburn_status q_profile(hyperburn_engine* eng, float* ms, int32_t* count, int32_t n_kinds) {
+    if (!eng || !ms || !count || n_kinds < 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "profile: bad argument");
     const Q4Engine& e = *E(eng);
     for (int32_t i = 0; i < n_kinds; ++i) {
         ms[i] = i < kProfileKinds ? static_cast<float>(e.prof_ms[i]) : 0.0f;
         count[i] = i < kProfileKinds ? e.prof_n[i] : 0;
     }
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
-torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
-    if (!eng || !st) return torsion_fail(TORSION_ERR_INVALID, "expert_stats: NULL argument");
+hyperburn_status q_expert_stats(hyperburn_engine* eng, hyperburn_expert_stats* st) {
+    if (!eng || !st) return hyperburn_fail(HYPERBURN_ERR_INVALID, "expert_stats: NULL argument");
     const Q4Engine& e = *E(eng);
     for (int t = 0; t < 3; ++t) {
         st->hits[t] = e.hits[t];
@@ -3170,30 +3170,30 @@ torsion_status q_expert_stats(torsion_engine* eng, torsion_expert_stats* st) {
     }
     st->n_layers = e.m.expert_layers();
     st->n_experts = kNExp;
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
-torsion_status q_set_sampling(torsion_engine* eng, const torsion_sampling* s) {
-    if (!eng) return torsion_fail(TORSION_ERR_INVALID, "set_sampling: NULL engine");
+hyperburn_status q_set_sampling(hyperburn_engine* eng, const hyperburn_sampling* s) {
+    if (!eng) return hyperburn_fail(HYPERBURN_ERR_INVALID, "set_sampling: NULL engine");
     const char* msg = nullptr;
-    if (!torsion::sample::validate(s, &msg)) return torsion_fail(TORSION_ERR_INVALID, "%s", msg);
+    if (!hyperburn::sample::validate(s, &msg)) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s", msg);
     Q4Engine& e = *E(eng);
-    if (torsion::sample::is_greedy(s)) {
+    if (hyperburn::sample::is_greedy(s)) {
         e.sampling_on = false;
         e.sampling = {};
     } else {
         e.sampling_on = true;
         e.sampling = *s;
     }
-    return TORSION_OK;
+    return HYPERBURN_OK;
 }
 
 const char* const kArchitectures[] = {"qwen4exp"};
 
 }  // namespace
 
-const torsion_engine_desc& torsion_qwen4exp_cuda_desc() {
-    static const torsion_engine_desc desc = {
+const hyperburn_engine_desc& hyperburn_qwen4exp_cuda_desc() {
+    static const hyperburn_engine_desc desc = {
         "qwen4exp",   "cuda",     kArchitectures, 1,          80,        kTunables, kTCount,
         q_vram_bytes, q_create,   q_destroy,      q_prefill,  q_forward, q_round,   q_commit,
         q_snapshot,   q_restore,  q_drop_slot,    q_profile,  q_expert_stats, q_set_tunables, q_set_sampling,

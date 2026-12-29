@@ -1,4 +1,4 @@
-# Torsion Agent Memory & Handoff Log
+# Hyperburn Agent Memory & Handoff Log
 
 > **Purpose:** Shared state across coding agents and sessions so interrupted work can resume cleanly without
 > rediscovering branch history, specs, or open gates.
@@ -27,21 +27,22 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-28, M6 merged + `perf/v1-targets` ready for PR)
+## 2. Current Status Snapshot (2026-12-29, `perf/v1-targets` merged + Hyperburn rename on `feat/rename-hyperburn`)
 
-- **State:** M6 (Tasks 1–17) was merged into `main` via PR #15 (`b292970`). Follow-up performance branch
-  `perf/v1-targets` is complete, verified (CPU/CUDA/GPU), and ready for review & PR into `main` (results in
-  `docs/perf/2026-12-26-m6.md` §7): default `kv8` on `qwen4exp`, wide scratch aliasing (`+95 MiB` VRAM cache),
-  SMT `wide_pool` + overlapped batched `k_cpu_outputs`, size-class VRAM slots + VRAM-only protection + `lfu_age=4096`,
-  deduplicated multi-column VRAM experts, and `release.yml` runner fixes.
-- **Next:** Merge `perf/v1-targets` into `main` (with author approval), re-run `release.yml` `workflow_dispatch` dry-run
-  on `main` to confirm Linux + Windows release archives green, then branch `feat/rename-hyperburn` off `main` for the
-  full clean Hyperburn rename (with automatic fallback reading legacy `~/.torsion` / `TORSION_HOME`).
+- **State:** M6 (PR #15, `b292970`) and `perf/v1-targets` (PR #16, `86d1526`) are both merged into `main`. The full
+  clean rename from Torsion to **Hyperburn** is implemented on `feat/rename-hyperburn` (binary `hyperburn`, crates
+  `hyperburn-*`, native `hyperburn_native` / `hyperburn_cuda`, C ABI `hyperburn_*` / `HYPERBURN_*`, config/data
+  `~/.hyperburn` / `%APPDATA%\hyperburn` / `%LOCALAPPDATA%\hyperburn`, `HYPERBURN_*` env vars, `hyperburn-coder`,
+  `X-Hyperburn-Agent`, `owned_by: "hyperburn"`, workflows, bench scripts, and docs — with automatic fallback reading
+  legacy `~/.torsion` / `%APPDATA%\torsion` / `%LOCALAPPDATA%\torsion`, `TORSION_*` env vars, legacy `torsion/models`
+  discovery, and `X-Torsion-Agent`).
+- **CI hygiene:** `.github/workflows/ci.yml` now scopes `push` to `main` plus `pull_request` with `concurrency`
+  (`cancel-in-progress: true`) to avoid duplicate `macos-latest` arm64 runner contention on PR updates.
 - **Before M6:** M5 and M4 were merged into `main` (PR #14, 2026-12-26); results in `docs/perf/2026-12-25-hybrid-experts.md`.
   The Agent Connect live gates (C1–C4) are still open.
-- **Open PRs:** pending `perf/v1-targets`.
-- **Name:** the project will be called Hyperburn. The GitHub repo is already `omer-chandna/hyperburn` (old links redirect);
-  the code, CLI, C ABI, crates, and docs rename happens next on `feat/rename-hyperburn` before v1.0.
+- **Open PRs:** pending `feat/rename-hyperburn`.
+- **Name:** Hyperburn (formerly Torsion; GitHub repo `omer-chandna/hyperburn`). Historical dated docs under
+  `docs/specs/2026-12-*`, `docs/plans/2026-12-*`, and `docs/perf/2026-12-*` keep their original filenames.
 - **Superseded branch on `origin`:** `feat/m3-qwen4exp-engine` (HEAD `15f4b57`), an earlier cloud build of M3's Tasks
   6–9. Do not build on it.
 
@@ -88,10 +89,10 @@ under multi-agent v2's opt-in rule, Codex compaction for the local model (it no 
 Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 1. **C1 (OpenCode):** run the multi-file task with coder connected vs. baseline (`--undo`), confirm frontier output drops ≥ 50% and undo is byte-identical.
 2. **C2 (Claude Code):** run on a subscription login; verify `Authorization` pass-through, `disallowedTools: Agent`, `/context` unaffected by `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, compaction behavior, and ≥ 50% frontier output drop.
-3. **C3 (`torsion usage`):** compare `torsion usage --since 1h --models` against Claude Code's `/cost` (must match within 1% per model) and verify OpenCode coder attribution (`X-Torsion-Agent: opencode`).
+3. **C3 (`hyperburn usage`):** compare `hyperburn usage --since 1h --models` against Claude Code's `/cost` (must match within 1% per model) and verify OpenCode coder attribution (`X-Hyperburn-Agent: opencode`).
 4. **C4 (OpenAI Codex CLI — C4.0 spike + live gate):**
-   - C4.0 leftovers the container sim (spec §11) could not answer: against the real ChatGPT backend, confirm the `torsion-coder` task payload (`agent_message` → `encrypted_content`) is plaintext, that a real model delegates under multi-agent v2's opt-in rule, how Codex compacts the local coder (try `model_context_window` / `model_auto_compact_token_limit` in the role file), and any `supports_websockets = false` feature loss.
-   - Run `torsion connect codex` (ChatGPT login) and restart `torsion serve`; verify transparent pass-through (`Authorization` + `ChatGPT-Account-ID`), native `torsion-coder` subagent delegation + `/subagents` steering, ≥ 50% frontier output drop in `torsion usage --since 1h --models`, byte-identical `--undo`, and simultaneous coexistence with `claude-code`.
+   - C4.0 leftovers the container sim (spec §11) could not answer: against the real ChatGPT backend, confirm the `hyperburn-coder` task payload (`agent_message` → `encrypted_content`) is plaintext, that a real model delegates under multi-agent v2's opt-in rule, how Codex compacts the local coder (try `model_context_window` / `model_auto_compact_token_limit` in the role file), and any `supports_websockets = false` feature loss.
+   - Run `hyperburn connect codex` (ChatGPT login) and restart `hyperburn serve`; verify transparent pass-through (`Authorization` + `ChatGPT-Account-ID`), native `hyperburn-coder` subagent delegation + `/subagents` steering, ≥ 50% frontier output drop in `hyperburn usage --since 1h --models`, byte-identical `--undo`, and simultaneous coexistence with `claude-code`.
 
 ---
 
@@ -248,3 +249,8 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     `followup_750` dropped `1,301.6 -> 1,006.8 ms` tuned (`1,050.2 ms` untuned), and `UD-Q6_K` rose `50.3 -> 52.3 tok/s`
     with `followup_150` `-41.0%` (`554.0 ms`) and `followup_750` `-21.8%` (`1,590.7 ms`). Verified `check_ops` 0
     failures, `qwen4exp_gpu` 6/6, `torsion-server` GPU 3/3, `fmt`, CPU+CUDA `clippy`, and `cargo test --workspace --release`.
+- **2026-12-29:**
+  - Merged PR #16 (`perf/v1-targets`) into `main` (`86d1526`) and triggered `release.yml` dry-run #2 (`52461899501`).
+  - Completed full clean Hyperburn rename on `feat/rename-hyperburn` (binary `hyperburn`, crates `hyperburn-*`, native
+    `hyperburn_native`/`hyperburn_cuda`, C ABI `hyperburn_*`, paths/env/headers with automatic legacy `torsion`
+    fallbacks, workflows + `ci.yml` concurrency/branch dedup, bench scripts, README/CONTRIBUTING/AGENT_MEMORY).
