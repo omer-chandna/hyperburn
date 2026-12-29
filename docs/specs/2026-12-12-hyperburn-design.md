@@ -583,7 +583,7 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
 | M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | logits within llama.cpp's own spread on the 6 prompts (§2); GPU-only expert streaming from pinned RAM |
 | M4 | SSD tier + 2-layer lookahead (built after M5) | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated. Done 2026-12-26: `docs/perf/2026-12-25-hybrid-experts.md` |
 | M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location. Done 2026-12-26: same document |
-| M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8), sampling (ABI 5), release workflow, and performance push on qwen4exp | Built & benchmarked 2026-12-28 (`docs/perf/2026-12-26-m6.md` §6): beats `llama.cpp b13259` by `+52%` decode / `3.6–5.6×` prefill, 6K & 150-tok turns, `qwen35` parity, logit gate, 256K usable & KV quality met; 75 tok/s default thinking-on decode (`57.4`; `76.5` thinking-off), 750-tok follow-up (`1.28–1.30 s`), 256K `fp16` decode delta (`-26.4%` plain; `-0.9%` with `--kv kv8`), and the interactive OpenCode CLI check (server tool-call loop verified) remain open before v1.0 |
+| M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8), sampling (ABI 5), release workflow, and performance push on qwen4exp | Built & benchmarked 2026-12-28 (`docs/perf/2026-12-26-m6.md` §6–§7): beats `llama.cpp b13259` by `+70.3%` decode / `4.8–6.7×` prefill, 6K & 150-tok turns, `qwen35` parity, logit gate, 256K usable & KV quality met; finishing remaining v1.0 performance & feature polish on `perf/m6-finish` |
 
 M6's performance push pulls in work until the bar is met. Candidates, each adopted only if measured faster
 (interleaved A/B, bit-identical where it must be):
@@ -596,8 +596,10 @@ M6's performance push pulls in work until the bar is met. Candidates, each adopt
 - Persistent megakernel decode path; deeper fusion around the grouped expert GEMV.
 - Warp-specialized int8 GEMM (the item qwen-coder-kernel left open) for prefill.
 - Overlapping SSD reads, PCIe copies and CPU expert compute across layers during prefill.
-| M7 | Metal backend (Apple Silicon, unified memory: memory + SSD tiers) | qwen4exp on Metal, parity tests pass |
-| M8 | Optimized CPU-only engine (whole model on CPU) | qwen4exp runs without a GPU on x86 |
+
+**Dropped / deferred milestones (author decision, 2026-12-29):**
+- **M7 (Metal backend, Apple Silicon):** Deferred / out of active roadmap — no Apple Silicon hardware is available to run Metal parity tests and benchmarks.
+- **M8 (Optimized CPU-only engine):** Dropped — Hyperburn targets NVIDIA GPU (+ hybrid CPU expert offload).
 
 ## 9. Left to the builder
 

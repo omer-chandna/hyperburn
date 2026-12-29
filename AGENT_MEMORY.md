@@ -106,8 +106,9 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
-| **M6** | Speculative decoding, prefix cache, compressed + tiered KV, sampling (ABI 5), release workflow, perf push | Done & merged (`docs/perf/2026-12-26-m6.md` §6); follow-up perf pass (`§7`) on `perf/v1-targets` | PR #15 (`main`), `perf/v1-targets` |
-| **M7 / M8** | Metal backend (Apple Silicon) / Optimized CPU-only engine | Not started | — |
+| **M6** | Speculative decoding, prefix cache, compressed + tiered KV, sampling (ABI 5), release workflow, perf push | Merged (`docs/perf/2026-12-26-m6.md` §6–§7); finishing remaining M6 polish & optimizations on `perf/m6-finish` | PR #15, PR #16 (`main`), `perf/m6-finish` |
+| **M7** | Metal backend (Apple Silicon) | Deferred / dropped (no Mac hardware to test) | — |
+| **M8** | Optimized CPU-only engine | Dropped (author decision 2026-12-29) | — |
 
 ### M3 Detailed Progress (`origin/feat/m3-qwen4exp-engine-v2`)
 
