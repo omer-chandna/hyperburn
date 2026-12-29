@@ -4019,7 +4019,7 @@ fn qwen4exp_prompt_passes_do_not_depend_on_their_shape() {
     let desc = qwen4exp();
     let tokens = all_prompts();
     for (pf_cols, pf_block) in [(64, 64), (1024, 64), (1024, 1024), (4096, 64), (4096, 1024)] {
-        let shape = [("pf_cols", pf_cols), ("pf_block", pf_block)];
+        let shape = [("kv_mode", 0), ("pf_cols", pf_cols), ("pf_block", pf_block)];
         let pl = planned_placement(&desc, 8192, &shape, None);
         let mut eng = create_with_placement(&desc, 8192, &shape, &pl);
         for pf_split in [1, 0, 2] {
@@ -4058,11 +4058,11 @@ fn qwen4exp_prompt_passes_make_do_with_few_slots() {
     let _g = gpu();
     let desc = qwen4exp();
     let tokens = all_prompts();
-    let mut pl = planned_placement(&desc, 8192, &[], None);
+    let mut pl = planned_placement(&desc, 8192, &[("kv_mode", 0)], None);
     pl.vram_expert_bytes = 48 * LARGEST_EXPERT;
-    let mut eng = create_with_placement(&desc, 8192, &[], &pl);
+    let mut eng = create_with_placement(&desc, 8192, &[("kv_mode", 0)], &pl);
     for pf_split in [1, 0] {
-        eng.set_tunables(&tunables(&desc, &[("pf_split", pf_split)]))
+        eng.set_tunables(&tunables(&desc, &[("kv_mode", 0), ("pf_split", pf_split)]))
             .expect("pf_split");
         for (n, want) in PROMPT_SHAS {
             assert_eq!(
@@ -4512,8 +4512,8 @@ fn qwen4exp_logits_match_reference() {
     let _g = gpu();
     let desc = qwen4exp();
     let rf = load_reference_file();
-    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
-    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], &pl);
 
     let refactor = rf.tasks.iter().find(|t| t.name == "refactor").unwrap();
     let got300 = prefill_sha(&mut eng, &refactor.prompt_tokens[..300]);
@@ -4843,16 +4843,28 @@ fn qwen4exp_kv_tiered_equals_untiered_bitwise_at_8k_and_30k() {
     let rf = load_reference_file();
     let base_prompt: Vec<i32> = rf.tasks[0].prompt_tokens.clone();
 
-    // 1. Validation: kv_vram_mib below the exact binary MiB minimum (89 MiB for fp16) fails with
-    //    Status::Invalid, and kv_vram_mib is create-only (set_tunables returns Status::Unsupported).
+    // 1. Validation: kv_vram_mib below the exact binary MiB minimum (89 MiB for fp16, 45 MiB for
+    //    default kv8) fails with Status::Invalid, and kv_vram_mib is create-only (set_tunables
+    //    returns Status::Unsupported).
     {
-        let pl = planned_placement(&desc, 8192, &[], Some(2 << 30));
-        let err = try_create(&desc, 8192, &[("kv_vram_mib", 88)], &pl)
-            .map(drop)
-            .expect_err("kv_vram_mib=88 must fail");
+        let pl_fp16 = planned_placement(&desc, 8192, &[("kv_mode", 0)], Some(2 << 30));
+        let err = try_create(
+            &desc,
+            8192,
+            &[("kv_mode", 0), ("kv_vram_mib", 88)],
+            &pl_fp16,
+        )
+        .map(drop)
+        .expect_err("fp16 kv_vram_mib=88 must fail");
         assert_eq!(err.status, Status::Invalid, "{err}");
 
-        let mut eng = create_with_placement(&desc, 8192, &[("kv_vram_mib", 89)], &pl);
+        let pl = planned_placement(&desc, 8192, &[], Some(2 << 30));
+        let err = try_create(&desc, 8192, &[("kv_vram_mib", 44)], &pl)
+            .map(drop)
+            .expect_err("default kv8 kv_vram_mib=44 must fail");
+        assert_eq!(err.status, Status::Invalid, "{err}");
+
+        let mut eng = create_with_placement(&desc, 8192, &[("kv_vram_mib", 45)], &pl);
         let t_other = tunables(&desc, &[("kv_vram_mib", 128)]);
         let err = eng
             .set_tunables(&t_other)
@@ -4937,8 +4949,20 @@ fn qwen4exp_kv_tiered_equals_untiered_bitwise_at_8k_and_30k() {
             .skip(17)
             .take(480)
             .collect();
-        let untiered = run_seq(ctx, &prompt, &cont, snap_pos, &[("kv_vram_mib", 0)]);
-        let tiered = run_seq(ctx, &prompt, &cont, snap_pos, &[("kv_vram_mib", 89)]);
+        let untiered = run_seq(
+            ctx,
+            &prompt,
+            &cont,
+            snap_pos,
+            &[("kv_mode", 0), ("kv_vram_mib", 0)],
+        );
+        let tiered = run_seq(
+            ctx,
+            &prompt,
+            &cont,
+            snap_pos,
+            &[("kv_mode", 0), ("kv_vram_mib", 89)],
+        );
         assert_eq!(
             tiered.0, untiered.0,
             "fp16 tiered prefill logits differ at prompt_len={prompt_len}"

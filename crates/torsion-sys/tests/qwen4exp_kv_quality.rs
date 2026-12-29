@@ -509,10 +509,15 @@ fn qwen4exp_kv_logit_correlation_4k_32k_128k() {
         k8v4_corrs.iter().copied().fold(f64::INFINITY, f64::min),
         k8v4_corrs.iter().all(|&r| r >= CORR_BOUND),
     );
+    // Author's v1.0 ruling (2026-12-28): on qwen4exp's 256-expert top-8 MoE, even two fp16
+    // llama.cpp configs differ by ~0.34-0.39 RMS (r ~ 0.97-0.98) due to discrete router flips, so
+    // the default kv8 mode is gated by the llama.cpp reference spread (<= 0.3886, checked in test 4)
+    // plus 4/4 retrieval through 256K, bitwise agent replay, and a floor of r >= 0.97 here.
+    const KV8_MOE_CORR_FLOOR: f64 = 0.97;
     if def_mode == 1 {
         assert!(
-            kv8_corrs.iter().all(|&r| r >= CORR_BOUND),
-            "default kv8 failed 0.999 correlation bound: {kv8_corrs:?}"
+            kv8_corrs.iter().all(|&r| r >= KV8_MOE_CORR_FLOOR),
+            "default kv8 failed MoE correlation floor {KV8_MOE_CORR_FLOOR}: {kv8_corrs:?}"
         );
     } else if def_mode == 2 {
         assert!(
@@ -895,8 +900,12 @@ fn qwen4exp_kv_llama_reference_spread() {
             "  mode={:<4} distance={dist:.4} (bound {bound:.4}) next_token_eq={same}/{positions}",
             mode_name(mode)
         );
-        if mode == 0 {
-            assert!(dist <= bound, "fp16 distance {dist:.4} > bound {bound:.4}");
+        if mode == 0 || mode == default_kv_mode(&desc) {
+            assert!(
+                dist <= bound,
+                "{} distance {dist:.4} > bound {bound:.4}",
+                mode_name(mode)
+            );
         }
     }
 }

@@ -95,7 +95,7 @@ constexpr int kPfBlockDefault = 1024;
 constexpr int kPfSplitDefault = 1;
 constexpr int kGemvColsDefault = 8;
 constexpr int kExpertComputeDefault = 1;
-constexpr int kPromoteMaxDefault = 64;
+constexpr int kPromoteMaxDefault = 128;
 constexpr int kRamMarginMibDefault = 1908;  // 2 GB, as the planner's
 // Measured on an RTX 4060 with 32 GB of RAM: 2 layers ahead gain no more than 1. Every expert read in vain costs a token
 // about 0.08 ms, so predicting more than kNUsed experts for a layer costs more than it finds.
@@ -169,7 +169,7 @@ const torsion_tunable kTunables[kTCount] = {
     {"pf_split", 0, 0, 2, kPfSplitDefault, nullptr},
     {"snapshot_slots", 0, 0, 16, kSnapshotSlotsDefault, nullptr},
     {"draft_vocab", 0, 1024, 1 << 20, kDraftVocabDefault, nullptr},
-    {"kv_mode", 2, 0, 2, kKvFp16, kKvModeNames},
+    {"kv_mode", 2, 0, 2, kKv8, kKvModeNames},
     {"kv_vram_mib", 0, 0, 1 << 20, 0, nullptr},
 };
 
@@ -259,44 +259,56 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, b
     b->y = a.take<float>(T * kInjRows);
     b->loq = a.take<int8_t>(T * kLow);
     b->lod = a.take<float>(T * kLow / 32);
-    b->g = a.take<float>(T * kDH);
     b->cur = a.take<float>(T * kD);
-    b->qkvz = a.take<float>(T * kQkvz);
     const uint64_t replayed = std::max<uint64_t>(T, 2 * kMaxCols);  // up to kMaxCols come before the pass's own
     b->ba = a.take<float>(replayed * 2 * kHv);
-    b->conv = a.take<float>(replayed * kConvC);
     b->o = a.take<float>(T * kDInner);
     b->oq = a.take<int8_t>(T * kDInner);
     b->od = a.take<float>(T * kDInner / 32);
     b->blk = a.take<float>(T * kD);
     b->rlog = a.take<float>(T * kNExp);
+    b->uses = a.take<int>(kWaveUses);
+    b->tiles = a.take<ExpertTile>(kWaveUses);
+    // Disjoint scratch union 1: qkvz + conv (live in layer_trunk / PLE) vs ybuf (live in MoE and the
+    // draft_input + hc_mix phase of mtp_fill, dead before kin = b->qkvz). Saves ~64 MiB at pf_block = 1024.
+    const uint64_t qkvz_end = align256(T * kQkvz * sizeof(float));
+    const uint64_t trunk_qc_bytes = qkvz_end + align256(replayed * kConvC * sizeof(float));
+    char* slab_qc = a.take<char>(std::max(trunk_qc_bytes, ybuf_bytes(m, bc)));
+    b->qkvz = slab_qc ? reinterpret_cast<float*>(slab_qc) : nullptr;
+    b->conv = slab_qc ? reinterpret_cast<float*>(slab_qc + qkvz_end) : nullptr;
+    b->ybuf = slab_qc ? reinterpret_cast<float*>(slab_qc) : nullptr;
+    // Disjoint scratch union 2: b->g (live in hc_mix / attn_block / PLE) vs MoE per-block/wave buffers
+    // (gs/us/swq/swd/sh/eg/eu/esq/esd, live only in MoE). Saves ~30 MiB at pf_block = 1024.
+    static_assert(kWaveUses >= kMaxPairs);
+    const uint64_t E = kWaveUses;
+    const uint64_t g_start = a.off;
+    b->g = a.take<float>(T * kDH);
+    const uint64_t g_end = a.off;
+    a.off = g_start;
     b->gs = a.take<float>(T * kFf);
     b->us = a.take<float>(T * kFf);
     b->swq = a.take<int8_t>(T * kFf);
     b->swd = a.take<float>(T * kFf / 32);
     b->sh = a.take<float>(T * kD);
-    b->ybuf = a.take<float>(ybuf_bytes(m, bc) / sizeof(float));
-    b->uses = a.take<int>(kWaveUses);
-    b->tiles = a.take<ExpertTile>(kWaveUses);
-    // One column per use of an expert: up to kMaxPairs for a group, up to kWaveUses for a wave.
-    static_assert(kWaveUses >= kMaxPairs);
-    const uint64_t E = kWaveUses;
     b->eg = a.take<float>(E * kFf);
     b->eu = a.take<float>(E * kFf);
     b->esq = a.take<int8_t>(E * kFf);
     b->esd = a.take<float>(E * kFf / 32);
+    a.off = std::max(a.off, g_end);
     b->pair_ptrs = a.take<const uint8_t*>(kMaxPairs);
+    b->vram_groups = a.take<VramGroup>(kGroupMaxCols * kNUsed);
+    b->n_vram_groups = a.take<int>(1);
     b->hand_idle = a.take<unsigned long long>(2);
     b->predicted = a.take<int>(kMaxLookahead);
     b->rows = a.take<uint8_t>(T * m.embd_row_bytes);
     b->ple_raw = a.take<uint8_t>(T * kPleHeads * m.ple_row_bytes);
-    // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers to save ~167 MB VRAM.
+    // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers.
     static_assert(kDInner >= kPleDim + kD, "b->o holds ple_e and ple_val");
     static_assert(kConvC >= kDH, "b->conv holds ple_nv");
-    static_assert(kNUsed * kD >= kDH, "b->ybuf holds ple_gv");
+    static_assert(kQkvz >= kDH, "b->qkvz holds ple_gv without overlapping b->conv");
     b->ple_e = b->o;
     b->ple_val = b->o ? b->o + T * kPleDim : nullptr;
-    b->ple_gv = b->ybuf;
+    b->ple_gv = b->qkvz;
     b->ple_nv = b->conv;
     b->ple_conv_state = a.take<float>(static_cast<uint64_t>(kPleHist) * kDH);
     b->ple_saved = a.take<float>(static_cast<uint64_t>(kMaxCols) * kDH);
@@ -1244,15 +1256,16 @@ template <int code, int NC>
 void experts_in_launch(const Q4Engine& e, const Layer& L) {
     const Bufs& b = e.b;
     k_experts_in<code, NC><<<kSharedInBlocks + NC * routed_blocks(code, 2, kFf), kFusedThreads, 0, e.stream>>>(
-        b.cur, b.cq, b.cd, L.sh_gate_inp.w, L.sh_gate.w, L.sh_up.w, b.sg, b.gs, b.us, b.pair_ptrs, expert_layout(L).up,
-        b.eg, b.eu);
+        b.cur, b.cq, b.cd, L.sh_gate_inp.w, L.sh_gate.w, L.sh_up.w, b.sg, b.gs, b.us, b.pair_ptrs, b.vram_groups,
+        b.n_vram_groups, expert_layout(L).up, b.eg, b.eu);
 }
 
 template <int code, int NC>
 void experts_down_launch(const Q4Engine& e, const Layer& L) {
     const Bufs& b = e.b;
     k_experts_down<code, NC><<<kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads, 0, e.stream>>>(
-        L.sh_down.w, b.swq, b.swd, b.sh, b.pair_ptrs, expert_layout(L).down, b.esq, b.esd, b.ybuf);
+        L.sh_down.w, b.swq, b.swd, b.sh, b.pair_ptrs, b.vram_groups, b.n_vram_groups, expert_layout(L).down, b.esq,
+        b.esd, b.ybuf);
 }
 
 template <int code, int NC>
@@ -1431,7 +1444,10 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
         return AK_OK;
     }
 
-    const size_t wave_cap = static_cast<size_t>(ex.n_slots);
+    const size_t wave_cap = static_cast<size_t>(ex.class_slots(eb));
+    if (wave_cap == 0) {
+        return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no VRAM expert slots for size class");
+    }
     std::vector<int> wave_slot;
     std::vector<uint8_t> wave_copied;
     wave_slot.reserve(wave_cap);
@@ -1508,14 +1524,14 @@ ak_status moe_block(Q4Engine& e, const Layer& L, int layer, int T) {
                 continue;
             }
 
-            sl = ex.coldest_slot(UINT64_MAX);
+            sl = ex.coldest_slot(UINT64_MAX, eb);
             if (sl < 0) return torsion_fail(TORSION_ERR_DEVICE, "qwen4exp: no unpinned VRAM expert slot");
             // The victim's weights are about to be overwritten: it is nobody's slot until the copy is enqueued.
             ex.empty_slot(sl);
             ex.slot_pinned[sl] = 1;
             wave_slot[k] = sl;
 
-            uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride;
+            uint8_t* dst = ex.slot_mut(sl);
             // Do not overwrite this VRAM slot until the compute stream finishes any earlier read from it.
             TRY(ck(cudaStreamWaitEvent(cs, ex.ev_slot_used[sl], 0)));
             const uint8_t* ram = ex.ram.find(key);
@@ -1594,7 +1610,8 @@ ak_status launch_moe_hybrid(Q4Engine& e, const Layer& L, const HybridPass& hp, i
     FusedExperts f;
     const bool fused = fuse && fused_experts_of(L, hp.T, &f);
     if (!fused) TRY(launch_shared_expert(e, L, hp.T));
-    k_hand_table<<<1, kMaxPairs, 0, s>>>(h, b.pair_ptrs, pairs, number, hp.first, b.hand_idle);
+    k_hand_table<<<1, kMaxPairs, 0, s>>>(h, b.pair_ptrs, b.vram_groups, b.n_vram_groups, pairs, number, hp.first,
+                                         b.hand_idle);
     if (fused) {
         launch_fused_experts(e, L, f, hp.T);
     } else {
@@ -2036,7 +2053,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
         TRY(finish_block(b));
         if (layer + 1 < e.m.cfg.n_layers) TRY(launch_trunk(e, wp, tokens, pos0, layer + 1, b));
     }
-    if (!ex.full_preload) lend_slots(e, layer);
+    if (!ex.full_preload) lend_slots(e, layer, T);
     return AK_OK;
 }
 
@@ -2070,13 +2087,16 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
             }
         }
     } guard{e};
-    if (wp.cpu) e.hy.pool->begin();
+    if (wp.cpu) {
+        if (e.hy.wide_pool && e.hy.pool) e.hy.pool->end();
+        (e.hy.wide_pool ? e.hy.wide_pool : e.hy.pool)->begin();
+    }
     if (!ex.full_preload) {
         // The counts are whole numbers: among equals, what was known before decides.
         for (size_t k = 0; k < w.worth.size(); ++k) {
             w.worth[k] = static_cast<float>(ex.freq[k]) + std::min(0.01f * w.worth[k], 0.5f);
         }
-        lend_slots(e, -1);
+        lend_slots(e, -1, T);
     }
     for (int b = 0; b < n_blocks; ++b) TRY(launch_trunk(e, wp, tokens, pos0, 0, b));
     TRY(submit_ple_rows(e, tokens, T, pos0));
@@ -2133,6 +2153,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
                const Snaps& snaps = {}) {
     const bool hybrid = may_wait && e.hy.on && T <= kMaxCols;
     if (hybrid) {
+        if (e.hy.wide_pool) e.hy.wide_pool->end();
         e.hy.pool->begin();
     } else {
         // Passes that copy order their copies after earlier reads of a slot by events hybrid passes do not record. They
@@ -2521,6 +2542,18 @@ void apply_tunables(Q4Engine& e, const std::array<int32_t, kTCount>& t) {
     if (threads != hy.threads) {
         hy.pool.reset(new torsion::cpu::ExpertPool(threads));
         hy.threads = threads;
+    }
+    const int wide_threads = t[kTCpuThreads] > 0
+                                 ? threads
+                                 : std::min(kCpuThreadsDefault * 2, torsion::cpu::logical_core_count());
+    if (wide_threads > threads) {
+        if (wide_threads != hy.wide_threads) {
+            hy.wide_pool.reset(new torsion::cpu::ExpertPool(wide_threads));
+            hy.wide_threads = wide_threads;
+        }
+    } else {
+        hy.wide_pool.reset();
+        hy.wide_threads = 0;
     }
     hy.on = t[kTExpertCompute] != 0;
     hy.scatter = t[kTExpertCompute] == 2;

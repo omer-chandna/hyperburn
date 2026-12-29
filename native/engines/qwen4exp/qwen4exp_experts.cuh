@@ -91,12 +91,16 @@ struct ExpertManager {
     uint64_t pinned_bytes = 0;
     uint64_t ordinary_bytes = 0;
 
-    // VRAM expert pool: either full-preload (all experts packed tightly) or dynamic LFU slot cache.
+    // VRAM expert pool: either full-preload (all experts packed tightly) or dynamic LFU slot cache
+    // partitioned into per-layer-size classes so smaller experts do not waste VRAM padding.
     uint8_t* vram_blob = nullptr;
     uint64_t vram_bytes = 0;
     bool full_preload = false;
-    uint64_t slot_stride = 0;  // slot_bytes in dynamic mode
+    uint64_t slot_stride = 0;  // largest trunk slot size (bytes) in dynamic mode
     int n_slots = 0;
+    std::vector<uint64_t> slot_off;           // [n_slots], byte offset in vram_blob
+    std::vector<uint64_t> slot_cap;           // [n_slots], slot capacity in bytes (aligned)
+    std::vector<uint64_t> size_classes;       // sorted ascending distinct capacities in the pool
     std::vector<const uint8_t*> preload_ptr;  // [n_layers * kNExp] when full_preload
     std::vector<int> slot_of;                 // [n_layers * kNExp]: current slot index or -1
     std::vector<int> owner_layer;             // [n_slots]
@@ -139,9 +143,27 @@ struct ExpertManager {
     int stall_next = 0;
 
     static size_t key(int layer, int x) { return static_cast<size_t>(layer) * kNExp + x; }
+    // Smallest slot capacity in the pool that fits `bytes`, or 0 if uncacheable.
+    uint64_t slot_class(uint64_t bytes) const {
+        for (const uint64_t cap : size_classes) {
+            if (cap >= bytes) return cap;
+        }
+        return 0;
+    }
+    // Number of VRAM slots in the size class that fits `bytes`.
+    int class_slots(uint64_t bytes) const {
+        const uint64_t want = slot_class(bytes);
+        if (want == 0) return 0;
+        int n = 0;
+        for (const uint64_t cap : slot_cap) {
+            if (cap == want) ++n;
+        }
+        return n;
+    }
     // Whether experts of that many bytes can be in VRAM.
     bool cacheable(uint64_t bytes) const { return full_preload || bytes <= slot_stride; }
-    const uint8_t* slot_ptr(int sl) const { return vram_blob + static_cast<uint64_t>(sl) * slot_stride; }
+    uint8_t* slot_mut(int sl) const { return vram_blob + slot_off[sl]; }
+    const uint8_t* slot_ptr(int sl) const { return vram_blob + slot_off[sl]; }
 
     // Counts one lookup of an expert, one for each pass that uses it; every `age` lookups all counts are halved (0 = never).
     void touch(size_t k, int age) {
@@ -154,17 +176,23 @@ struct ExpertManager {
         ++uses[k];
     }
 
-    // The slot to overwrite next: an empty one, else the one whose expert has the lowest count, the least recently used
-    // among equals. Never a pinned slot, one with a copy in flight, or one used at tick `protect` or later. -1: none.
-    int coldest_slot(uint64_t protect) const {
+    // The slot to overwrite next for an expert of `bytes`: an empty one in its size class, else the one whose expert
+    // has the lowest count, the least recently used among equals. Never a pinned slot, one with a copy in flight, or
+    // one used at tick `protect` or later. When `ram_backed_only` is true, non-empty victims whose expert is not in
+    // RAM (VRAM-only) are skipped so promoting a RAM expert never creates a future SSD miss. -1: none.
+    int coldest_slot(uint64_t protect, uint64_t bytes, bool ram_backed_only = false) const {
+        const uint64_t want = slot_class(bytes);
+        if (want == 0) return -1;
         int best = -1;
         uint32_t best_f = UINT32_MAX;
         uint64_t best_t = UINT64_MAX;
         for (int sl = 0; sl < n_slots; ++sl) {
-            if (slot_pinned[sl] || slot_copying[sl]) continue;
+            if (slot_cap[sl] != want || slot_pinned[sl] || slot_copying[sl]) continue;
             if (owner_layer[sl] < 0) return sl;
             if (slot_last[sl] >= protect) continue;
-            const uint32_t f = freq[key(owner_layer[sl], owner_exp[sl])];
+            const size_t ok = key(owner_layer[sl], owner_exp[sl]);
+            if (ram_backed_only && ram.find(ok) == nullptr) continue;
+            const uint32_t f = freq[ok];
             if (f < best_f || (f == best_f && slot_last[sl] < best_t)) {
                 best_f = f;
                 best_t = slot_last[sl];
@@ -352,27 +380,33 @@ void stage_ram(ExpertManager& ex, size_t key, uint64_t bytes, int fi) {
     std::memcpy(ex.h_fstage[fi], ex.ram.find(key), bytes);
 }
 
-// Fills the first slots of an empty cache with the experts whose tier is VRAM, as far as they fit. If it fails, the
-// slots filled so far hold what they say: their copies have ended.
+// Fills the first empty slots of each size class with the experts whose tier is VRAM, as far as they fit. If it fails,
+// the slots filled so far hold what they say: their copies have ended.
 ak_status preload_slots(ExpertManager& ex, const Model& m, const torsion_host_io& io, cudaStream_t copy_stream) {
-    int next_slot = 0;
+    std::vector<int> filled;
     auto fill = [&]() -> ak_status {
-        for (int l = 0; l < m.expert_layers() && next_slot < ex.n_slots; ++l) {
+        for (int l = 0; l < m.expert_layers(); ++l) {
             const Layer& L = m.layers[l];
             const uint64_t eb = layer_expert_bytes(L);
             if (!ex.cacheable(eb)) continue;
-            for (int x = 0; x < kNExp && next_slot < ex.n_slots; ++x) {
+            const uint64_t want = ex.slot_class(eb);
+            if (want == 0) continue;
+            int sl = 0;
+            for (int x = 0; x < kNExp; ++x) {
                 if (ex.home_tier[ExpertManager::key(l, x)] != TORSION_TIER_VRAM) continue;
+                while (sl < ex.n_slots && (ex.slot_cap[sl] != want || ex.owner_layer[sl] >= 0)) ++sl;
+                if (sl >= ex.n_slots) break;
                 const int fi = ex.fstage_next;
                 ex.fstage_next = (ex.fstage_next + 1) % kFileStage;
                 TRY(ck(cudaEventSynchronize(ex.ev_fstage_done[fi])));
                 TRY(read_expert(io, L, x, ex.h_fstage[fi]));
-                uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(next_slot) * ex.slot_stride;
+                uint8_t* dst = ex.slot_mut(sl);
                 TRY(ck(cudaMemcpyAsync(dst, ex.h_fstage[fi], eb, cudaMemcpyHostToDevice, copy_stream)));
                 TRY(ck(cudaEventRecord(ex.ev_fstage_done[fi], copy_stream)));
-                ex.fill_slot(next_slot, l, x);
+                ex.fill_slot(sl, l, x);
                 ex.freq[ExpertManager::key(l, x)] = 1;
-                ++next_slot;
+                filled.push_back(sl);
+                ++sl;
             }
         }
         return AK_OK;
@@ -380,7 +414,7 @@ ak_status preload_slots(ExpertManager& ex, const Model& m, const torsion_host_io
     const ak_status st = fill();
     const cudaError_t copied = cudaStreamSynchronize(copy_stream);
     if (copied != cudaSuccess) {
-        for (int sl = 0; sl < next_slot; ++sl) ex.empty_slot(sl);
+        for (const int sl : filled) ex.empty_slot(sl);
     }
     return st != AK_OK ? st : ck(copied);
 }
@@ -471,20 +505,113 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const torsion_host_io&
                                 pl->vram_expert_bytes / kMiB, kNUsed, (kNUsed * slot) / kMiB);
         }
         const uint64_t budget = std::min<uint64_t>(pl->vram_expert_bytes, usable_vram);
-        const uint64_t slots = budget / slot;
-        if (slots < kNUsed) {
+        const uint64_t uniform_slots = budget / slot;
+        if (uniform_slots < kNUsed) {
             return torsion_fail(TORSION_ERR_OOM,
                                 "qwen4exp: expert cache needs at least %.1f MiB (%d experts), only %.1f MiB of %.0f MiB "
                                 "VRAM remain after dense weights and caches",
                                 (kNUsed * slot) / kMiB, kNUsed, usable_vram / kMiB, total_b / kMiB);
         }
-        ex.n_slots = static_cast<int>(std::min<uint64_t>(slots, total_ex));
         ex.slot_stride = slot;
-        ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * ex.slot_stride;
+        ex.slot_off.clear();
+        ex.slot_cap.clear();
+        ex.size_classes.clear();
+        // Partition VRAM into per-layer-size classes when mixed quant sizes exist and every class gets at least
+        // kNUsed slots, merging classes within 5% of each other (e.g. IQ4_XS 1.750 MiB + Q4_K 1.812 MiB on UD-Q4_K_M)
+        // to avoid over-fragmenting wide-pass loan pools while eliminating ~14% padding waste.
+        std::vector<std::pair<uint64_t, uint64_t>> classes;  // (aligned cap, trunk layer count)
+        for (int l = 0; l < m.cfg.n_layers; ++l) {
+            const uint64_t cap = align256(layer_expert_bytes(m.layers[l]));
+            auto it = std::find_if(classes.begin(), classes.end(), [&](const auto& p) { return p.first == cap; });
+            if (it == classes.end()) {
+                classes.emplace_back(cap, 1);
+            } else {
+                ++it->second;
+            }
+        }
+        std::sort(classes.begin(), classes.end());
+        // Merge adjacent classes whose larger capacity is within 5% of the smaller.
+        std::vector<std::pair<uint64_t, uint64_t>> merged;
+        for (const auto& [cap, cnt] : classes) {
+            if (!merged.empty() && cap * 20 <= merged.back().first * 21) {
+                merged.back().first = cap;
+                merged.back().second += cnt;
+            } else {
+                merged.emplace_back(cap, cnt);
+            }
+        }
+        classes = std::move(merged);
+        uint64_t one_per_layer = 0;
+        for (const auto& [cap, cnt] : classes) one_per_layer += cap * cnt;
+        const uint64_t per_layer = one_per_layer > 0 ? budget / one_per_layer : 0;
+        bool use_classes = classes.size() > 1 && per_layer >= kNUsed;
+        if (use_classes) {
+            uint64_t min_bytes = 0;
+            for (const auto& [cap, cnt] : classes) min_bytes += cap * std::max<uint64_t>(kNUsed, per_layer * cnt);
+            use_classes = min_bytes <= budget;
+        }
+        if (use_classes) {
+            size_t draft_class = classes.size();
+            if (m.cfg.draft_layer) {
+                const uint64_t draft_eb = layer_expert_bytes(m.layers[m.cfg.n_layers]);
+                if (draft_eb <= slot) {
+                    for (size_t i = 0; i < classes.size(); ++i) {
+                        if (classes[i].first >= draft_eb) {
+                            draft_class = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            std::vector<uint64_t> counts(classes.size(), 0);
+            uint64_t used_b = 0;
+            for (size_t i = 0; i < classes.size(); ++i) {
+                const uint64_t max_c = classes[i].second * kNExp + (i == draft_class ? kNExp : 0);
+                counts[i] = std::min(max_c, std::max<uint64_t>(kNUsed, per_layer * classes[i].second));
+                used_b += counts[i] * classes[i].first;
+            }
+            // Spend leftover bytes on extra slots across classes in descending size order.
+            bool added = true;
+            while (added) {
+                added = false;
+                for (size_t i = classes.size(); i-- > 0;) {
+                    const uint64_t max_c = classes[i].second * kNExp + (i == draft_class ? kNExp : 0);
+                    if (counts[i] < max_c && used_b + classes[i].first <= budget) {
+                        ++counts[i];
+                        used_b += classes[i].first;
+                        added = true;
+                    }
+                }
+            }
+            uint64_t off = 0;
+            for (size_t i = 0; i < classes.size(); ++i) {
+                ex.size_classes.push_back(classes[i].first);
+                for (uint64_t k = 0; k < counts[i]; ++k) {
+                    ex.slot_off.push_back(off);
+                    ex.slot_cap.push_back(classes[i].first);
+                    off += classes[i].first;
+                }
+            }
+            ex.n_slots = static_cast<int>(ex.slot_off.size());
+            ex.vram_bytes = off;
+        } else {
+            ex.n_slots = static_cast<int>(std::min<uint64_t>(uniform_slots, total_ex));
+            const uint64_t cap = align256(slot);
+            ex.size_classes.push_back(cap);
+            ex.slot_off.resize(static_cast<size_t>(ex.n_slots));
+            ex.slot_cap.assign(static_cast<size_t>(ex.n_slots), cap);
+            for (int sl = 0; sl < ex.n_slots; ++sl) ex.slot_off[sl] = static_cast<uint64_t>(sl) * cap;
+            ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * cap;
+        }
     } else {
         ex.n_slots = kExpGroup;
         ex.slot_stride = slot;
-        ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * ex.slot_stride;
+        const uint64_t cap = align256(slot);
+        ex.size_classes = {cap};
+        ex.slot_off.resize(static_cast<size_t>(ex.n_slots));
+        ex.slot_cap.assign(static_cast<size_t>(ex.n_slots), cap);
+        for (int sl = 0; sl < ex.n_slots; ++sl) ex.slot_off[sl] = static_cast<uint64_t>(sl) * cap;
+        ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * cap;
         if (ex.vram_bytes > usable_vram) {
             return torsion_fail(TORSION_ERR_OOM,
                                 "qwen4exp: fallback expert staging needs %.1f MiB, only %.1f MiB VRAM remain",

@@ -25,7 +25,7 @@
 namespace {
 
 constexpr int kProfileKinds = 3;
-constexpr int kLfuAgeDefault = 1024;    // lookups between LFU counter halvings (0 = no aging)
+constexpr int kLfuAgeDefault = 4096;    // lookups between LFU counter halvings (0 = no aging)
 constexpr std::chrono::seconds kHostWait{5};            // for the GPU, before the call fails
 constexpr std::chrono::seconds kReadLimit{10};          // for any queued read to end, before the call fails
 // How long the caller's thread may sit in the driver before the stand-in serves for it (a normal launch takes ~0.1 ms,
@@ -62,6 +62,8 @@ struct Bufs {
     int8_t *swq, *esq;
     float *swd, *esd;
     const uint8_t** pair_ptrs;  // the current group's weights by pair [kMaxPairs]
+    VramGroup* vram_groups;     // deduplicated VRAM experts for T <= kFusedMaxCols [kGroupMaxCols * kNUsed]
+    int* n_vram_groups;         // device scalar count of vram_groups
     unsigned long long* hand_idle;  // ns spent in the hybrid pass's waits A and B [2]
     int* predicted;  // k_predict's blocks that are done [kMaxLookahead]
     // embedding rows, PLE, QSA indexer scratch, output
@@ -154,7 +156,9 @@ struct Wide {
 struct Hybrid {
     Handoff* h = nullptr;  // pinned
     std::unique_ptr<torsion::cpu::ExpertPool> pool;
+    std::unique_ptr<torsion::cpu::ExpertPool> wide_pool;  // SMT pool for wide passes when cpu_threads == 0
     int threads = 0;        // asked of the pool
+    int wide_threads = 0;   // asked of wide_pool (0 = use pool)
     bool on = false;        // expert_compute 1 or 2; needs h and pool
     std::vector<torsion::cpu::ExpertJob> jobs;
     bool scatter = false;   // expert_compute 2
@@ -333,7 +337,7 @@ struct Q4Engine {
     int pf_cols = 0;
     int pf_split = 0;
     int gemv_nc = 0;
-    int kv_mode = kKvFp16;
+    int kv_mode = kKv8;
     int kv_vram_mib = 0;
     bool kv_tiered = false;
     int kv_n_slots = 0;

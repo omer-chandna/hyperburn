@@ -558,6 +558,10 @@ int physical_core_count() {
     return static_cast<int>(cores > 0 ? cores : std::max(1u, std::thread::hardware_concurrency()));
 }
 
+int logical_core_count() {
+    return std::max(physical_core_count(), static_cast<int>(std::thread::hardware_concurrency()));
+}
+
 ExpertPool::ExpertPool(int threads) : impl_(new Impl(threads)) {}
 ExpertPool::~ExpertPool() = default;
 void ExpertPool::begin() { impl_->begin(); }

@@ -1250,15 +1250,41 @@ static void check_fused_experts_nc(const char* name, std::mt19937& rng) {
     const size_t up_at = (akd::qt_bytes(code, kD) * kFf + 255) / 256 * 256, down_at = 2 * up_at;
     std::vector<const uint8_t*> ptrs(pairs);
     for (int k = 0; k < pairs; ++k) {
+        if (k % 3 == 1) continue;
+        // Share expert pointers across columns when NC >= 2 to exercise 2-, 3-, and 4-column VRAM deduplication.
+        if (NC >= 2 && k >= kNUsed && (k % 2 == 0) && ptrs[k % kNUsed]) {
+            ptrs[k] = ptrs[k % kNUsed];
+            continue;
+        }
         std::vector<uint8_t> w(down_at + akd::qt_bytes(code, kFf) * kD);
         const std::vector<uint8_t> g = random_quant(code, kFf, kD, rng), u = random_quant(code, kFf, kD, rng);
         const std::vector<uint8_t> d = random_quant(code, kD, kFf, rng);
         std::copy(g.begin(), g.end(), w.begin());
         std::copy(u.begin(), u.end(), w.begin() + up_at);
         std::copy(d.begin(), d.end(), w.begin() + down_at);
-        if (k % 3 != 1) ptrs[k] = m.to(w);
+        ptrs[k] = m.to(w);
     }
+    std::vector<VramGroup> hgroups;
+    for (int p = 0; p < pairs; ++p) {
+        if (!ptrs[p]) continue;
+        int found = -1;
+        for (int u = 0; u < static_cast<int>(hgroups.size()); ++u) {
+            if (hgroups[u].ptr == ptrs[p] && hgroups[u].n < kGroupMaxCols) {
+                found = u;
+                break;
+            }
+        }
+        if (found >= 0) {
+            hgroups[found].pairs[hgroups[found].n++] = static_cast<uint8_t>(p);
+        } else {
+            hgroups.push_back({ptrs[p], 1, {static_cast<uint8_t>(p), 0, 0, 0}});
+        }
+    }
+    const int ng = static_cast<int>(hgroups.size());
+    if (hgroups.empty()) hgroups.push_back({});
     const uint8_t** dptrs = m.to(ptrs);
+    const VramGroup* dgroups = m.to(hgroups);
+    const int* dng = m.to(std::vector<int>{ng});
     struct Out {
         float *sg, *gs, *us, *swd, *sh, *eg, *eu, *esd, *y;
         int8_t *swq, *esq;
@@ -1289,11 +1315,11 @@ static void check_fused_experts_nc(const char* name, std::mt19937& rng) {
         dptrs, down_at, 0, 1, a.esq, a.esd, a.y, nullptr, kD, kFf);
 
     k_experts_in<code, NC><<<kSharedInBlocks + NC * routed_blocks(code, 2, kFf), kFusedThreads>>>(
-        cur, cq, cd, W_inp, W_gate, W_up, b.sg, b.gs, b.us, dptrs, up_at, b.eg, b.eu);
+        cur, cq, cd, W_inp, W_gate, W_up, b.sg, b.gs, b.us, dptrs, dgroups, dng, up_at, b.eg, b.eu);
     k_experts_act<<<dim3(kFf / 256, pairs + NC), 256>>>(b.gs, b.us, b.swq, b.swd, dptrs, b.eg, b.eu, b.esq, b.esd,
                                                         pairs);
     k_experts_down<code, NC><<<kSharedDownBlocks + NC * routed_blocks(code, 1, kD), kFusedThreads>>>(
-        W_down, b.swq, b.swd, b.sh, dptrs, down_at, b.esq, b.esd, b.y);
+        W_down, b.swq, b.swd, b.sh, dptrs, dgroups, dng, down_at, b.esq, b.esd, b.y);
     CK(cudaGetLastError());
     const std::string what = std::string("fused experts ") + name + " T " + std::to_string(NC);
     expect_same(what + " shared gate logit", b.sg, a.sg, NC);
@@ -2118,7 +2144,10 @@ static void check_draft_input(const std::string& type, std::mt19937& rng) {
     // The two norms differ in their last bits, so a value may round the other way: it is at most half a step off.
     std::vector<float> step(d.size()), off(q.size()), zero(q.size());
     for (size_t i = 0; i < q.size(); ++i) step[i / 32] = std::fmax(step[i / 32], std::fabs(want[i]) / 127.f);
-    for (size_t i = 0; i < q.size(); ++i) off[i] = static_cast<float>(q[i]) - want[i] / step[i / 32];
+    for (size_t i = 0; i < q.size(); ++i) {
+        const float s = step[i / 32];
+        off[i] = static_cast<float>(q[i]) - (s > 0.f ? want[i] / s : 0.f);
+    }
     for (float& s : step) s = __half2float(__float2half(s));
     expect_close("draft input " + type + ", scales", d.data(), step.data(), d.size(), 1e-3, 6e-5);
     expect_close("draft input " + type + ", steps off", off.data(), zero.data(), off.size(), 0.501, 1.0);

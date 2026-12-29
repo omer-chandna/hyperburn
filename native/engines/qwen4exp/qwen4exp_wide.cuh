@@ -224,29 +224,40 @@ void age_draft_experts(Q4Engine& e, int T) {
     }
 }
 
-// Lends the kLoan slots worth least: at the start of a pass (layer -1), or after `layer` among those of the layers
-// walked and those already on loan.
-void lend_slots(Q4Engine& e, int layer) {
+// Lends the least-worth slots per size class. Short passes (T < 2048) only need a proportional slice of kLoan per
+// class (at least 64), preserving hot decode/prefix experts; long passes (T >= 2048) touch nearly every expert and
+// lend up to min(kLoan, class_slots / 2) per class so split_missing is never slot-starved on smaller classes.
+void lend_slots(Q4Engine& e, int layer, int T) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
     std::vector<std::pair<float, int>> by_worth;
     by_worth.reserve(static_cast<size_t>(ex.n_slots));
-    for (int sl = 0; sl < ex.n_slots; ++sl) {
-        const int owner = ex.owner_layer[sl];
-        if (layer >= 0 && owner > layer && !w.on_loan[sl]) continue;
-        by_worth.emplace_back(owner < 0 ? -1.f : w.worth[ExpertManager::key(owner, ex.owner_exp[sl])], sl);
-        w.on_loan[sl] = 0;
+    for (const uint64_t cap : ex.size_classes) {
+        by_worth.clear();
+        size_t class_slots = 0;
+        for (int sl = 0; sl < ex.n_slots; ++sl) {
+            if (ex.slot_cap[sl] != cap) continue;
+            ++class_slots;
+            const int owner = ex.owner_layer[sl];
+            if (layer >= 0 && owner > layer && !w.on_loan[sl]) continue;
+            by_worth.emplace_back(owner < 0 ? -1.f : w.worth[ExpertManager::key(owner, ex.owner_exp[sl])], sl);
+            w.on_loan[sl] = 0;
+        }
+        const size_t prop =
+            std::max<size_t>(64, static_cast<size_t>(kLoan) * class_slots / std::max(ex.n_slots, 1));
+        const size_t want = T >= 2048 ? std::max(prop, class_slots / 2) : prop;
+        const size_t limit = std::min<size_t>(kLoan, want);
+        const size_t n = std::min(by_worth.size(), limit);
+        std::nth_element(by_worth.begin(), by_worth.begin() + static_cast<std::ptrdiff_t>(n), by_worth.end());
+        for (size_t i = 0; i < n; ++i) w.on_loan[by_worth[i].second] = 1;
     }
-    const size_t n = std::min<size_t>(by_worth.size(), kLoan);
-    std::nth_element(by_worth.begin(), by_worth.begin() + static_cast<std::ptrdiff_t>(n), by_worth.end());
-    for (size_t i = 0; i < n; ++i) w.on_loan[by_worth[i].second] = 1;
 }
 
-// Whether a copy may go to slot sl: it is empty, or on loan and the layer being computed does not need it. steal: even
-// if that layer needs it, for later blocks.
+// Whether a copy for the current layer may go to slot sl: right size class, empty or on loan and unused by this layer.
 bool can_take(const Q4Engine& e, const WidePass& wp, int sl, bool steal) {
     const ExpertManager& ex = e.ex;
     if (ex.slot_pinned[sl]) return false;
+    if (ex.slot_cap[sl] != ex.slot_class(layer_expert_bytes(e.m.layers[wp.at.layer]))) return false;
     const int owner = ex.owner_layer[sl];
     if (owner < 0) return true;
     if (!e.wide.on_loan[sl]) return false;
@@ -343,8 +354,7 @@ ak_status copy_expert(Q4Engine& e, WidePass& wp, int x, int sl) {
     }
     ex.empty_slot(sl);
     if (!wave_ended(w, w.slot_wave[sl])) TRY(ck(cudaStreamWaitEvent(cs, w.ev_wave[w.slot_wave[sl] % kWaves], 0)));
-    TRY(ck(cudaMemcpyAsync(ex.vram_blob + static_cast<uint64_t>(sl) * ex.slot_stride, from, eb, cudaMemcpyHostToDevice,
-                           cs)));
+    TRY(ck(cudaMemcpyAsync(ex.slot_mut(sl), from, eb, cudaMemcpyHostToDevice, cs)));
     if (stage >= 0) TRY(ck(cudaEventRecord(ex.ev_fstage_done[stage], cs)));
     TRY(ck(cudaEventRecord(ex.ev_slot_ready[sl], cs)));
     w.copies.push_back(sl);
@@ -633,12 +643,12 @@ ak_status next_half(Q4Engine& e, WideLayer& at) {
     return ck(cudaEventSynchronize(e.wide.ev_half[at.half]));
 }
 
-// Computes the jobs queued.
+// Computes the jobs queued on the wide-pass pool (SMT threads when cpu_threads == 0).
 void run_cpu_jobs(Q4Engine& e) {
     Wide& w = e.wide;
     if (e.hy.jobs.empty()) return;
     const double t0 = now_ms();
-    run_jobs(e.hy);
+    run_jobs(e.hy, e.hy.wide_pool ? e.hy.wide_pool.get() : e.hy.pool.get());
     // The measured time against the guess, as a moving average.
     w.cpu_scale *= 1.0 + 0.1 * (std::clamp((now_ms() - t0) / w.cpu_guess, 0.25, 4.0) - 1.0);
     w.cpu_guess = 0.0;
@@ -646,9 +656,10 @@ void run_cpu_jobs(Q4Engine& e) {
 }
 
 // Queues the uses of expert x by blocks [computed, blocks) for the CPU, and computes what is queued if that is enough
-// for a batch. In rounds: calls full() when the half has no place left.
-template <class Full>
-ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, const Full& full) {
+// for a batch. In rounds: calls full() when the half has no place left. Calls on_batch() after each completed batch so
+// cpu_experts can overlap k_cpu_outputs transfers with the next CPU batch.
+template <class Full, class OnBatch>
+ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, const Full& full, const OnBatch& on_batch) {
     Wide& w = e.wide;
     WideLayer& at = wp.at;
     const Layer& L = e.m.layers[at.layer];
@@ -683,6 +694,7 @@ ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, const Ful
     w.cpu_guess += cpu_ms_for(w, n);
     if (stage >= 0 || e.hy.jobs.size() >= kCpuJobs) {
         run_cpu_jobs(e);
+        TRY(on_batch());
         TRY(pump_copies(e, wp));
     }
     return AK_OK;
@@ -703,7 +715,8 @@ ak_status cpu_early(Q4Engine& e, WidePass& wp, int seen, bool* any) {
         if (left == 0 || !e.ex.ram.find(ExpertManager::key(at.layer, x))) continue;
         if (at.in_half + left > kCpuUses) break;
         if (at.half < 0) TRY(next_half(e, at));
-        TRY(queue_cpu_uses(e, wp, x, seen, [] { return AK_OK; }));
+        TRY(queue_cpu_uses(
+            e, wp, x, seen, [] { return AK_OK; }, [] { return AK_OK; }));
         *any = true;
     }
     run_cpu_jobs(e);
@@ -723,7 +736,7 @@ ak_status work_ahead(Q4Engine& e, WidePass& wp, int seen) {
 }
 
 // Computes what the layer, or in rounds block b, still needs of the CPU, and launches the fetch of block b's outputs
-// into ybuf.
+// into ybuf, streaming completed CPU batches to the GPU as they finish so k_cpu_outputs overlaps with CPU compute.
 ak_status cpu_experts(Q4Engine& e, WidePass& wp, int b) {
     Wide& w = e.wide;
     WideLayer& at = wp.at;
@@ -736,8 +749,25 @@ ak_status cpu_experts(Q4Engine& e, WidePass& wp, int b) {
         left |= at.at[x] == At::kCpu && uses_expert(at, b, x) && uses_left(at, x, blocks) > 0;
     }
 
+    std::vector<uint8_t> fetched(static_cast<size_t>(wp.blocks[b].n) * kNUsed, 0);
     std::vector<int2> fetch;
-    auto launch_fetch = [&]() -> ak_status {
+    bool half_used = false;
+    auto queue_ready = [&]() {
+        for (int x = 0; x < kNExp; ++x) {
+            if (!mine[x]) continue;
+            for (int i = at.begin[b][x]; i < at.begin[b][x + 1]; ++i) {
+                const int u = at.uses[b][i];
+                if (fetched[u]) continue;
+                const int place = at.place[wp.blocks[b].c0 * kNUsed + u];
+                if (place >= 0) {
+                    fetched[u] = 1;
+                    fetch.push_back({place, u});
+                }
+            }
+        }
+    };
+    auto launch_fetch = [&](bool record_half) -> ak_status {
+        const bool launched_now = !fetch.empty();
         for (size_t i = 0; i < fetch.size(); i += kWaveUses) {
             const int n = static_cast<int>(std::min<size_t>(kWaveUses, fetch.size() - i));
             const uint64_t wave = w.wave + 1;
@@ -752,21 +782,29 @@ ak_status cpu_experts(Q4Engine& e, WidePass& wp, int b) {
                 w.h_out + at.half * static_cast<size_t>(kCpuUses) * kD, d, e.b.ybuf);
             TRY(ck(cudaEventRecord(w.ev_wave[wave % kWaves], e.stream)));
             w.wave = wave;
+            half_used = true;
         }
-        if (!fetch.empty()) TRY(ck(cudaEventRecord(w.ev_half[at.half], e.stream)));
         fetch.clear();
+        if (record_half && half_used) {
+            TRY(ck(cudaEventRecord(w.ev_half[at.half], e.stream)));
+        } else if (launched_now) {
+            TRY(flush(e, e.stream));
+        }
         return AK_OK;
     };
-    auto add_fetch = [&](int x) {
-        for (int i = at.begin[b][x]; i < at.begin[b][x + 1]; ++i) {
-            const int place = at.place[wp.blocks[b].c0 * kNUsed + at.uses[b][i]];
-            if (place >= 0) fetch.push_back({place, at.uses[b][i]});
-        }
-    };
+
+    // Stream any uses of block b already computed by cpu_early (or earlier blocks) right away.
+    if (any && !at.rounds && at.half >= 0) {
+        queue_ready();
+        TRY(launch_fetch(false));
+    }
 
     if (left) {
         e.hy.jobs.clear();
-        if (at.half < 0 || at.rounds) TRY(next_half(e, at));
+        if (at.half < 0 || at.rounds) {
+            TRY(next_half(e, at));
+            half_used = false;
+        }
         std::vector<int> todo;
         for (int x = 0; x < kNExp; ++x) {
             if (at.at[x] == At::kCpu && uses_expert(at, b, x) && uses_left(at, x, blocks) > 0) todo.push_back(x);
@@ -777,27 +815,29 @@ ak_status cpu_experts(Q4Engine& e, WidePass& wp, int b) {
                               [&](int x) { return e.ex.ram.find(ExpertManager::key(at.layer, x)) != nullptr; });
         for (const int x : todo) {
             if (at.rounds) at.computed[x] = b;
-            TRY(queue_cpu_uses(e, wp, x, blocks, [&]() -> ak_status {
-                // What of this block has been computed in this round: the uses that have a place.
-                for (int y = 0; y < kNExp; ++y) {
-                    if (mine[y]) add_fetch(y);
-                }
-                TRY(launch_fetch());
-                for (int y = 0; y < kNExp; ++y) {
-                    for (int i = at.begin[b][y]; i < at.begin[b][y + 1]; ++i) {
-                        at.place[wp.blocks[b].c0 * kNUsed + at.uses[b][i]] = -1;
+            TRY(queue_cpu_uses(
+                e, wp, x, blocks,
+                [&]() -> ak_status {
+                    queue_ready();
+                    TRY(launch_fetch(true));
+                    for (int y = 0; y < kNExp; ++y) {
+                        for (int i = at.begin[b][y]; i < at.begin[b][y + 1]; ++i) {
+                            at.place[wp.blocks[b].c0 * kNUsed + at.uses[b][i]] = -1;
+                        }
                     }
-                }
-                return next_half(e, at);
-            }));
+                    half_used = false;
+                    return next_half(e, at);
+                },
+                [&]() -> ak_status {
+                    queue_ready();
+                    return launch_fetch(false);
+                }));
         }
         run_cpu_jobs(e);
     }
     if (!any) return AK_OK;
-    for (int x = 0; x < kNExp; ++x) {
-        if (mine[x]) add_fetch(x);
-    }
-    return launch_fetch();
+    queue_ready();
+    return launch_fetch(true);
 }
 
 }  // namespace

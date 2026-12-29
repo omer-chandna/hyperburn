@@ -43,10 +43,18 @@ namespace q4x {
 
 constexpr int kMaxCols = 16;                  // widest forward pass; up to this width the experts run in groups
 constexpr int kMaxPairs = kMaxCols * kNUsed;  // (column, expert) pairs of such a pass, per layer
+constexpr int kGroupMaxCols = 4;              // matches kFusedMaxCols: max columns sharing one VRAM expert group
 constexpr unsigned long long kHandWaitNs = 1000000000ull;  // Windows resets a GPU that hangs for 2 s
 // A wait looks at the timer every 3 to 20 us. The GPU's work for the display may come between two looks and take some
 // ms. What is longer was no wait.
 constexpr unsigned long long kLongestLookNs = 10000000ull;
+
+// One unique VRAM-resident expert shared across 1..kGroupMaxCols columns of a verify pass (T <= kGroupMaxCols).
+struct alignas(16) VramGroup {
+    const uint8_t* ptr;
+    uint8_t n;
+    uint8_t pairs[kGroupMaxCols];
+};
 
 // A flag has a cache line of its own: one side polls it while the other writes elsewhere.
 struct alignas(64) HandFlag {
@@ -73,6 +81,8 @@ struct Handoff {
     alignas(64) float xd[kMaxCols * kD / 32];
     // Host -> GPU, by pair.
     alignas(64) const uint8_t* ptrs[kMaxPairs];  // the expert's weights in VRAM, null = computed on the CPU
+    alignas(64) int n_uniq;                      // unique VRAM experts for T <= kGroupMaxCols
+    alignas(64) VramGroup uniq[kGroupMaxCols * kNUsed];
     alignas(64) float out[kMaxPairs * kD];       // the outputs of the null pairs
 };
 
@@ -222,16 +232,28 @@ __global__ void __launch_bounds__(256) k_router_post(const float* logits, int* i
     hand_set(h->posted, layer);
 }
 
-// Wait A, then the layer's pointer table into device memory. One block of kMaxPairs threads.
+// Wait A, then the layer's pointer table and deduplicated VRAM groups into device memory. One block of kMaxPairs threads.
 __global__ void __launch_bounds__(kMaxPairs)
-    k_hand_table(Handoff* h, const uint8_t** ptrs, int pairs, unsigned long long layer, unsigned long long pass,
-                 unsigned long long* idle) {
+    k_hand_table(Handoff* h, const uint8_t** ptrs, VramGroup* groups, int* n_groups, int pairs,
+                 unsigned long long layer, unsigned long long pass, unsigned long long* idle) {
     __shared__ bool ok;
-    if (threadIdx.x == 0) ok = hand_wait(h, h->table, layer, pass, idle, 0);
+    __shared__ int nu;
+    if (threadIdx.x == 0) {
+        ok = hand_wait(h, h->table, layer, pass, idle, 0);
+        nu = ok ? *static_cast<const volatile int*>(&h->n_uniq) : 0;
+        *n_groups = nu;
+    }
     __syncthreads();
     const int p = threadIdx.x;
-    if (p >= pairs) return;
-    ptrs[p] = ok ? static_cast<const uint8_t* const volatile*>(h->ptrs)[p] : nullptr;
+    if (p < pairs) ptrs[p] = ok ? static_cast<const uint8_t* const volatile*>(h->ptrs)[p] : nullptr;
+    if (p < nu) {
+        const volatile VramGroup& src = h->uniq[p];
+        VramGroup dst{};
+        dst.ptr = src.ptr;
+        dst.n = src.n;
+        for (int i = 0; i < kGroupMaxCols; ++i) dst.pairs[i] = src.pairs[i];
+        groups[p] = dst;
+    }
 }
 
 // Wait B. One thread.

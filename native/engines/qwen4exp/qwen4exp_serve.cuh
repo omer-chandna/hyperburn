@@ -334,9 +334,8 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
     };
     std::vector<Copy> copies;  // the last ones of ex.promotions
     copies.reserve(missed.size());
-    int victim = ex.coldest_slot(of.tick);
     for (const Missed& m : missed) {
-        if (victim < 0 || hp.promoted >= budget) break;
+        if (hp.promoted >= budget) break;
         if (ex.promotions.size() >= static_cast<size_t>(e.hy.promote_max)) break;
         const size_t key = ExpertManager::key(layer, m.x);
         if (ex.slot_of[key] >= 0) continue;  // its copy is still under way
@@ -344,6 +343,9 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         const bool staged = !ram || ex.ram.ordinary(key);
         if (staged && stages <= 0) continue;
         if (!ram && m.stage < 0) continue;
+        // A RAM-backed promotion never evicts a VRAM-only expert (which would turn a VRAM hit into an SSD miss).
+        const int victim = ex.coldest_slot(of.tick, eb, ram != nullptr);
+        if (victim < 0) continue;
         if (ex.owner_layer[victim] >= 0) {
             const uint32_t owner = ex.freq[ExpertManager::key(ex.owner_layer[victim], ex.owner_exp[victim])];
             if (ex.freq[key] <= owner + (ram ? kRamPromoteMargin : 0)) continue;
@@ -352,7 +354,7 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         // files into: the CPU is done with those, and their own copies, if any, came first and marked them busy.
         const int stage = !staged ? -1 : ram ? free_stage() : m.stage;
         if (staged && ram) stage_ram(ex, key, eb, stage);
-        uint8_t* dst = ex.vram_blob + static_cast<uint64_t>(victim) * ex.slot_stride;
+        uint8_t* dst = ex.slot_mut(victim);
         const int place = staged ? -1 : ex.ram.place_of[key];
         // First what may throw: whatever is marked below is in `promotions`, where Call::abandon finds it.
         copies.push_back({dst, staged ? ex.h_fstage[stage] : ram, ex.ev_slot_ready[victim]});
@@ -368,7 +370,6 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         }
         ++hp.promoted;
         ++e.hy.promoted;
-        victim = ex.coldest_slot(of.tick);
     }
     if (copies.empty()) return AK_OK;
     // Marked as under way, a copy keeps its slot and its source from everyone until finish_promotions has seen its end.
@@ -397,10 +398,11 @@ bool coin(uint64_t n) {
     return ((z ^ (z >> 31)) & 1) != 0;
 }
 
-void run_jobs(Hybrid& hy) {
+void run_jobs(Hybrid& hy, torsion::cpu::ExpertPool* pool = nullptr) {
     if (hy.jobs.empty()) return;
+    torsion::cpu::ExpertPool* p = pool ? pool : hy.pool.get();
     const auto t0 = std::chrono::steady_clock::now();
-    hy.pool->run(hy.jobs.data(), static_cast<int>(hy.jobs.size()));
+    p->run(hy.jobs.data(), static_cast<int>(hy.jobs.size()));
     hy.cpu_ms += ms_since(t0);
     hy.jobs.clear();
 }
@@ -476,6 +478,29 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
         if (std::find(reads.begin(), reads.begin() + n_reads, x) == reads.begin() + n_reads) reads[n_reads++] = x;
         waiting[n_waiting++] = p;
     }
+    // Group VRAM hits by identical weight pointer for T = 2..kGroupMaxCols so fused verify kernels read each
+    // shared expert's weights once across all columns that routed to it.
+    int n_uniq = 0;
+    if (hp.T > 1 && hp.T <= kGroupMaxCols) {
+        for (int p = 0; p < pairs; ++p) {
+            const uint8_t* ptr = h.ptrs[p];
+            if (!ptr) continue;
+            int found = -1;
+            for (int u = 0; u < n_uniq; ++u) {
+                if (h.uniq[u].ptr == ptr && h.uniq[u].n < hp.T) {
+                    found = u;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                h.uniq[found].pairs[h.uniq[found].n++] = static_cast<uint8_t>(p);
+            } else {
+                h.uniq[n_uniq] = {ptr, 1, {static_cast<uint8_t>(p), 0, 0, 0}};
+                ++n_uniq;
+            }
+        }
+    }
+    h.n_uniq = n_uniq;
     hand_store(h.table, number);
 
     auto add_jobs = [&](int x, const uint8_t* w) {
@@ -644,6 +669,7 @@ public:
             cudaGetLastError();  // a failed launch would fail the next call as well
         }
         if (e.hy.pool) e.hy.pool->end();
+        if (e.hy.wide_pool) e.hy.wide_pool->end();
     }
     Call(const Call&) = delete;
     Call& operator=(const Call&) = delete;
@@ -658,6 +684,7 @@ public:
         if (!e.hy.timed_out || cudaPeekAtLastError() != cudaSuccess || !abandon()) return false;
         if (cudaStreamQuery(e.stream) != cudaSuccess || cudaStreamQuery(e.copy_stream) != cudaSuccess) return false;
         if (e.hy.pool) e.hy.pool->end();  // passes that do not wait do not need it
+        if (e.hy.wide_pool) e.hy.wide_pool->end();
         begin();
         may_wait = false;
         return true;

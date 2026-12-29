@@ -35,8 +35,10 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const SCRATCH: u64 = 768 * MIB;
 const BASE_CTX: u64 = 32_768;
-/// Sparse-indexer engines (`qwen4exp`) can tier KV blocks to pinned RAM while keeping pooled
-/// indexer keys (704 B/tok) and at least 128 MiB of hot KV blocks in VRAM.
+/// Sparse-indexer engines (`qwen4exp`) default to `kv8` (12,056 B/tok: 11,352 B/tok int8 KV +
+/// 704 B/tok pooled fp16 indexer keys) and can tier KV blocks to pinned RAM while keeping pooled
+/// indexer keys and at least 128 MiB of hot KV blocks in VRAM.
+const QWEN4_DEFAULT_KV_B_PER_TOK: u64 = 12_056;
 const QWEN4_INDEXER_B_PER_TOK: u64 = 704;
 const QWEN4_MIN_KV_VRAM: u64 = 128 * MIB;
 
@@ -119,7 +121,12 @@ pub struct Placement {
 }
 
 fn kv(m: &CatalogModel, ctx: u64) -> u64 {
-    ctx.saturating_mul(m.kv_bytes_per_token_fp16)
+    let per_tok = if m.engine == "qwen4exp" {
+        QWEN4_DEFAULT_KV_B_PER_TOK.min(m.kv_bytes_per_token_fp16)
+    } else {
+        m.kv_bytes_per_token_fp16
+    };
+    ctx.saturating_mul(per_tok)
 }
 
 /// Fit class, expert placement at 32K context, and the largest context
