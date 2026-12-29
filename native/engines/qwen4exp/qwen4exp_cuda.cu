@@ -105,7 +105,7 @@ constexpr int kCpuThreadsDefault = 4;   // more do not help: they share the RAM'
 constexpr int kSnapshotSlotsDefault = 4;  // as many as the prefix cache uses for one agent
 constexpr int kDraftVocabDefault = 65536;
 constexpr int kFlushLayers = 4;         // Windows holds launches back until something flushes them
-constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime, as qwen35
+constexpr uint64_t kReserve = 64ull << 20;    // CUDA runtime headroom (planner adds DEFAULT_VRAM_RESERVE on top; init_experts enforces 128 MiB free)
 constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dense weights
 
 // ------------------------------------------------------------------------------------------------
@@ -239,9 +239,11 @@ ak_status kv_tier_plan(const Model& m, int max_seq, int kv_mode, int kv_vram_mib
 constexpr int kKvStageBlocks = 512;  // 4.0 MiB for fp16; batches tiered KV H2D/D2H transfers
 int kv_write_capacity(int bc) { return std::min<int>(bc / kIdxPool + 2, kKvMinDynBlocks); }
 
-// tc columns of a pass, bc of a block.
-void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots,
-           Bufs* b, std::vector<Layer>* layers) {
+// Carves pass-temporary scratch buffers for `tc` pass columns and `bc` block columns.
+// When `narrow_only` is true (`tc == kMaxCols && bc == kMaxCols`), wave/indexer scratch is sized for narrow passes
+// only (~9-13 MiB total), allowing wide-pass scratch (~439-453 MiB) to overlay borrowable VRAM expert slots during
+// wide passes while staying available for decode/verify expert caching outside wide passes.
+void carve_scratch(Arena& a, const Model& m, int tc, int bc, int max_seq, bool narrow_only, Bufs* b) {
     // What AtColumn moves: kept for all columns of a pass.
     const uint64_t P = tc;
     b->R = a.take<float>(P * kDH);
@@ -252,7 +254,6 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, b
     b->wts = a.take<float>(P * kNUsed);
     b->sg = a.take<float>(P);
     const uint64_t T = bc;
-    b->xn = a.take<float>(kMaxCols * kDH);
     b->inv = a.take<float>(T * kHc);
     b->xq = a.take<int8_t>(T * kDH);
     b->xd = a.take<float>(T * kDH / 32);
@@ -267,8 +268,8 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, b
     b->od = a.take<float>(T * kDInner / 32);
     b->blk = a.take<float>(T * kD);
     b->rlog = a.take<float>(T * kNExp);
-    b->uses = a.take<int>(kWaveUses);
-    b->tiles = a.take<ExpertTile>(kWaveUses);
+    b->uses = narrow_only ? nullptr : a.take<int>(kWaveUses);
+    b->tiles = narrow_only ? nullptr : a.take<ExpertTile>(kWaveUses);
     // Disjoint scratch union 1: qkvz + conv (live in layer_trunk / PLE) vs ybuf (live in MoE and the
     // draft_input + hc_mix phase of mtp_fill, dead before kin = b->qkvz). Saves ~64 MiB at pf_block = 1024.
     const uint64_t qkvz_end = align256(T * kQkvz * sizeof(float));
@@ -280,7 +281,7 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, b
     // Disjoint scratch union 2: b->g (live in hc_mix / attn_block / PLE) vs MoE per-block/wave buffers
     // (gs/us/swq/swd/sh/eg/eu/esq/esd, live only in MoE). Saves ~30 MiB at pf_block = 1024.
     static_assert(kWaveUses >= kMaxPairs);
-    const uint64_t E = kWaveUses;
+    const uint64_t E = narrow_only ? kMaxPairs : kWaveUses;
     const uint64_t g_start = a.off;
     b->g = a.take<float>(T * kDH);
     const uint64_t g_end = a.off;
@@ -295,11 +296,6 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, b
     b->esq = a.take<int8_t>(E * kFf);
     b->esd = a.take<float>(E * kFf / 32);
     a.off = std::max(a.off, g_end);
-    b->pair_ptrs = a.take<const uint8_t*>(kMaxPairs);
-    b->vram_groups = a.take<VramGroup>(kGroupMaxCols * kNUsed);
-    b->n_vram_groups = a.take<int>(1);
-    b->hand_idle = a.take<unsigned long long>(2);
-    b->predicted = a.take<int>(kMaxLookahead);
     b->rows = a.take<uint8_t>(T * m.embd_row_bytes);
     b->ple_raw = a.take<uint8_t>(T * kPleHeads * m.ple_row_bytes);
     // PLE scratch runs before layer 1's hc_attn mix; alias onto disjoint scratch buffers.
@@ -310,13 +306,25 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, b
     b->ple_val = b->o ? b->o + T * kPleDim : nullptr;
     b->ple_gv = b->qkvz;
     b->ple_nv = b->conv;
+    const uint64_t idx_cols = narrow_only ? kMaxCols : kIdxBatch;
+    b->idx_scores = a.take<float>(idx_cols * (max_seq / kIdxPool));
+}
+
+// Carves persistent buffers, states, KV caches, and shared small metadata (identical in b_narrow and b_wide).
+void carve_permanent(Arena& a, const Model& m, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots,
+                     Bufs* b, std::vector<Layer>* layers) {
+    b->xn = a.take<float>(kMaxCols * kDH);
+    b->pair_ptrs = a.take<const uint8_t*>(kMaxPairs);
+    b->vram_groups = a.take<VramGroup>(kGroupMaxCols * kNUsed);
+    b->n_vram_groups = a.take<int>(1);
+    b->hand_idle = a.take<unsigned long long>(2);
+    b->predicted = a.take<int>(kMaxLookahead);
     b->ple_conv_state = a.take<float>(static_cast<uint64_t>(kPleHist) * kDH);
     b->ple_saved = a.take<float>(static_cast<uint64_t>(kMaxCols) * kDH);
     if (m.cfg.draft_layer) {
         b->mtp_h = a.take<float>(kDH);
         b->mtp_next = a.take<float>(kDH);
     }
-    b->idx_scores = a.take<float>(static_cast<uint64_t>(kIdxBatch) * (max_seq / kIdxPool));
     b->idx_sel = a.take<int>(static_cast<uint64_t>(kIdxBatch) * kIdxTopBlocks);
     if (kv_tiered) {
         int n_attn = 0;
@@ -374,12 +382,26 @@ void carve(Arena& a, const Model& m, int tc, int bc, int max_seq, int kv_mode, b
     }
 }
 
-uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots) {
+uint64_t wide_scratch_size(const Model& m, int tc, int bc, int max_seq) {
+    if (tc <= kMaxCols) return 0;
+    Arena a;
+    Bufs b{};
+    carve_scratch(a, m, tc, bc, max_seq, false, &b);
+    return align256(a.off);
+}
+
+uint64_t perm_arena_bytes(const Model& m, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots) {
     Arena a;
     Bufs b{};
     std::vector<Layer> layers = m.layers;
-    carve(a, m, tc, bc, max_seq, kv_mode, kv_tiered, kv_n_slots, &b, &layers);
+    carve_permanent(a, m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots, &b, &layers);
+    carve_scratch(a, m, kMaxCols, kMaxCols, max_seq, true, &b);
     return align256(a.off);
+}
+
+uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots) {
+    if (tc <= kMaxCols) return perm_arena_bytes(m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots);
+    return perm_arena_bytes(m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots) + wide_scratch_size(m, tc, bc, max_seq);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1366,7 +1388,7 @@ ak_status launch_shared_expert(const Q4Engine& e, const Layer& L, int T) {
 ak_status uncached_experts(Q4Engine& e, const Layer& L, int layer, const std::vector<int>& used) {
     ExpertManager& ex = e.ex;
     const uint64_t eb = layer_expert_bytes(L), outputs = sizeof(float) * kNUsed * kD;
-    const size_t fit = static_cast<size_t>((ybuf_bytes(e.m, e.bc) - outputs) / eb);
+    const size_t fit = static_cast<size_t>((ybuf_bytes(e.m, kMaxCols) - outputs) / eb);
     for (size_t first = 0; first < used.size(); first += fit) {
         std::array<const uint8_t*, kNExp> weights{};
         for (size_t i = first; i < std::min(first + fit, used.size()); ++i) {
@@ -1792,15 +1814,16 @@ ak_status draft_input(const Q4Engine& e, const float* h0, const float* h, int n,
 
 // Fills the layer's caches for the T columns from position pos0 on that the trunk has just computed: their residuals
 // are in b.R, their token_embd rows in h_rows and, of a narrow pass, in b.rows. b.mtp_h is that of position pos0 - 1.
-ak_status mtp_fill(Q4Engine& e, int T, int pos0, const Snaps& snaps = {}) {
+ak_status mtp_fill(Q4Engine& e, int T, int pos0, const Snaps& snaps = {}, int chunk_bc = 0) {
     if (!e.m.cfg.draft_layer) return AK_OK;
     const int layer = e.m.cfg.n_layers;
     const Layer& L = *e.m.draft_layer();
     const Bufs& b = e.b;
     cudaStream_t s = e.stream;
+    const int step = chunk_bc > 0 ? chunk_bc : e.bc;
     Snaps chunk_snaps;
-    for (int c0 = 0; c0 < T; c0 += e.bc) {
-        const int n = std::min(e.bc, T - c0);
+    for (int c0 = 0; c0 < T; c0 += step) {
+        const int n = std::min(step, T - c0);
         const float* h = b.R + static_cast<size_t>(c0) * kDH;
         float* R = b.ybuf;
         if (T > kMaxCols) TRY(upload_rows(e, c0, n));
@@ -2073,20 +2096,48 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
         TRY(ck(cudaEventCreateWithFlags(&w.ev_routed.back(), cudaEventDisableTiming)));
     }
     // If the pass fails, the slots it filled are emptied: their copies may not have ended well.
+    // Also restores e.b and releases borrowed decode-only expert slots on any exit path.
     struct Guard {
         Q4Engine& e;
         const uint64_t before = e.wide.copy;
         bool done = false;
         ~Guard() {
-            if (done) return;
-            e.hy.jobs.clear();
-            e.wide.cpu_guess = 0;
-            std::fill(e.ex.slot_pinned.begin(), e.ex.slot_pinned.end(), uint8_t{0});
-            for (size_t sl = 0; sl < e.wide.slot_copy.size(); ++sl) {
-                if (e.wide.slot_copy[sl] > before) e.ex.empty_slot(static_cast<int>(sl));
+            if (!done) {
+                e.hy.jobs.clear();
+                e.wide.cpu_guess = 0;
+                std::fill(e.ex.slot_pinned.begin(), e.ex.slot_pinned.end(), uint8_t{0});
+                for (size_t sl = 0; sl < e.wide.slot_copy.size(); ++sl) {
+                    if (e.wide.slot_copy[sl] > before) e.ex.empty_slot(static_cast<int>(sl));
+                }
             }
+            e.b = e.b_narrow;
+            e.ex.wide_borrowed_end = 0;
         }
     } guard{e};
+    int max_bn = kMaxCols;
+    for (const WideBlock& blk : wp.blocks) max_bn = std::max(max_bn, blk.n);
+    if (ex.wide_scratch_bytes > 0) {
+        e.b_wide = e.b_narrow;
+        Arena wa{reinterpret_cast<char*>(ex.vram_blob + ex.wide_scratch_off), 0};
+        carve_scratch(wa, e.m, T, max_bn, e.max_seq, false, &e.b_wide);
+        const uint64_t needed = align256(wa.off);
+        if (needed > ex.wide_scratch_bytes) {
+            return hyperburn_fail(HYPERBURN_ERR_DEVICE,
+                                "qwen4exp: wide scratch %llu B exceeds reserved %llu B",
+                                static_cast<unsigned long long>(needed),
+                                static_cast<unsigned long long>(ex.wide_scratch_bytes));
+        }
+        const uint64_t borrow_end = ex.wide_scratch_off + needed;
+        TRY(ck(cudaStreamSynchronize(e.stream)));
+        for (int sl = 0; sl < ex.n_slots; ++sl) {
+            if (ex.slot_borrowable[sl] && ex.slot_off[sl] < borrow_end) {
+                ex.empty_slot(sl);
+                w.on_loan[sl] = 0;
+            }
+        }
+        ex.wide_borrowed_end = borrow_end;
+    }
+    e.b = e.b_wide;
     if (wp.cpu) {
         if (e.hy.wide_pool && e.hy.pool) e.hy.pool->end();
         (e.hy.wide_pool ? e.hy.wide_pool : e.hy.pool)->begin();
@@ -2110,7 +2161,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
     TRY(ck(cudaGetLastError()));
     if (n_out > 0) TRY(output_head(e, T, pos0, n_out));
     if (e.m.cfg.draft_layer) {
-        TRY(mtp_fill(e, T, pos0, snaps));
+        TRY(mtp_fill(e, T, pos0, snaps, ex.wide_scratch_bytes > 0 ? max_bn : 0));
         const auto keep = [&](int pos, float* to) {
             move_words(e.b.R + static_cast<size_t>(pos - 1) * kDH, to, sizeof(float) * kDH, e.stream);
         };
@@ -2119,7 +2170,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
         if (!ex.full_preload) age_draft_experts(e, T);
         // The next pass fills h_rows, from which mtp_fill copies.
         TRY(ck(cudaStreamSynchronize(e.stream)));
-    } else if (e.kv_tiered) {
+    } else if (e.kv_tiered || ex.wide_scratch_bytes > 0) {
         TRY(ck(cudaStreamSynchronize(e.stream)));
     }
     guard.done = true;
@@ -2338,12 +2389,12 @@ ak_status init_wide(Q4Engine& e, bool cpu) {
     w.slot_copy.assign(ex.n_slots, 0);
     w.worth.assign(ex.freq.size(), 0.f);
     // Of several copies the last is timed: the first may find the link asleep.
-    const uint64_t ybuf = static_cast<uint64_t>(e.bc) * kNUsed * kD * sizeof(float);
+    const uint64_t ybuf = ybuf_bytes(e.m, kMaxCols);
     const uint64_t bytes = std::min(ex.slot_stride, ybuf);
     double began = 0;
     for (int i = 0; i < 4; ++i) {
         began = now_ms();
-        TRY(ck(cudaMemcpyAsync(e.b.ybuf, ex.h_fstage[0], bytes, cudaMemcpyHostToDevice, e.copy_stream)));
+        TRY(ck(cudaMemcpyAsync(e.b_narrow.ybuf, ex.h_fstage[0], bytes, cudaMemcpyHostToDevice, e.copy_stream)));
         TRY(ck(cudaStreamSynchronize(e.copy_stream)));
     }
     w.ms_per_byte = (now_ms() - began) / static_cast<double>(bytes);
@@ -2662,11 +2713,29 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
         DraftMats& d = e->m.draft;
         for (Mat* mm : {&d.enorm, &d.hnorm, &d.eh_proj, &d.head_norm, &d.head_down, &d.head_up}) bind(*mm);
     }
-    // Buffers, caches, states.
-    const uint64_t bb = buffer_bytes(e->m, e->tc, e->bc, max_seq, e->kv_mode, e->kv_tiered, e->kv_n_slots);
-    TRY(alloc_vram(bb, &e->arena, t[kTRefuseVram] == 2));
+    // Buffers, caches, states. When dynamic expert caching has at least one full layer of VRAM
+    // (every planned placement) and wide passes are enabled (tc > kMaxCols), wide-pass scratch overlays
+    // borrowable decode-only expert slots at the tail of vram_blob instead of sitting idle in arena.
+    const uint64_t ws_bytes = wide_scratch_size(e->m, e->tc, e->bc, max_seq);
+    const size_t total_ex = static_cast<size_t>(e->m.expert_layers()) * kNExp;
+    bool all_preloaded = false;
+    if (placement->expert_tier && placement->n_moe_layers == e->m.expert_layers() && placement->n_experts == kNExp) {
+        all_preloaded = std::all_of(placement->expert_tier, placement->expert_tier + total_ex,
+                                    [](uint8_t tier) { return tier == HYPERBURN_TIER_VRAM; });
+    }
+    const bool overlap_wide = ws_bytes > 0 && !all_preloaded && placement->vram_expert_bytes >= 256 * slot_bytes(e->m);
+    const uint64_t perm_bb = perm_arena_bytes(e->m, e->bc, max_seq, e->kv_mode, e->kv_tiered, e->kv_n_slots);
+    const uint64_t arena_bb = overlap_wide ? perm_bb : perm_bb + ws_bytes;
+    TRY(alloc_vram(arena_bb, &e->arena, t[kTRefuseVram] == 2));
     Arena a{e->arena, 0};
-    carve(a, e->m, e->tc, e->bc, max_seq, e->kv_mode, e->kv_tiered, e->kv_n_slots, &e->b, &e->m.layers);
+    carve_permanent(a, e->m, e->bc, max_seq, e->kv_mode, e->kv_tiered, e->kv_n_slots, &e->b_narrow, &e->m.layers);
+    carve_scratch(a, e->m, kMaxCols, kMaxCols, max_seq, true, &e->b_narrow);
+    e->b_wide = e->b_narrow;
+    if (ws_bytes > 0 && !overlap_wide) {
+        a.off = align256(a.off);
+        carve_scratch(a, e->m, e->tc, e->bc, max_seq, false, &e->b_wide);
+    }
+    e->b = e->b_narrow;
     TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
     // Pinned host memory + expert tiers.
     TRY(load_embd(e.get()));
@@ -2679,8 +2748,13 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
     e->h_ids = static_cast<int*>(q);
     TRY(pin(sizeof(const uint8_t*) * kMaxGroups * kMaxPairs, "expert pair tables", &q));
     e->h_pair_ptrs = static_cast<const uint8_t**>(q);
-    TRY(init_experts(e->ex, e->m, e->io, placement, e->copy_stream, free_b, total_b, t[kTRefuseVram] == 3));
-    e->vram = pl->total + e->ex.vram_bytes;
+    TRY(init_experts(e->ex, e->m, e->io, placement, e->copy_stream, free_b, total_b, t[kTRefuseVram] == 3,
+                     overlap_wide ? ws_bytes : 0));
+    if (overlap_wide) {
+        Arena wa{reinterpret_cast<char*>(e->ex.vram_blob + e->ex.wide_scratch_off), 0};
+        carve_scratch(wa, e->m, e->tc, e->bc, max_seq, false, &e->b_wide);
+    }
+    e->vram = pl->wp.bytes + arena_bb + e->ex.vram_bytes + kReserve;
     TRY(init_wide(*e, t[kTExpertCompute] != 0));
     if (t[kTExpertCompute] != 0 && !e->ex.full_preload) {  // a full preload misses nothing
         TRY(pin(sizeof(Handoff), "the experts' handoff", &q));

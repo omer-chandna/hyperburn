@@ -236,15 +236,17 @@ void lend_slots(Q4Engine& e, int layer, int T) {
         by_worth.clear();
         size_t class_slots = 0;
         for (int sl = 0; sl < ex.n_slots; ++sl) {
-            if (ex.slot_cap[sl] != cap) continue;
+            if (ex.slot_cap[sl] != cap || !ex.slot_usable(sl)) continue;
             ++class_slots;
             const int owner = ex.owner_layer[sl];
             if (layer >= 0 && owner > layer && !w.on_loan[sl]) continue;
             by_worth.emplace_back(owner < 0 ? -1.f : w.worth[ExpertManager::key(owner, ex.owner_exp[sl])], sl);
             w.on_loan[sl] = 0;
         }
+        int usable_slots = 0;
+        for (int sl = 0; sl < ex.n_slots; ++sl) usable_slots += ex.slot_usable(sl) ? 1 : 0;
         const size_t prop =
-            std::max<size_t>(64, static_cast<size_t>(kLoan) * class_slots / std::max(ex.n_slots, 1));
+            std::max<size_t>(64, static_cast<size_t>(kLoan) * class_slots / std::max(usable_slots, 1));
         const size_t want = T >= 2048 ? std::max(prop, class_slots / 2) : prop;
         const size_t limit = std::min<size_t>(kLoan, want);
         const size_t n = std::min(by_worth.size(), limit);
@@ -256,7 +258,7 @@ void lend_slots(Q4Engine& e, int layer, int T) {
 // Whether a copy for the current layer may go to slot sl: right size class, empty or on loan and unused by this layer.
 bool can_take(const Q4Engine& e, const WidePass& wp, int sl, bool steal) {
     const ExpertManager& ex = e.ex;
-    if (ex.slot_pinned[sl]) return false;
+    if (!ex.slot_usable(sl) || ex.slot_pinned[sl]) return false;
     if (ex.slot_cap[sl] != ex.slot_class(layer_expert_bytes(e.m.layers[wp.at.layer]))) return false;
     const int owner = ex.owner_layer[sl];
     if (owner < 0) return true;

@@ -352,6 +352,8 @@ struct Q4Engine {
     uint8_t* wblob = nullptr;
     char* arena = nullptr;
     Bufs b{};
+    Bufs b_narrow{};  // active outside wide_pass
+    Bufs b_wide{};    // active during wide_pass (points wide-only scratch into vram_blob tail when overlapped)
     PinnedRows embd;
     uint8_t* h_rows = nullptr;           // pinned [tc][kRowBytes]
     uint8_t* h_ple_raw = nullptr;        // pinned [tc][kPleHeads][ple_row_bytes]

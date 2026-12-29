@@ -100,7 +100,11 @@ struct ExpertManager {
     int n_slots = 0;
     std::vector<uint64_t> slot_off;           // [n_slots], byte offset in vram_blob
     std::vector<uint64_t> slot_cap;           // [n_slots], slot capacity in bytes (aligned)
+    std::vector<uint8_t> slot_borrowable;     // [n_slots], 1 if slot overlaps the wide-pass scratch tail
     std::vector<uint64_t> size_classes;       // sorted ascending distinct capacities in the pool
+    uint64_t wide_scratch_off = 0;            // byte offset in vram_blob of overlapped wide scratch (0 = none)
+    uint64_t wide_scratch_bytes = 0;          // size of overlapped wide scratch in vram_blob (0 = none)
+    uint64_t wide_borrowed_end = 0;           // exclusive byte offset in vram_blob currently borrowed by wide_pass (0 = none)
     std::vector<const uint8_t*> preload_ptr;  // [n_layers * kNExp] when full_preload
     std::vector<int> slot_of;                 // [n_layers * kNExp]: current slot index or -1
     std::vector<int> owner_layer;             // [n_slots]
@@ -150,13 +154,18 @@ struct ExpertManager {
         }
         return 0;
     }
-    // Number of VRAM slots in the size class that fits `bytes`.
+    // Whether slot `sl` can currently hold an expert (borrowable tail slots overlapping [wide_scratch_off, wide_borrowed_end)
+    // are unavailable during wide_pass; non-overlapping borrowable slots remain warm and active).
+    bool slot_usable(int sl) const {
+        return wide_borrowed_end == 0 || !slot_borrowable[sl] || slot_off[sl] >= wide_borrowed_end;
+    }
+    // Number of currently usable VRAM slots in the size class that fits `bytes`.
     int class_slots(uint64_t bytes) const {
         const uint64_t want = slot_class(bytes);
         if (want == 0) return 0;
         int n = 0;
-        for (const uint64_t cap : slot_cap) {
-            if (cap == want) ++n;
+        for (int sl = 0; sl < n_slots; ++sl) {
+            if (slot_cap[sl] == want && slot_usable(sl)) ++n;
         }
         return n;
     }
@@ -187,7 +196,7 @@ struct ExpertManager {
         uint32_t best_f = UINT32_MAX;
         uint64_t best_t = UINT64_MAX;
         for (int sl = 0; sl < n_slots; ++sl) {
-            if (slot_cap[sl] != want || slot_pinned[sl] || slot_copying[sl]) continue;
+            if (slot_cap[sl] != want || !slot_usable(sl) || slot_pinned[sl] || slot_copying[sl]) continue;
             if (owner_layer[sl] < 0) return sl;
             if (slot_last[sl] >= protect) continue;
             const size_t ok = key(owner_layer[sl], owner_exp[sl]);
@@ -422,7 +431,8 @@ ak_status preload_slots(ExpertManager& ex, const Model& m, const hyperburn_host_
 // Initializes the VRAM slot cache (or full VRAM preload) and the staging ring. The RAM tier is left to load_ram_tier:
 // until then its experts read as misses of the file tier.
 ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_io& io, const hyperburn_placement* pl,
-                       cudaStream_t copy_stream, size_t free_b, size_t total_b, bool refuse_vram) {
+                       cudaStream_t copy_stream, size_t free_b, size_t total_b, bool refuse_vram,
+                       uint64_t wide_scratch_bytes = 0) {
     const int NL = m.expert_layers();
     const size_t total_ex = static_cast<size_t>(NL) * kNExp;
     ex.home_tier.assign(total_ex, HYPERBURN_TIER_FILE);
@@ -485,6 +495,9 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
     const uint64_t usable_vram = now_free > driver_headroom ? now_free - driver_headroom : 0;
     const uint64_t all_bytes = total_expert_bytes(m);
     ex.full_preload = (n_vram_pre == total_ex);
+    ex.wide_scratch_off = 0;
+    ex.wide_scratch_bytes = 0;
+    ex.wide_borrowed_end = 0;
     if (ex.full_preload) {
         if (pl->vram_expert_bytes > 0 && pl->vram_expert_bytes < all_bytes) {
             return hyperburn_fail(HYPERBURN_ERR_OOM,
@@ -504,17 +517,20 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
                                 "%.1f MiB)",
                                 pl->vram_expert_bytes / kMiB, kNUsed, (kNUsed * slot) / kMiB);
         }
-        const uint64_t budget = std::min<uint64_t>(pl->vram_expert_bytes, usable_vram);
+        const uint64_t usable_persistent =
+            usable_vram > wide_scratch_bytes ? usable_vram - wide_scratch_bytes : 0;
+        const uint64_t budget = std::min<uint64_t>(pl->vram_expert_bytes, usable_persistent);
         const uint64_t uniform_slots = budget / slot;
         if (uniform_slots < kNUsed) {
             return hyperburn_fail(HYPERBURN_ERR_OOM,
                                 "qwen4exp: expert cache needs at least %.1f MiB (%d experts), only %.1f MiB of %.0f MiB "
                                 "VRAM remain after dense weights and caches",
-                                (kNUsed * slot) / kMiB, kNUsed, usable_vram / kMiB, total_b / kMiB);
+                                (kNUsed * slot) / kMiB, kNUsed, usable_persistent / kMiB, total_b / kMiB);
         }
         ex.slot_stride = slot;
         ex.slot_off.clear();
         ex.slot_cap.clear();
+        ex.slot_borrowable.clear();
         ex.size_classes.clear();
         // Partition VRAM into per-layer-size classes when mixed quant sizes exist and every class gets at least
         // kNUsed slots, merging classes within 5% of each other (e.g. IQ4_XS 1.750 MiB + Q4_K 1.812 MiB on UD-Q4_K_M)
@@ -550,6 +566,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
             for (const auto& [cap, cnt] : classes) min_bytes += cap * std::max<uint64_t>(kNUsed, per_layer * cnt);
             use_classes = min_bytes <= budget;
         }
+        uint64_t persistent_end = 0;
         if (use_classes) {
             size_t draft_class = classes.size();
             if (m.cfg.draft_layer) {
@@ -563,45 +580,81 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
                     }
                 }
             }
-            std::vector<uint64_t> counts(classes.size(), 0);
-            uint64_t used_b = 0;
+            std::vector<uint64_t> max_by_class(classes.size(), 0);
             for (size_t i = 0; i < classes.size(); ++i) {
-                const uint64_t max_c = classes[i].second * kNExp + (i == draft_class ? kNExp : 0);
-                counts[i] = std::min(max_c, std::max<uint64_t>(kNUsed, per_layer * classes[i].second));
-                used_b += counts[i] * classes[i].first;
+                max_by_class[i] = classes[i].second * kNExp + (i == draft_class ? kNExp : 0);
+                ex.size_classes.push_back(classes[i].first);
             }
-            // Spend leftover bytes on extra slots across classes in descending size order.
-            bool added = true;
-            while (added) {
-                added = false;
-                for (size_t i = classes.size(); i-- > 0;) {
-                    const uint64_t max_c = classes[i].second * kNExp + (i == draft_class ? kNExp : 0);
-                    if (counts[i] < max_c && used_b + classes[i].first <= budget) {
-                        ++counts[i];
-                        used_b += classes[i].first;
-                        added = true;
+            std::vector<uint64_t> placed(classes.size(), 0);
+            auto pack_region = [&](uint64_t region_b, uint64_t base_off, uint8_t borrowable) -> uint64_t {
+                const uint64_t pl_each = one_per_layer > 0 ? region_b / one_per_layer : 0;
+                std::vector<uint64_t> counts(classes.size(), 0);
+                uint64_t used_b = 0;
+                for (size_t i = 0; i < classes.size(); ++i) {
+                    const uint64_t room = max_by_class[i] - placed[i];
+                    const uint64_t min_c = borrowable ? 0 : static_cast<uint64_t>(kNUsed);
+                    counts[i] = std::min(room, std::max(min_c, pl_each * classes[i].second));
+                    used_b += counts[i] * classes[i].first;
+                }
+                // Spend leftover bytes on extra slots across classes in descending size order.
+                bool added = true;
+                while (added) {
+                    added = false;
+                    for (size_t i = classes.size(); i-- > 0;) {
+                        if (placed[i] + counts[i] < max_by_class[i] && used_b + classes[i].first <= region_b) {
+                            ++counts[i];
+                            used_b += classes[i].first;
+                            added = true;
+                        }
                     }
                 }
-            }
-            uint64_t off = 0;
-            for (size_t i = 0; i < classes.size(); ++i) {
-                ex.size_classes.push_back(classes[i].first);
-                for (uint64_t k = 0; k < counts[i]; ++k) {
-                    ex.slot_off.push_back(off);
-                    ex.slot_cap.push_back(classes[i].first);
-                    off += classes[i].first;
+                uint64_t off = base_off;
+                for (size_t i = 0; i < classes.size(); ++i) {
+                    placed[i] += counts[i];
+                    for (uint64_t k = 0; k < counts[i]; ++k) {
+                        ex.slot_off.push_back(off);
+                        ex.slot_cap.push_back(classes[i].first);
+                        ex.slot_borrowable.push_back(borrowable);
+                        off += classes[i].first;
+                    }
                 }
+                return off;
+            };
+            persistent_end = pack_region(budget, 0, 0);
+            if (wide_scratch_bytes > 0) {
+                ex.wide_scratch_off = align256(persistent_end);
+                ex.wide_scratch_bytes = wide_scratch_bytes;
+                (void)pack_region(wide_scratch_bytes, ex.wide_scratch_off, 1);
+                ex.vram_bytes = ex.wide_scratch_off + wide_scratch_bytes;
+            } else {
+                ex.vram_bytes = persistent_end;
             }
             ex.n_slots = static_cast<int>(ex.slot_off.size());
-            ex.vram_bytes = off;
         } else {
-            ex.n_slots = static_cast<int>(std::min<uint64_t>(uniform_slots, total_ex));
+            const uint64_t persist_n = std::min<uint64_t>(uniform_slots, total_ex);
             const uint64_t cap = align256(slot);
             ex.size_classes.push_back(cap);
-            ex.slot_off.resize(static_cast<size_t>(ex.n_slots));
-            ex.slot_cap.assign(static_cast<size_t>(ex.n_slots), cap);
-            for (int sl = 0; sl < ex.n_slots; ++sl) ex.slot_off[sl] = static_cast<uint64_t>(sl) * cap;
-            ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * cap;
+            for (uint64_t k = 0; k < persist_n; ++k) {
+                ex.slot_off.push_back(k * cap);
+                ex.slot_cap.push_back(cap);
+                ex.slot_borrowable.push_back(0);
+            }
+            persistent_end = persist_n * cap;
+            if (wide_scratch_bytes > 0) {
+                ex.wide_scratch_off = align256(persistent_end);
+                ex.wide_scratch_bytes = wide_scratch_bytes;
+                const uint64_t extra_n =
+                    std::min<uint64_t>(wide_scratch_bytes / cap, total_ex - persist_n);
+                for (uint64_t k = 0; k < extra_n; ++k) {
+                    ex.slot_off.push_back(ex.wide_scratch_off + k * cap);
+                    ex.slot_cap.push_back(cap);
+                    ex.slot_borrowable.push_back(1);
+                }
+                ex.vram_bytes = ex.wide_scratch_off + wide_scratch_bytes;
+            } else {
+                ex.vram_bytes = persistent_end;
+            }
+            ex.n_slots = static_cast<int>(ex.slot_off.size());
         }
     } else {
         ex.n_slots = kExpGroup;
@@ -610,6 +663,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
         ex.size_classes = {cap};
         ex.slot_off.resize(static_cast<size_t>(ex.n_slots));
         ex.slot_cap.assign(static_cast<size_t>(ex.n_slots), cap);
+        ex.slot_borrowable.assign(static_cast<size_t>(ex.n_slots), 0);
         for (int sl = 0; sl < ex.n_slots; ++sl) ex.slot_off[sl] = static_cast<uint64_t>(sl) * cap;
         ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * cap;
         if (ex.vram_bytes > usable_vram) {
