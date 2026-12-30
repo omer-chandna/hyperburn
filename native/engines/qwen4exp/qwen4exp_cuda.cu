@@ -105,7 +105,7 @@ constexpr int kCpuThreadsDefault = 6;   // physical cores for narrow hybrid pass
 constexpr int kSnapshotSlotsDefault = 4;  // as many as the prefix cache uses for one agent
 constexpr int kDraftVocabDefault = 65536;
 constexpr int kFlushLayers = 4;         // Windows holds launches back until something flushes them
-constexpr uint64_t kReserve = 64ull << 20;    // CUDA runtime headroom (planner adds DEFAULT_VRAM_RESERVE on top; init_experts enforces 128 MiB free)
+constexpr uint64_t kReserve = 256ull << 20;   // headroom for the CUDA runtime and WDDM budget, as qwen35
 constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dense weights
 
 // ------------------------------------------------------------------------------------------------
