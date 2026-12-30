@@ -66,11 +66,18 @@ pub struct Lost {
 }
 
 /// Spec §5.9 (findings in §10 f). Update it here when Claude Code changes.
-pub const LOST: &[Lost] = &[Lost {
-    feature: "settings sync",
-    loss: "your Claude Code settings do not sync to your other devices while connected",
-    checked: "2.1.350",
-}];
+pub const LOST: &[Lost] = &[
+    Lost {
+        feature: "settings sync",
+        loss: "your Claude Code settings do not sync to your other devices while connected",
+        checked: "2.1.350",
+    },
+    Lost {
+        feature: "remote control",
+        loss: "Claude Code Remote Control (/rc and the Claude mobile/web app) refuses to start while ANTHROPIC_BASE_URL is not api.anthropic.com",
+        checked: "2.1.196+",
+    },
+];
 
 /// The answer to "continue without them?".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,9 +243,11 @@ mod tests {
     }
 
     #[test]
-    fn settings_sync_is_the_one_known_loss() {
-        assert_eq!(LOST.len(), 1);
+    fn known_losses_include_settings_sync_and_remote_control() {
+        assert_eq!(LOST.len(), 2);
         assert_eq!(LOST[0].feature, "settings sync");
         assert_eq!(LOST[0].checked, "2.1.350");
+        assert_eq!(LOST[1].feature, "remote control");
+        assert_eq!(LOST[1].checked, "2.1.196+");
     }
 }

@@ -335,6 +335,7 @@ features it cannot restore, connect (approved by the author, 2026-12-16):
 | Feature | What the user loses | Checked against |
 |---|---|---|
 | settings sync | your Claude Code settings do not sync to your other devices while connected | 2.1.350 |
+| remote control | Claude Code Remote Control (`/rc` and the Claude mobile/web app) refuses to start while `ANTHROPIC_BASE_URL` is not `api.anthropic.com` | 2.1.196+ |
 
 ## 6. Testing
 
@@ -457,8 +458,9 @@ limits, tool names) and script the frontier model to delegate once to `hyperburn
   call sites. Those traced gate account features that also need an OAuth token or key: settings sync
   (`/api/claude_code/user_settings`) and two account-level checks; event logging posts to `api.anthropic.com`
   directly. Tool search stayed on behind the gateway (the `ToolSearch` tool was offered). No inference feature
-  was seen turned off. C2 maps the four call sites exactly and fills the 5.9 table; until then connect's warning
-  list for Claude Code is: settings sync.
+  was seen turned off. Remote Control (`/rc` / `claude remote-control`) also rejects any non-`api.anthropic.com`
+  `ANTHROPIC_BASE_URL` (introduced in Claude Code 2.1.196). Connect's warning list for Claude Code is: settings
+  sync and remote control.
 
 ## 11. Simulation findings: real clients, fake upstreams (2026-12-21)
 
