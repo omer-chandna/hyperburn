@@ -18,6 +18,8 @@ struct Layout {
     connect: PathBuf,
     usage: PathBuf,
     tune: PathBuf,
+    logs: PathBuf,
+    service: PathBuf,
 }
 
 struct Inputs {
@@ -37,6 +39,8 @@ fn under(base: &Path) -> Layout {
         connect: base.join("connect"),
         usage: base.join("usage.jsonl"),
         tune: base.join("tune"),
+        logs: base.join("logs"),
+        service: base.join("service"),
     }
 }
 
@@ -132,6 +136,21 @@ pub fn usage_path() -> PathBuf {
     current().usage
 }
 
+/// Where `hyperburn service` stores its metadata and PID file: on the data side, never roaming.
+pub fn service_dir() -> PathBuf {
+    current().service
+}
+
+/// Where `hyperburn service` writes server logs: on the data side, beside `service/`.
+pub fn service_log_path() -> PathBuf {
+    current().logs.join("serve.log")
+}
+
+/// The explicit `HYPERBURN_HOME` (or legacy `TORSION_HOME`) override when set in the environment.
+pub fn explicit_home_env() -> Option<PathBuf> {
+    env_dir("HYPERBURN_HOME").or_else(|| env_dir("TORSION_HOME"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +177,8 @@ mod tests {
         assert_eq!(l.models, Path::new("/u/AppData/Local/hyperburn/models"));
         assert_eq!(l.connect, Path::new("/u/AppData/Local/hyperburn/connect"));
         assert_eq!(l.usage, Path::new("/u/AppData/Local/hyperburn/usage.jsonl"));
+        assert_eq!(l.logs, Path::new("/u/AppData/Local/hyperburn/logs"));
+        assert_eq!(l.service, Path::new("/u/AppData/Local/hyperburn/service"));
     }
 
     #[test]

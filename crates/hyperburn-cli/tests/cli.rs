@@ -1763,3 +1763,125 @@ fn usage_reports_codex_local_and_frontier_rows() {
         "{parsed}"
     );
 }
+
+#[test]
+fn service_help_lists_subcommands_and_hides_supervisor() {
+    let e = Env::new();
+    let out = stdout(&e.cmd().args(["service", "--help"]).assert().success());
+    for sub in [
+        "install",
+        "start",
+        "stop",
+        "restart",
+        "status",
+        "logs",
+        "uninstall",
+    ] {
+        assert!(out.contains(sub), "missing `{sub}` in:\n{out}");
+    }
+    assert!(
+        !out.contains("_run"),
+        "internal `_run` subcommand must stay hidden:\n{out}"
+    );
+
+    let install_help = stdout(
+        &e.cmd()
+            .args(["service", "install", "--help"])
+            .assert()
+            .success(),
+    );
+    assert!(install_help.contains("--idle-timeout"), "{install_help}");
+    assert!(install_help.contains("--no-start"), "{install_help}");
+    assert!(
+        !install_help.contains("--host"),
+        "background service must stay loopback-only:\n{install_help}"
+    );
+
+    let serve_help = stdout(&e.cmd().args(["serve", "--help"]).assert().success());
+    assert!(serve_help.contains("--idle-timeout"), "{serve_help}");
+}
+
+#[test]
+fn config_serve_idle_timeout_validates_and_clears() {
+    let e = Env::new();
+    e.cmd()
+        .args(["config", "set", "serve.idle_timeout", "15M"])
+        .assert()
+        .success();
+    let got = stdout(
+        &e.cmd()
+            .args(["config", "get", "serve.idle_timeout"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(got.trim(), "15m");
+
+    e.cmd()
+        .args(["config", "set", "serve.idle_timeout", "0s"])
+        .assert()
+        .failure();
+    e.cmd()
+        .args(["config", "set", "serve.idle_timeout", "none"])
+        .assert()
+        .success();
+    let cleared = stdout(
+        &e.cmd()
+            .args(["config", "get", "serve.idle_timeout"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(cleared.trim(), "none");
+}
+
+#[test]
+fn service_status_logs_and_lifecycle_when_not_installed() {
+    let e = Env::new();
+    // Pick an unlikely unused port so status never collides with a live dev server on 8090.
+    e.cmd()
+        .args(["config", "set", "serve.port", "18943"])
+        .assert()
+        .success();
+
+    let status = stdout(&e.cmd().args(["service", "status"]).assert().success());
+    assert!(status.contains("service:  not installed"), "{status}");
+    assert!(status.contains("127.0.0.1:18943"), "{status}");
+
+    let log_path = stdout(
+        &e.cmd()
+            .args(["service", "logs", "--path"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        Path::new(log_path.trim()),
+        e.home.join("logs").join("serve.log")
+    );
+
+    e.cmd()
+        .args(["service", "logs"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("no service log yet"));
+
+    fs::create_dir_all(e.home.join("logs")).unwrap();
+    let lines: String = (1..=20).map(|i| format!("line-{i}\n")).collect();
+    fs::write(e.home.join("logs").join("serve.log"), lines).unwrap();
+    let tail = stdout(
+        &e.cmd()
+            .args(["service", "logs", "--tail", "3"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(tail, "line-18\nline-19\nline-20\n");
+
+    for action in ["start", "stop", "restart"] {
+        e.cmd()
+            .args(["service", action])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("not installed"));
+    }
+
+    let uninstall = stdout(&e.cmd().args(["service", "uninstall"]).assert().success());
+    assert!(uninstall.contains("not installed"), "{uninstall}");
+}

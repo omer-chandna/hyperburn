@@ -8,6 +8,7 @@ pub mod models;
 pub mod pull;
 pub mod recommend;
 pub mod serve;
+pub mod service;
 pub mod tune;
 pub mod usage;
 
