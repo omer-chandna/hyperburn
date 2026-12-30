@@ -1951,6 +1951,7 @@ ak_status take_routes(Q4Engine& e, WidePass& wp, int b) {
         TRY(check_expert_id(ids[i]));
         ++begin[ids[i] + 1];
     }
+    bool prefetch_ok = true;
     for (int x = 0; x < kNExp; ++x) {
         const int count = begin[x + 1];
         begin[x + 1] += begin[x];
@@ -1967,9 +1968,15 @@ ak_status take_routes(Q4Engine& e, WidePass& wp, int b) {
             } else {
                 at.at[x] = At::kMissing;
                 at.tier[x] = ex.ram.find(key) ? HYPERBURN_TIER_RAM : HYPERBURN_TIER_FILE;
-                if (ex.ram.place_of[key] < 0) {
+                if (prefetch_ok && ex.ram.place_of[key] < 0) {
                     const int place = ram_place(e, at.layer, layer_expert_bytes(e.m.layers[at.layer]));
-                    if (place >= 0) (void)submit_expert(e, at.layer, x, place);  // if refused, read directly later
+                    if (place >= 0) {
+                        if (submit_expert(e, at.layer, x, place)) {
+                            ex.ram.places[place].last = 0;  // wide-pass prefetch; decode use sets last > 0
+                        } else {
+                            prefetch_ok = false;  // stop evicting RAM places if the queue is refusing parts
+                        }
+                    }
                 }
             }
         }

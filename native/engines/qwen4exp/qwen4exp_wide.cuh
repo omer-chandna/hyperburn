@@ -284,8 +284,9 @@ int next_slot(Q4Engine& e, const WidePass& wp, bool steal) {
 // A place in the RAM tier for an expert of `bytes` from the files:
 // 1. An empty place.
 // 2. Else one whose expert is safely in VRAM as well (so VRAM + RAM hold more unique experts).
-// 3. Else the coldest RAM place from an already-finished layer (< layer), or failing that any other layer (!= layer),
-//    so take_routes can prefetch file experts asynchronously in parallel instead of stalling on QD=1 sync reads.
+// 3. Else the coldest startup/wide-pass RAM place (`p.last == 0`) from an already-finished layer (< layer),
+//    so take_routes can prefetch file experts asynchronously in parallel without evicting future layers'
+//    RAM experts (> layer) or experts touched by decode/verify (`p.last > 0`).
 int ram_place(Q4Engine& e, int layer, uint64_t bytes) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
@@ -294,8 +295,6 @@ int ram_place(Q4Engine& e, int layer, uint64_t bytes) {
     float most_dup = -1.f;
     int best_past = -1;
     float least_past = 1e30f;
-    int best_other = -1;
-    float least_other = 1e30f;
     for (size_t i = 0; i < ex.ram.places.size(); ++i) {
         const hyperburn::RamPlace& p = ex.ram.places[i];
         if (p.bytes != bytes || p.copying || p.reading > 0) continue;
@@ -312,19 +311,14 @@ int ram_place(Q4Engine& e, int layer, uint64_t bytes) {
             }
             continue;
         }
-        if (owner_layer < layer) {
-            if (worth < least_past) {
-                least_past = worth;
-                best_past = static_cast<int>(i);
-            }
-        } else if (worth < least_other) {
-            least_other = worth;
-            best_other = static_cast<int>(i);
+        if (p.last > 0 || owner_layer >= layer) continue;
+        if (worth < least_past) {
+            least_past = worth;
+            best_past = static_cast<int>(i);
         }
     }
     if (best_dup >= 0) return best_dup;
-    if (best_past >= 0) return best_past;
-    return best_other;
+    return best_past;
 }
 
 // The next staging slot that no copy reads.
