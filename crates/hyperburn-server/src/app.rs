@@ -24,7 +24,9 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio_stream::StreamExt;
 
 use crate::anthropic::{AnthropicError, SseState, message_json, to_chat};
-use crate::model::{Event, Hook, Job, ModelSource, Msg, Route, ServeError, ServerConfig, spawn};
+use crate::model::{
+    Event, Hook, Job, ModelSource, Msg, Route, ServeError, ServerConfig, ServerStats, spawn,
+};
 use crate::openai::{ApiError, ChatRequest, openai_render};
 use crate::proxy::{Meter, TapFormat, Upstream};
 use crate::render::MsgStream;
@@ -121,6 +123,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(health))
         .route("/health", get(health))
+        .route("/hyperburn/stats", get(stats))
         .route("/v1/models", get(models))
         .route("/models", get(models))
         .route("/v1/chat/completions", post(chat))
@@ -379,6 +382,82 @@ async fn health() -> impl IntoResponse {
     axum::Json(json!({"status": "ok"}))
 }
 
+fn tier_rates(hits: [u64; 3]) -> Value {
+    let total = hits[0].saturating_add(hits[1]).saturating_add(hits[2]);
+    let frac = |n: u64| {
+        if total == 0 {
+            0.0
+        } else {
+            n as f64 / total as f64
+        }
+    };
+    json!({
+        "vram": frac(hits[0]),
+        "ram": frac(hits[1]),
+        "file": frac(hits[2]),
+    })
+}
+
+fn stats_json(st: ServerStats) -> Value {
+    if !st.loaded {
+        return json!({ "loaded": false });
+    }
+    let experts = st.experts.map(|ex| {
+        let layers: Vec<Value> = ex
+            .layer_hits
+            .iter()
+            .enumerate()
+            .map(|(layer, &lh)| {
+                json!({
+                    "layer": layer,
+                    "hits": { "vram": lh[0], "ram": lh[1], "file": lh[2] },
+                    "hit_rate": tier_rates(lh),
+                })
+            })
+            .collect();
+        json!({
+            "hits": { "vram": ex.hits[0], "ram": ex.hits[1], "file": ex.hits[2] },
+            "hit_rate": tier_rates(ex.hits),
+            "bytes_in": { "vram": ex.bytes_in[0], "ram": ex.bytes_in[1], "file": ex.bytes_in[2] },
+            "stall_ms": ex.stall_ms,
+            "cpu_ms": ex.cpu_ms,
+            "cpu_uses": ex.cpu_uses,
+            "promoted": ex.promoted,
+            "lookahead_runs": ex.lookahead_runs,
+            "predicted": ex.predicted,
+            "predicted_used": ex.predicted_used,
+            "direct_reads": ex.direct_reads,
+            "file_waits": ex.file_waits,
+            "file_wait_ms": ex.file_wait_ms,
+            "ram_pinned_bytes": ex.ram_pinned_bytes,
+            "ram_pageable_bytes": ex.ram_pageable_bytes,
+            "layers": layers,
+        })
+    });
+    json!({
+        "loaded": true,
+        "model": st.model,
+        "engine": st.engine,
+        "ctx": st.ctx,
+        "vram_bytes": st.vram_bytes,
+        "experts": experts,
+    })
+}
+
+async fn stats(State(s): State<AppState>) -> Response {
+    if s.stopping.load(Ordering::SeqCst) {
+        return ApiError::unavailable("the server is shutting down").into_response();
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if s.queue.send(Job::Stats { tx }).is_err() {
+        return ApiError::server("the engine thread is not running").into_response();
+    }
+    match rx.await {
+        Ok(st) => axum::Json(stats_json(st)).into_response(),
+        Err(_) => ApiError::unavailable("the server is shutting down").into_response(),
+    }
+}
+
 fn not_found() -> ApiError {
     let mut e = ApiError::invalid("not found");
     e.status = StatusCode::NOT_FOUND;
@@ -528,7 +607,13 @@ async fn chat(
     let (tx, mut rx) = unbounded_channel();
     // Before the send: once queued, the engine thread may take the job (and report it started).
     (s.hook)(Event::Enqueued);
-    if s.queue.send(Job { req, tx }).is_err() {
+    if s.queue
+        .send(Job::Chat {
+            req: Box::new(req),
+            tx,
+        })
+        .is_err()
+    {
         return ApiError::server("the engine thread is not running").into_response();
     }
     // Dropping `rx` (the client left) is how the engine thread learns to stop.
@@ -665,7 +750,10 @@ fn enqueue(
     // Before the send: once queued, the engine thread may take the job (and report it started).
     (s.hook)(Event::Enqueued);
     s.queue
-        .send(Job { req, tx })
+        .send(Job::Chat {
+            req: Box::new(req),
+            tx,
+        })
         .map_err(|_| ApiError::server("the engine thread is not running"))?;
     Ok(rx)
 }

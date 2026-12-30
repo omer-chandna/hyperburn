@@ -263,6 +263,10 @@ async fn a_request_after_a_disconnect_equals_a_fresh_one() {
         || (),
     ));
 
+    let r = request(addr, "GET", "/hyperburn/stats", None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json().await, json!({"loaded": false}));
+
     let ask = |question: &str, max_tokens: u32| {
         json!({"model": "qwen4", "temperature": 0, "max_tokens": max_tokens, "messages": [
             {"role": "system", "content": "You are a terse assistant for a Rust code base. ".repeat(12)},
@@ -277,6 +281,32 @@ async fn a_request_after_a_disconnect_equals_a_fresh_one() {
             .unwrap()
     };
     assert_eq!(cached(&fresh), 0);
+
+    // Check /hyperburn/stats on live MoE engine: per-layer tier hits, bytes moved, stall and CPU time.
+    let r = request(addr, "GET", "/hyperburn/stats", None).await;
+    assert_eq!(r.status, 200);
+    let st = r.json().await;
+    assert_eq!(st["loaded"], true, "{st}");
+    assert_eq!(st["model"], "qwen4");
+    assert_eq!(st["engine"], "qwen4exp");
+    assert!(st["vram_bytes"].as_u64().unwrap() > 0);
+    let ex = &st["experts"];
+    let total_hits = ex["hits"]["vram"].as_u64().unwrap()
+        + ex["hits"]["ram"].as_u64().unwrap()
+        + ex["hits"]["file"].as_u64().unwrap();
+    assert!(total_hits > 0, "expected expert hits: {st}");
+    assert!(ex["stall_ms"].as_f64().unwrap() >= 0.0);
+    assert!(ex["cpu_ms"].as_f64().unwrap() >= 0.0);
+    assert!(ex["bytes_in"]["ram"].is_u64() && ex["bytes_in"]["file"].is_u64());
+    let layers = ex["layers"].as_array().expect("per-layer stats");
+    assert_eq!(layers.len(), 41, "40 trunk + 1 draft MoE layer");
+    let rate_sum = layers[0]["hit_rate"]["vram"].as_f64().unwrap()
+        + layers[0]["hit_rate"]["ram"].as_f64().unwrap()
+        + layers[0]["hit_rate"]["file"].as_f64().unwrap();
+    assert!(
+        (rate_sum - 1.0).abs() < 1e-6,
+        "layer 0 hit rates should sum to 1: {rate_sum}"
+    );
 
     tracking.store(true, Ordering::Relaxed);
     let mut long = ask("Explain ownership at length.", 2000);

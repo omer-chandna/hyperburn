@@ -1089,3 +1089,75 @@ async fn sampling_reaches_the_engine_across_all_apis_and_uses_file_defaults() {
         content(&greedy)
     );
 }
+
+#[tokio::test]
+async fn hyperburn_stats_reports_idle_and_loaded_state() {
+    let addr = start(config(8192), None).await;
+
+    // Before any request loads a model, stats reports idle without triggering a load.
+    let r = request(addr, "GET", "/hyperburn/stats", None).await;
+    assert_eq!(r.status, 200);
+    let idle = r.json().await;
+    assert_eq!(idle, json!({"loaded": false}));
+
+    // After serving a completion, stats reports the loaded model and engine (dense toy => null experts).
+    let (st, _) = post_json(addr, "/v1/chat/completions", &chat("hi", 8)).await;
+    assert_eq!(st, 200);
+    let r = request(addr, "GET", "/hyperburn/stats", None).await;
+    assert_eq!(r.status, 200);
+    let loaded = r.json().await;
+    assert_eq!(loaded["loaded"], true);
+    assert_eq!(loaded["model"], "toy-a");
+    assert_eq!(loaded["engine"], "toy");
+    assert_eq!(loaded["ctx"], 8192);
+    assert!(loaded["vram_bytes"].is_u64());
+    assert!(loaded["experts"].is_null());
+
+    // Loopback DNS-rebinding guard still applies to /hyperburn/stats.
+    let r = request_with(
+        addr,
+        "GET",
+        "/hyperburn/stats",
+        None,
+        Some("evil.example"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403);
+}
+
+#[tokio::test]
+async fn hyperburn_stats_polling_does_not_delay_idle_unload() {
+    let mut cfg = config(8192);
+    cfg.idle_unload = Duration::from_millis(200);
+    let (tx, rx) = channel();
+    let hook: Hook = Arc::new(move |ev| {
+        if matches!(ev, Event::Unloaded) {
+            let _ = tx.send(());
+        }
+    });
+    let addr = start(cfg, Some(hook)).await;
+    let (st, _) = post_json(addr, "/v1/chat/completions", &chat("hi", 4)).await;
+    assert_eq!(st, 200);
+    // Poll /hyperburn/stats repeatedly across the idle window; model must still unload.
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let r = request(addr, "GET", "/hyperburn/stats", None).await;
+        assert_eq!(r.status, 200);
+        if rx.try_recv().is_ok() {
+            let after = request(addr, "GET", "/hyperburn/stats", None)
+                .await
+                .json()
+                .await;
+            assert_eq!(after, json!({"loaded": false}));
+            return;
+        }
+    }
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("idle model did not unload while /hyperburn/stats was polled");
+    let after = request(addr, "GET", "/hyperburn/stats", None)
+        .await
+        .json()
+        .await;
+    assert_eq!(after, json!({"loaded": false}));
+}
