@@ -911,6 +911,7 @@ fn connect(e: &Env, home: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("T3CODE_HOME")
         .arg("connect")
         .args(args)
         .assert()
@@ -1890,4 +1891,339 @@ fn service_status_logs_and_lifecycle_when_not_installed() {
 
     let uninstall = stdout(&e.cmd().args(["service", "uninstall"]).assert().success());
     assert!(uninstall.contains("not installed"), "{uninstall}");
+}
+
+#[test]
+fn connect_t3code_writes_isolated_opencode_settings_and_undo_restores() {
+    let (e, home) = connect_env();
+    let t3_dir = home.join(".t3").join("userdata");
+    fs::create_dir_all(&t3_dir).unwrap();
+    let orig_settings = "{\n  // keep my t3 comment\n  \"enablePreviewTunnel\": false\n}\n";
+    fs::write(t3_dir.join("settings.json"), orig_settings).unwrap();
+
+    let a = connect(
+        &e,
+        &home,
+        &["t3code", "--model", "qwen4-35b-a3b:Q4_K_M", "--port", "1"],
+    )
+    .success();
+    let out = stdout(&a);
+    assert!(
+        out.contains("providerInstances") || out.contains("hyperburn/qwen4-35b-a3b:Q4_K_M"),
+        "{out}"
+    );
+    assert!(out.contains("enablePreviewTunnel"), "{out}");
+
+    // Isolated OpenCode config is locked to enabled_providers=["hyperburn"] with timeout=false.
+    let oc_path = e
+        .home
+        .join("profiles")
+        .join("t3code")
+        .join("config")
+        .join("opencode")
+        .join("opencode.json");
+    let oc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&oc_path).unwrap()).unwrap();
+    assert_eq!(oc["enabled_providers"], serde_json::json!(["hyperburn"]));
+    assert_eq!(oc["model"], "hyperburn/qwen4-35b-a3b:Q4_K_M");
+    assert_eq!(oc["provider"]["hyperburn"]["options"]["timeout"], false);
+    assert_eq!(
+        oc["provider"]["hyperburn"]["options"]["headers"]["X-Hyperburn-Agent"],
+        "t3code"
+    );
+
+    // T3 settings.json keeps the user's comment and registers providerInstances.hyperburn.
+    let settings_raw = fs::read_to_string(t3_dir.join("settings.json")).unwrap();
+    assert!(
+        settings_raw.contains("// keep my t3 comment"),
+        "{settings_raw}"
+    );
+    assert!(
+        settings_raw.contains("\"driver\": \"opencode\""),
+        "{settings_raw}"
+    );
+    assert!(
+        settings_raw.contains("\"OPENCODE_DISABLE_MODELS_FETCH\""),
+        "{settings_raw}"
+    );
+
+    // Global ~/.claude/CLAUDE.md gets the t3code delegation block without touching settings.json.
+    let claude_md = fs::read_to_string(home.join(".claude").join("CLAUDE.md")).unwrap();
+    assert!(claude_md.contains("delegate_task"), "{claude_md}");
+    assert!(!home.join(".claude").join("settings.json").exists());
+
+    // --status lists t3code connected.
+    let status = stdout(&connect(&e, &home, &["--status"]).success());
+    let row = status
+        .lines()
+        .find(|l| l.starts_with("t3code"))
+        .unwrap_or_else(|| panic!("{status}"));
+    assert!(
+        row.contains("qwen4-35b-a3b:Q4_K_M") && row.contains("down"),
+        "{row}"
+    );
+
+    // --undo restores settings.json byte-identically and removes generated files.
+    connect(&e, &home, &["t3code", "--undo"]).success();
+    assert_eq!(
+        fs::read_to_string(t3_dir.join("settings.json")).unwrap(),
+        orig_settings
+    );
+    assert!(!oc_path.exists());
+    assert!(!home.join(".claude").join("CLAUDE.md").exists());
+}
+
+#[test]
+fn connect_t3code_respects_t3code_home_and_min_ctx() {
+    let (e, home) = connect_env();
+    let custom_t3 = e.empty_dir("custom_t3");
+    let run_t3 = |args: &[&str]| {
+        e.cmd()
+            .env("HYPERBURN_AGENT_HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env("T3CODE_HOME", &custom_t3)
+            .args(args)
+            .assert()
+    };
+
+    // Context below 16384 is refused for OpenCode v2's ~6K prefix; --project is refused on t3code.
+    connect(&e, &home, &["t3code", "--model", "m", "--project"]).failure();
+    run_t3(&["connect", "t3code", "--model", "m", "--ctx", "8192"])
+        .failure()
+        .stderr(predicate::str::contains("16384"));
+
+    // Existing foreign providerInstances.hyperburn refuses without --force, succeeds with --force,
+    // and --undo restores the original settings.json byte-identically.
+    let ud = custom_t3.join("userdata");
+    fs::create_dir_all(&ud).unwrap();
+    let foreign =
+        "{\n  \"providerInstances\": {\n    \"hyperburn\": { \"driver\": \"custom\" }\n  }\n}\n";
+    fs::write(ud.join("settings.json"), foreign).unwrap();
+    run_t3(&["connect", "t3code", "--model", "m", "--port", "1"])
+        .failure()
+        .stderr(predicate::str::contains("--force"));
+    run_t3(&[
+        "connect", "t3code", "--model", "m", "--port", "1", "--force",
+    ])
+    .success();
+    assert!(ud.join("settings.json").is_file());
+    assert!(!home.join(".t3").exists());
+    run_t3(&["connect", "t3code", "--undo"]).success();
+    assert_eq!(
+        fs::read_to_string(ud.join("settings.json")).unwrap(),
+        foreign
+    );
+}
+
+#[test]
+fn connect_t3code_coexists_with_claude_code_on_shared_claude_md() {
+    let (e, home) = connect_env();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    let mine = "# My instructions\nKeep responses concise.\n";
+    fs::write(home.join(".claude").join("CLAUDE.md"), mine).unwrap();
+
+    connect(
+        &e,
+        &home,
+        &["claude-code", "--model", "m", "--port", "1", "--yes"],
+    )
+    .success();
+    connect(&e, &home, &["t3code", "--model", "m", "--port", "1"]).success();
+    let both = fs::read_to_string(home.join(".claude").join("CLAUDE.md")).unwrap();
+    assert!(
+        both.contains("hyperburn-connect:begin claude-code"),
+        "{both}"
+    );
+    assert!(both.contains("hyperburn-connect:begin t3code"), "{both}");
+
+    // Undo claude-code first: t3code block and user text remain intact.
+    connect(&e, &home, &["claude-code", "--undo"]).success();
+    let after_cc = fs::read_to_string(home.join(".claude").join("CLAUDE.md")).unwrap();
+    assert!(!after_cc.contains("claude-code"), "{after_cc}");
+    assert!(
+        after_cc.contains("hyperburn-connect:begin t3code"),
+        "{after_cc}"
+    );
+    assert!(after_cc.contains("# My instructions"), "{after_cc}");
+
+    // Undo t3code: restores user's original CLAUDE.md byte-identically.
+    connect(&e, &home, &["t3code", "--undo"]).success();
+    assert_eq!(
+        fs::read_to_string(home.join(".claude").join("CLAUDE.md")).unwrap(),
+        mine
+    );
+}
+
+#[test]
+fn connect_orca_prepares_isolated_profiles_and_undo_removes_them() {
+    let (e, home) = connect_env();
+    // --project is rejected on orca; --claude-profile is rejected on opencode.
+    connect(&e, &home, &["orca", "--model", "m", "--project"]).failure();
+    connect(&e, &home, &["opencode", "--model", "m", "--claude-profile"]).failure();
+
+    let a = connect(
+        &e,
+        &home,
+        &["orca", "--model", "qwen4-35b-a3b:Q4_K_M", "--port", "1"],
+    )
+    .success();
+    let out = stdout(&a);
+    assert!(out.contains("customAcpAgents"), "{out}");
+    assert!(out.contains("orca orchestration worker-start"), "{out}");
+    assert!(!out.contains("customCliAgents"), "{out}");
+
+    let oc_path = e
+        .home
+        .join("profiles")
+        .join("orca")
+        .join("opencode")
+        .join("opencode.json");
+    let oc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&oc_path).unwrap()).unwrap();
+    assert_eq!(oc["enabled_providers"], serde_json::json!(["hyperburn"]));
+    assert_eq!(oc["provider"]["hyperburn"]["options"]["timeout"], false);
+    assert_eq!(
+        oc["provider"]["hyperburn"]["options"]["headers"]["X-Hyperburn-Agent"],
+        "orca"
+    );
+    assert!(!home.join(".claude").exists());
+
+    connect(&e, &home, &["orca", "--undo"]).success();
+    assert!(!oc_path.exists());
+
+    // Toggle --claude-profile off -> on -> off against a live dummy listener to verify
+    // restart hints and cleanup of previously managed isolated Claude profile files.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_str = listener.local_addr().unwrap().port().to_string();
+
+    connect(
+        &e,
+        &home,
+        &[
+            "orca",
+            "--model",
+            "qwen4-35b-a3b:Q4_K_M",
+            "--port",
+            &port_str,
+        ],
+    )
+    .success();
+    let iso_claude = e.home.join("profiles").join("orca").join("claude");
+    assert!(!iso_claude.join("settings.json").exists());
+
+    // Toggle ON while already connected: creates isolated Claude files and prints restart hint.
+    let on = connect(
+        &e,
+        &home,
+        &[
+            "orca",
+            "--model",
+            "qwen4-35b-a3b:Q4_K_M",
+            "--port",
+            &port_str,
+            "--claude-profile",
+            "--yes",
+        ],
+    )
+    .success();
+    let out_on = stdout(&on);
+    assert!(out_on.contains("customCliAgents"), "{out_on}");
+    assert!(out_on.contains("CLAUDE_CONFIG_DIR"), "{out_on}");
+    assert!(out_on.contains("starts forwarding"), "{out_on}");
+    assert!(iso_claude.join("settings.json").is_file());
+    assert!(
+        iso_claude
+            .join("agents")
+            .join("hyperburn-coder.md")
+            .is_file()
+    );
+    assert!(iso_claude.join("CLAUDE.md").is_file());
+    assert!(!home.join(".claude").exists());
+
+    // Toggle OFF: cleanly removes isolated Claude profile files and advises stopping forwarding.
+    let off = connect(
+        &e,
+        &home,
+        &[
+            "orca",
+            "--model",
+            "qwen4-35b-a3b:Q4_K_M",
+            "--port",
+            &port_str,
+        ],
+    )
+    .success();
+    let out_off = stdout(&off);
+    assert!(out_off.contains("stop Anthropic forwarding"), "{out_off}");
+    assert!(!iso_claude.join("settings.json").exists());
+    assert!(
+        !iso_claude
+            .join("agents")
+            .join("hyperburn-coder.md")
+            .exists()
+    );
+    assert!(!iso_claude.join("CLAUDE.md").exists());
+    assert!(oc_path.is_file());
+    drop(listener);
+
+    connect(&e, &home, &["orca", "--undo"]).success();
+    assert!(!oc_path.exists());
+}
+
+#[test]
+fn usage_reports_t3code_and_orca_rows() {
+    let e = Env::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let lines = [
+        serde_json::json!({
+            "ts": now - 40, "agent": "t3code", "model": "Qwen4-35B-A3B",
+            "served": "local", "input": 120, "cache_read": 6000, "cache_write": 0, "output": 340
+        }),
+        serde_json::json!({
+            "ts": now - 20, "agent": "orca", "model": "Qwen4-35B-A3B",
+            "served": "local", "input": 95, "cache_read": 4200, "cache_write": 0, "output": 210
+        }),
+    ];
+    let log: String = lines.iter().map(|v| format!("{v}\n")).collect();
+    fs::create_dir_all(&e.home).unwrap();
+    fs::write(e.home.join("usage.jsonl"), log).unwrap();
+
+    let table = stdout(&e.cmd().args(["usage", "--since", "1h"]).assert().success());
+    assert!(
+        table
+            .lines()
+            .any(|l| l.starts_with("t3code") && l.contains("340")),
+        "{table}"
+    );
+    assert!(
+        table
+            .lines()
+            .any(|l| l.starts_with("orca") && l.contains("210")),
+        "{table}"
+    );
+
+    let json_out = stdout(
+        &e.cmd()
+            .args(["usage", "--since", "1h", "--models", "--json"])
+            .assert()
+            .success(),
+    );
+    let arr: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    let rows = arr.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{arr}");
+    assert!(
+        rows.iter()
+            .any(|r| r["agent"] == "t3code" && r["local"]["output"] == 340),
+        "{arr}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["agent"] == "orca" && r["local"]["output"] == 210),
+        "{arr}"
+    );
 }

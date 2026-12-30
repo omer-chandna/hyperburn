@@ -2,10 +2,10 @@
 
 use crate::connect::claude_code::{self, Answer};
 use crate::connect::store::{ConnectError, Outcome, Store};
-use crate::connect::{self, Meta, Scope, codex, opencode};
+use crate::connect::{self, Meta, Scope, codex, opencode, orca, t3code};
 use crate::model_source::CliModelSource;
 use crate::{commands, paths, table};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
 use hyperburn_server::ModelSource;
 use std::io::IsTerminal;
@@ -33,6 +33,9 @@ pub struct Args {
     /// Use OpenAI API key upstream (https://api.openai.com/v1) for Codex instead of ChatGPT login.
     #[arg(long, conflicts_with_all = ["undo", "status"])]
     api_key: bool,
+    /// Also prepare an isolated Claude Code profile for Orca (leaves global ~/.claude untouched).
+    #[arg(long, conflicts_with_all = ["undo", "status"])]
+    claude_profile: bool,
     /// Overwrite files and settings that hyperburn did not write.
     #[arg(long, conflicts_with_all = ["undo", "status"])]
     force: bool,
@@ -52,25 +55,37 @@ enum Agent {
     Opencode,
     ClaudeCode,
     Codex,
+    T3code,
+    Orca,
 }
 
 impl Agent {
-    const ALL: [Agent; 3] = [Agent::Opencode, Agent::ClaudeCode, Agent::Codex];
+    const ALL: [Agent; 5] = [
+        Agent::Opencode,
+        Agent::ClaudeCode,
+        Agent::Codex,
+        Agent::T3code,
+        Agent::Orca,
+    ];
 
     fn id(self) -> &'static str {
         match self {
             Agent::Opencode => opencode::ID,
             Agent::ClaudeCode => claude_code::ID,
             Agent::Codex => codex::ID,
+            Agent::T3code => t3code::ID,
+            Agent::Orca => orca::ID,
         }
     }
 
     /// The smallest context the coder can work in: its fixed prefix (instructions and tools) is about 4K tokens
-    /// in OpenCode and 7K in Claude Code / Codex (spec §10), and it needs room left to read code and answer
-    /// (Hyperburn keeps 1024 tokens for the answer of a Messages / Responses request).
+    /// in OpenCode v1, ~6K in OpenCode v2 (used by T3 Code and Orca), and ~7K in Claude Code / Codex
+    /// (spec §10, §12), and it needs room left to read code and answer (Hyperburn keeps 1024 tokens for the
+    /// answer of a Messages / Responses request).
     fn min_ctx(self) -> (u64, &'static str) {
         match self {
             Agent::Opencode => (8192, "4K"),
+            Agent::T3code | Agent::Orca => (16384, "6K"),
             Agent::ClaudeCode | Agent::Codex => (16384, "7K"),
         }
     }
@@ -137,6 +152,18 @@ pub fn run(args: Args) -> Result<()> {
     if args.api_key && !matches!(agent, Agent::Codex) {
         bail!("--api-key is only used with `hyperburn connect codex`");
     }
+    if args.claude_profile && !matches!(agent, Agent::Orca) {
+        bail!("--claude-profile is only used with `hyperburn connect orca`");
+    }
+    if args.project && matches!(agent, Agent::T3code) {
+        bail!(
+            "--project is not used with `hyperburn connect t3code`; T3 Code `providerInstances` \
+             live in user-level ~/.t3/userdata/settings.json"
+        );
+    }
+    if args.project && matches!(agent, Agent::Orca) {
+        bail!("--project is not used with `hyperburn connect orca`; Orca profiles are host-level");
+    }
     let scope = scope(args.project)?;
     let key = connect::key(agent.id(), &scope);
     let store = Store::new(paths::connect_dir());
@@ -169,6 +196,11 @@ pub fn run(args: Args) -> Result<()> {
 
     let mut save_accept = false;
     let mut meta_upstream: Option<String> = None;
+    let orca_profile_dir = if matches!(agent, Agent::Orca) {
+        Some(abs_path(paths::profiles_dir().join(orca::ID))?)
+    } else {
+        None
+    };
     let edits = match agent {
         Agent::Opencode => opencode::edits(&scope, &model, port, ctx),
         Agent::ClaudeCode => {
@@ -185,10 +217,43 @@ pub fn run(args: Args) -> Result<()> {
             let codex_dir = codex::codex_home(&agent_home()?);
             codex::edits(&scope, &codex_dir, &model, port)
         }
+        Agent::T3code => {
+            let home = agent_home()?;
+            let t3_dir = t3code::t3_home(&home);
+            let codex_dir = codex::codex_home(&home);
+            let profile_dir = abs_path(paths::profiles_dir().join(t3code::ID))?;
+            t3code::edits(&scope, &t3_dir, &codex_dir, &profile_dir, &model, port, ctx)
+        }
+        Agent::Orca => {
+            if args.claude_profile {
+                save_accept = accept_feature_loss(accepted, args.yes)?;
+                meta_upstream = Some(commands::serve::ANTHROPIC_API.to_string());
+            }
+            let profile_dir = orca_profile_dir.as_deref().expect("orca profile dir");
+            orca::edits(profile_dir, &model, port, ctx, args.claude_profile)
+        }
     };
-    let was_connected = store.status(&key).is_some();
+    let prev_meta = store.status(&key);
+    let was_connected = prev_meta.is_some();
+    let was_forwarding = prev_meta.as_ref().is_some_and(|m| m.upstream.is_some());
+    // When Orca drops --claude-profile on a reconnect, cleanly remove the previously managed
+    // isolated Claude profile files via undo (preserving any user edits) before rewriting OpenCode.
+    let mut dropped_orca_claude = false;
+    if matches!(agent, Agent::Orca)
+        && was_forwarding
+        && !args.claude_profile
+        && let Ok(report) = store.undo(&key)
+    {
+        for (path, reason) in &report.kept {
+            eprintln!(
+                "kept {}: {reason}; remove the hyperburn entries by hand",
+                path.display()
+            );
+        }
+        dropped_orca_claude = true;
+    }
     let meta = Meta {
-        model,
+        model: model.clone(),
         port,
         ctx,
         scope: scope_dir(&scope),
@@ -253,6 +318,66 @@ pub fn run(args: Args) -> Result<()> {
                         }
                     }
                 }
+                Agent::T3code => {
+                    println!(
+                        "T3 Code now has a locked `hyperburn` provider instance (hyperburn/{model}) backed by \
+                         OpenCode. Frontier Claude Code and Codex threads stay direct on Anthropic/OpenAI with \
+                         no gateway feature loss and delegate coding tasks via `delegate_task`."
+                    );
+                    println!(
+                        "Tip: if you use T3 Connect remotely, set \"enablePreviewTunnel\": false in T3 Code's \
+                         settings.json to prevent remote preview tunnels from reaching loopback ports."
+                    );
+                }
+                Agent::Orca => {
+                    let profile_dir = orca_profile_dir.as_deref().expect("orca profile dir");
+                    let acp =
+                        serde_json::to_string_pretty(&orca::custom_acp_agent_snippet(profile_dir))
+                            .unwrap_or_default();
+                    println!(
+                        "Orca host settings live in Orca's SQLite profile DB (Hyperburn never edits it \
+                         directly). Add this entry under Orca Settings -> Agents (customAcpAgents) for a \
+                         locked local Hyperburn Structured Chat worker:\n{acp}"
+                    );
+                    println!(
+                        "Or delegate from any frontier worktree via Orca CLI:\n  \
+                         orca orchestration worker-start --worktree new-child --agent hyperburn\n  \
+                         (or with `--agent opencode --model hyperburn/{model}` if you also ran \
+                         `hyperburn connect opencode`)"
+                    );
+                    if args.claude_profile {
+                        let cli = serde_json::to_string_pretty(&orca::custom_cli_claude_snippet(
+                            profile_dir,
+                        ))
+                        .unwrap_or_default();
+                        println!(
+                            "Isolated Claude Code profile ready (global ~/.claude untouched). Add under \
+                             customCliAgents (do not put ANTHROPIC_BASE_URL in Orca Project envVars, which \
+                             Orca strips):\n{cli}"
+                        );
+                        if !was_forwarding && server_up(port) {
+                            if service_installed_here() {
+                                println!(
+                                    "restart the service so it starts forwarding: hyperburn service restart"
+                                );
+                            } else {
+                                println!("restart hyperburn serve so it starts forwarding");
+                            }
+                        }
+                    } else if dropped_orca_claude && server_up(port) {
+                        if service_installed_here() {
+                            println!(
+                                "removed isolated Orca Claude profile; restart the service to stop \
+                                 Anthropic forwarding: hyperburn service restart"
+                            );
+                        } else {
+                            println!(
+                                "removed isolated Orca Claude profile; restart hyperburn serve to stop \
+                                 Anthropic forwarding"
+                            );
+                        }
+                    }
+                }
                 Agent::Opencode => {}
             }
         }
@@ -292,6 +417,10 @@ fn service_installed_here() -> bool {
         .flatten()
         .is_some()
         && crate::service::is_installed()
+}
+
+fn abs_path(p: PathBuf) -> Result<PathBuf> {
+    std::path::absolute(&p).with_context(|| format!("resolving {}", p.display()))
 }
 
 /// Tells the user which Claude Code features stop working behind a gateway, and goes on only if they accept:
