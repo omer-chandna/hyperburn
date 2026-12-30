@@ -270,18 +270,31 @@ pub async fn bind(cfg: &ServerConfig) -> Result<TcpListener, ServeError> {
 /// How long the shutdown after the first Ctrl-C may take before the process quits anyway.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
-/// Serves on an already bound listener until Ctrl-C (see [`serve_until`]). A second Ctrl-C, or a
-/// shutdown that takes longer than 10 s, exits the process.
+/// Waits for Ctrl-C (all platforms) or SIGTERM (Unix) so `systemd`/`launchd` stops drain cleanly.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Serves on an already bound listener until Ctrl-C or SIGTERM (see [`serve_until`]). A second
+/// signal, or a shutdown that takes longer than 10 s, exits the process.
 pub async fn serve_listener(
     listener: TcpListener,
     cfg: ServerConfig,
     source: Arc<dyn ModelSource>,
 ) -> Result<(), ServeError> {
     let state = AppState::new(&cfg, source)?;
-    let ctrl_c = || async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    serve_until(listener, state, ctrl_c, SHUTDOWN_GRACE, || {
+    serve_until(listener, state, shutdown_signal, SHUTDOWN_GRACE, || {
         eprintln!("[serve] quitting without waiting for the engine");
         std::process::exit(130)
     })
