@@ -253,6 +253,7 @@ int main(int argc, char** argv) {
         t[kTExpertCompute] = compute;
         t[kTPfCols] = pf_cols;
         t[kTSnapshotSlots] = 0;
+        t[kTKvMode] = kKvFp16;  // check_draft reads fp16 L.kc / L.vc directly against the scalar fp16 reference
         hyperburn_engine* eng = nullptr;
         hyperburn_model_info info{};
         need(desc.create(argv[1], 64, t.data(), &pl, &io, &eng, &info) == HYPERBURN_OK, "create");

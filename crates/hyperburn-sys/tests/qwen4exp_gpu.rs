@@ -845,14 +845,16 @@ fn qwen4exp_placement_does_not_change_bits() {
         .prompt_tokens;
     let want = pinned_sha("implement");
     let sha_of = |pl: &Placement, overrides: &[(&str, i32)]| {
-        let mut eng = create_with_placement(&desc, MAX_SEQ, overrides, pl);
+        let mut set = vec![("kv_mode", 0)];
+        set.extend_from_slice(overrides);
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &set, pl);
         prefill_sha(&mut eng, prompt)
     };
 
     // 1. The planner's default placement on this machine (no RAM budget): the largest RAM tier the
     //    free RAM allows, in pinned memory up to the cap. What no longer fits when the engine
     //    allocates it is demoted to the file tier.
-    let plan_pl = planned_placement(&desc, MAX_SEQ, &[], None);
+    let plan_pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], None);
     let n_ram = plan_pl
         .expert_tier
         .iter()
@@ -882,7 +884,7 @@ fn qwen4exp_placement_does_not_change_bits() {
 
     // 4. A RAM budget forcing about a third of the experts to the file tier (2/3 of 20.15 GB),
     //    with a one-layer cache and lfu_age = 64 (aging never changes bits either).
-    let mut split_pl = planned_placement(&desc, MAX_SEQ, &[], Some(13_432_957_610));
+    let mut split_pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(13_432_957_610));
     let n_file = split_pl
         .expert_tier
         .iter()
@@ -918,9 +920,14 @@ fn qwen4exp_pin_refusal_demotes_to_the_file_tier() {
         .expect("implement")
         .prompt_tokens;
     let want = pinned_sha("implement");
-    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
     let run = |limit_mib: i32| {
-        let mut eng = create_with_placement(&desc, MAX_SEQ, &[("pin_limit_mib", limit_mib)], &pl);
+        let mut eng = create_with_placement(
+            &desc,
+            MAX_SEQ,
+            &[("kv_mode", 0), ("pin_limit_mib", limit_mib)],
+            &pl,
+        );
         let sha = prefill_sha(&mut eng, prompt);
         (sha, eng.expert_stats().expect("expert_stats"))
     };
@@ -963,8 +970,12 @@ fn qwen4exp_pin_refusal_demotes_to_the_file_tier() {
     let total = pl.ram_expert_bytes;
     mixed.ram_expert_bytes = total - mixed.ram_pageable_bytes;
     for limit_mib in [2048, 1] {
-        let mut eng =
-            create_with_placement(&desc, MAX_SEQ, &[("pin_limit_mib", limit_mib)], &mixed);
+        let mut eng = create_with_placement(
+            &desc,
+            MAX_SEQ,
+            &[("kv_mode", 0), ("pin_limit_mib", limit_mib)],
+            &mixed,
+        );
         assert_eq!(prefill_sha(&mut eng, prompt), want, "{limit_mib} MiB");
         let st = eng.expert_stats().expect("expert_stats");
         let limit = (limit_mib as u64) << 20;
@@ -1005,7 +1016,7 @@ fn qwen4exp_ordinary_ram_does_not_change_bits() {
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
     let pinned_logits = pinned_sha("implement");
-    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
     let total = pl.ram_expert_bytes + pl.ram_pageable_bytes;
     let mut want: Option<Trace> = None;
     for (kind, split) in [
@@ -1015,8 +1026,12 @@ fn qwen4exp_ordinary_ram_does_not_change_bits() {
     ] {
         for mode in [0, 1] {
             let what = format!("{kind} RAM, expert_compute {mode}");
-            let mut eng =
-                create_with_placement(&desc, MAX_SEQ, &[("expert_compute", mode)], &split);
+            let mut eng = create_with_placement(
+                &desc,
+                MAX_SEQ,
+                &[("kv_mode", 0), ("expert_compute", mode)],
+                &split,
+            );
             assert_eq!(
                 prefill_sha(&mut eng, &task.prompt_tokens),
                 pinned_logits,
@@ -1057,12 +1072,13 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
     let want = pinned_sha("implement");
-    let planned = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let planned = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
     let pl = with_pinned(&planned, 2 << 30);
     const MARGIN_MIB: i32 = 1000;
     // MiB that fit beside the margin: some of the ordinary part, some of the pinned part, nothing.
     for fits in [3072, 1024, 0] {
         let set = [
+            ("kv_mode", 0),
             ("ram_margin_mib", MARGIN_MIB),
             ("ram_available_mib", MARGIN_MIB + fits),
         ];
@@ -1136,15 +1152,16 @@ fn qwen4exp_failed_create_frees_its_vram() {
     let desc = qwen4exp();
     let tasks = load_reference();
     let task = tasks.iter().find(|t| t.name == "implement").unwrap();
-    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(1 << 30));
+    let pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(1 << 30));
     // The first engine also creates the CUDA context, which stays.
-    let eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let eng = create_with_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], &pl);
     let vram = eng.info().vram_bytes;
     drop(eng);
     let mut kept = Vec::new();
     for nth in 1..=3 {
         let before = free_vram_after_drop();
-        let Err(e) = try_create(&desc, MAX_SEQ, &[("refuse_vram", nth)], &pl) else {
+        let Err(e) = try_create(&desc, MAX_SEQ, &[("kv_mode", 0), ("refuse_vram", nth)], &pl)
+        else {
             panic!("create succeeds without host memory");
         };
         assert_eq!(e.status, Status::Oom, "{e}");
@@ -1152,7 +1169,7 @@ fn qwen4exp_failed_create_frees_its_vram() {
         kept.push(vram_missing(before));
     }
     assert_eq!(kept, [0, 0, 0], "MiB of VRAM kept by the failed creates");
-    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], &pl);
     assert_eq!(eng.info().vram_bytes, vram);
     assert_eq!(
         prefill_sha(&mut eng, &task.prompt_tokens),
@@ -1325,7 +1342,7 @@ fn commit_limited_child() {
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
     // Without snapshot slots, whose number would differ between the engine measured and the others.
-    let set = [("snapshot_slots", 0)];
+    let set = [("kv_mode", 0), ("snapshot_slots", 0)];
     let planned = planned_placement(&desc, MAX_SEQ, &set, Some(4 << 30));
     let pl = with_pinned(&planned, 2 << 30);
     let total = planned.ram_expert_bytes + planned.ram_pageable_bytes;
@@ -1389,7 +1406,7 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
     let want = pinned_sha("implement");
     // Every expert in the file tier and a one-layer VRAM cache: every miss is a file read, and the
     // cache cannot hold the prompt's experts, so a decode step has misses too.
-    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(0));
     assert!(pl.expert_tier.iter().all(|&t| t == TIER_FILE));
     pl.vram_expert_bytes = 256 * 2_301_952;
     let io = FailingIo::open(&pl.files);
@@ -1397,7 +1414,7 @@ fn qwen4exp_failed_read_keeps_the_expert_cache_consistent() {
         .create_with(
             &pl.files[0],
             MAX_SEQ,
-            &tunables(&desc, &[]),
+            &tunables(&desc, &[("kv_mode", 0)]),
             Some(&pl),
             Some(io.clone()),
         )
@@ -1473,8 +1490,8 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
     // A wide pass, then one of 5 columns. Wide ones leave the CPU alone: what it computes tells a narrow pass that
     // did not give up.
     let two_passes = ("pf_cols", long.len() as i32 - 5);
-    let set = tunables(&desc, &[two_passes, ("pf_split", 0)]);
-    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let set = tunables(&desc, &[("kv_mode", 0), two_passes, ("pf_split", 0)]);
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
     pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
     let io = FailingIo::open(&pl.files);
     let mut eng = desc
@@ -1482,10 +1499,11 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
         .expect("create");
     // The logits after a prompt read with cold caches, and what it added to the statistics: uses by expert
     // and uses computed on the CPU.
-    let read = |eng: &mut NativeEngine, prompt: &[i32], slow: bool| {
+    let read = |eng: &mut NativeEngine, prompt: &[i32], delay_after: Option<usize>| {
         eng.set_tunables(&set).expect("cold caches");
-        if slow {
-            io.delay_experts(late);
+        io.fail_experts(0..0);
+        if let Some(after) = delay_after {
+            io.delay_experts_after(after, late);
         }
         let a = eng.expert_stats().unwrap();
         let sha = prefill_sha(eng, prompt);
@@ -1510,14 +1528,22 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
         (sha, uses, b.cpu_uses - a.cpu_uses)
     };
 
-    for (what, prompt) in [("short", short), ("long", &long[..])] {
-        let (want, uses, on_cpu) = read(&mut eng, prompt, false);
+    // Count queued expert-part requests made by the wide pass alone so "long" delays the trailing
+    // narrow pass rather than being consumed during the wide pass's async RAM prefetch.
+    eng.set_tunables(&set).expect("cold caches");
+    io.fail_experts(0..0);
+    eng.prefill(&long[..long.len() - 5], 0, &[], false)
+        .expect("wide pass");
+    let wide_parts = io.experts();
+
+    for (what, prompt, after) in [("short", short, 0), ("long", &long[..], wide_parts)] {
+        let (want, uses, on_cpu) = read(&mut eng, prompt, None);
         assert!(on_cpu > 0, "{what}: no narrow pass");
         if what == "long" {
             assert_eq!(want, pinned_sha("implement"));
         }
         let t0 = Instant::now();
-        let (got, again, on_cpu) = read(&mut eng, prompt, true);
+        let (got, again, on_cpu) = read(&mut eng, prompt, Some(after));
         eprintln!("{what} prompt with slow reads: {:?}", t0.elapsed());
         assert_eq!(on_cpu, 0, "{what}: no wait was given up");
         assert_eq!(got, want, "{what}");
@@ -1533,7 +1559,7 @@ fn qwen4exp_a_prompt_survives_slow_reads() {
     }
 
     // By default wide passes compute on the CPU as well. They have no limit either.
-    eng.set_tunables(&tunables(&desc, &[two_passes]))
+    eng.set_tunables(&tunables(&desc, &[("kv_mode", 0), two_passes]))
         .expect("pf_split 1");
     io.delay_experts(late);
     let before = eng.expert_stats().unwrap().cpu_uses;
@@ -1594,10 +1620,10 @@ fn qwen4exp_failed_queued_expert_reads_are_read_directly() {
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
     let pinned = pinned_sha("implement");
-    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
     pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
     let io = FailingIo::open(&pl.files);
-    let set = tunables(&desc, &[]);
+    let set = tunables(&desc, &[("kv_mode", 0)]);
     let mut eng = desc
         .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
         .expect("create");
@@ -1926,13 +1952,17 @@ fn qwen4exp_lookahead_does_not_change_bits() {
         // Fewer places than two layers' predictions.
         (40 * LARGEST_EXPERT, &[(2, 16)][..]),
     ] {
-        let pl = planned_placement(&desc, MAX_SEQ, &[], Some(ram));
+        let pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(ram));
         for &(layers, extra) in sets {
             let what = format!(
                 "lookahead {layers}, {extra} extra, {} MiB of RAM",
                 ram >> 20
             );
-            let set = [("lookahead", layers), ("lookahead_extra", extra)];
+            let set = [
+                ("kv_mode", 0),
+                ("lookahead", layers),
+                ("lookahead_extra", extra),
+            ];
             let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
             let got = decode_trace(&mut eng, task);
             match &want {
@@ -1952,8 +1982,9 @@ fn qwen4exp_lookahead_does_not_change_bits() {
                 st.file_waits,
                 st.file_wait_ms
             );
-            // 33 passes of one column; the last layer has none to predict.
-            let runs = if layers > 0 { 33 * 39 } else { 0 };
+            // 33 passes of one column plus the 3-column pass (multi-column lookahead covers T <= 6);
+            // the last layer has none to predict.
+            let runs = if layers > 0 { 34 * 39 } else { 0 };
             assert_eq!(st.lookahead_runs, runs, "{what}: {st:?}");
             assert_eq!(st.predicted > 0, layers > 0, "{what}: {st:?}");
             assert_eq!(st.predicted_used > 0, layers > 0, "{what}: {st:?}");
@@ -1998,10 +2029,13 @@ fn qwen4exp_failed_predicted_reads_are_harmless() {
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
     let end = task.prompt_tokens.len();
     let pinned = pinned_sha("implement");
-    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
     pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
     let io = FailingIo::open(&pl.files);
-    let set = tunables(&desc, &[("lookahead", 2), ("lookahead_extra", 8)]);
+    let set = tunables(
+        &desc,
+        &[("kv_mode", 0), ("lookahead", 2), ("lookahead_extra", 8)],
+    );
     let mut eng = desc
         .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
         .expect("create");
@@ -2066,14 +2100,14 @@ fn qwen4exp_failed_row_read_ends_the_call() {
         .find(|t| t.name == "implement")
         .expect("implement");
     let want = pinned_sha("implement");
-    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(0));
     pl.vram_expert_bytes = 256 * LARGEST_EXPERT;
     let io = FailingIo::open(&pl.files);
     let mut eng = desc
         .create_with(
             &pl.files[0],
             MAX_SEQ,
-            &tunables(&desc, &[]),
+            &tunables(&desc, &[("kv_mode", 0)]),
             Some(&pl),
             Some(io.clone()),
         )
@@ -2440,15 +2474,19 @@ fn qwen4exp_drafts_do_not_depend_on_the_experts_place() {
         (Some(4 << 30), Some(256)),
         (Some(0), Some(64)),
     ] {
-        let mut pl = planned_placement(&desc, MAX_SEQ, &[], ram);
+        let mut pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], ram);
         if let Some(slots) = slots {
             pl.vram_expert_bytes = slots * LARGEST_EXPERT;
         }
-        let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+        let mut eng = create_with_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], &pl);
         for (compute, promote_max) in [(1, 64), (1, 0), (0, 64)] {
             let what =
                 format!("{ram:?}, {slots:?}, expert_compute {compute}, promote_max {promote_max}");
-            let set = [("expert_compute", compute), ("promote_max", promote_max)];
+            let set = [
+                ("kv_mode", 0),
+                ("expert_compute", compute),
+                ("promote_max", promote_max),
+            ];
             eng.set_tunables(&tunables(&desc, &set)).expect(&what);
             let before = eng.expert_stats().unwrap().layer_hits[TRUNK];
             let mut got = vec![drafts_from(&mut eng, prompt, 0, DRAFTS)];
@@ -2471,7 +2509,7 @@ fn qwen4exp_drafts_do_not_depend_on_the_experts_place() {
         // By default they are taken from the first 65,536.
         let want = &want.as_ref().unwrap()[0];
         for vocab in [1024, 100_000, 1 << 20] {
-            eng.set_tunables(&tunables(&desc, &[("draft_vocab", vocab)]))
+            eng.set_tunables(&tunables(&desc, &[("kv_mode", 0), ("draft_vocab", vocab)]))
                 .unwrap();
             let got = drafts_from(&mut eng, prompt, 0, DRAFTS);
             assert!(got[1..].iter().all(|&t| t < vocab), "draft_vocab {vocab}");
@@ -2483,7 +2521,8 @@ fn qwen4exp_drafts_do_not_depend_on_the_experts_place() {
                 );
             }
         }
-        eng.set_tunables(&tunables(&desc, &[])).unwrap();
+        eng.set_tunables(&tunables(&desc, &[("kv_mode", 0)]))
+            .unwrap();
         assert_eq!(prefill_sha(&mut eng, prompt), pinned_sha("implement"));
         let g = greedy(&mut eng, prompt, 16);
         match &greedy_want {
@@ -2603,16 +2642,16 @@ fn qwen4exp_a_round_goes_on_without_drafts_that_fail() {
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
     let (prompt, next) = (&task.prompt_tokens, &task.greedy_tokens);
-    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(0));
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(0));
     pl.vram_expert_bytes = 64 * LARGEST_EXPERT;
     let io = FailingIo::open(&pl.files);
-    let set = tunables(&desc, &[]);
+    let set = tunables(&desc, &[("kv_mode", 0)]);
     let mut eng = desc
         .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
         .expect("create");
     let experts = draft_experts(&pl.files);
     for compute in [1, 0] {
-        let set = tunables(&desc, &[("expert_compute", compute)]);
+        let set = tunables(&desc, &[("kv_mode", 0), ("expert_compute", compute)]);
         let mut want = None;
         for fails in [None, Some(RoundKind::Mtp), Some(RoundKind::LookupGated)] {
             eng.set_tunables(&set).expect("cold caches");
@@ -2774,10 +2813,10 @@ fn qwen4exp_loads_a_file_without_the_draft_layer() {
         let eng = desc.create_with(first, MAX_SEQ, &tunables(&desc, set), Some(&pl), Some(io));
         (vram, eng.expect("create"))
     };
-    let (with, mut eng) = create(&[], &files[0]);
+    let (with, mut eng) = create(&[("kv_mode", 0)], &files[0]);
     assert_eq!(eng.expert_stats().unwrap().layer_hits.len(), EXPERT_LAYERS);
     drop(eng);
-    let (without, mut eng) = create(&[], &copy);
+    let (without, mut eng) = create(&[("kv_mode", 0)], &copy);
     println!("VRAM besides the experts: {with} B with the draft layer, {without} B without");
     assert!(without + (30 << 20) < with);
     assert_eq!(eng.info().n_layers, TRUNK);
@@ -3264,11 +3303,12 @@ fn qwen4exp_expert_compute_does_not_change_bits() {
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
     let pinned = pinned_sha("implement");
-    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
     let mut want: Option<Trace> = None;
     for (mode, promote, threads) in [(0, 64, 0), (1, 0, 1), (1, 64, 0), (1, 256, 3), (2, 64, 6)] {
         let what = format!("expert_compute {mode}, promote_max {promote}, cpu_threads {threads}");
         let set = [
+            ("kv_mode", 0),
             ("expert_compute", mode),
             ("promote_max", promote),
             ("cpu_threads", threads),
@@ -3714,10 +3754,10 @@ fn qwen4exp_experts_read_while_decoding_stay_in_ram() {
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
     let n = task.prompt_tokens.len();
-    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
     pl.vram_expert_bytes = 16 * LARGEST_EXPERT;
     for pl in [with_pinned(&pl, u64::MAX), with_pinned(&pl, 0)] {
-        let set = [("promote_max", 0)];
+        let set = [("kv_mode", 0), ("promote_max", 0)];
         let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
         let created = eng.expert_stats().expect("expert_stats");
         let mut step = || {
@@ -3752,16 +3792,20 @@ fn qwen4exp_partly_refused_experts_stay_in_ram() {
     let desc = qwen4exp();
     let rf = load_reference_file();
     let task = rf.tasks.iter().find(|t| t.name == "implement").unwrap();
-    let mut pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut pl = planned_placement(&desc, MAX_SEQ, &[("kv_mode", 0)], Some(4 << 30));
     pl.vram_expert_bytes = 16 * LARGEST_EXPERT;
-    let set = tunables(&desc, &[("promote_max", 0), ("lookahead", 0)]);
+    let set = tunables(
+        &desc,
+        &[("kv_mode", 0), ("promote_max", 0), ("lookahead", 0)],
+    );
     let io = FailingIo::open(&pl.files);
     let mut eng = desc
         .create_with(&pl.files[0], MAX_SEQ, &set, Some(&pl), Some(io.clone()))
         .expect("create");
-    let mut step = || {
+    let mut step = |refuse: bool| {
         eng.prefill(&task.prompt_tokens, 0, &[], false)
             .expect("prefill");
+        io.refuse_parts(refuse);
         let before = eng.expert_stats().expect("expert_stats").direct_reads;
         let next = eng
             .forward(&task.greedy_tokens[..1], task.prompt_tokens.len())
@@ -3769,15 +3813,14 @@ fn qwen4exp_partly_refused_experts_stay_in_ram() {
         assert_eq!(next[0], task.greedy_tokens[1]);
         eng.expert_stats().expect("expert_stats").direct_reads - before
     };
-    io.refuse_parts(true);
-    let first = step();
+    let first = step(true);
     assert_eq!(
         io.experts() as u64,
         2 * first,
         "two parts asked for of each"
     );
     io.refuse_parts(false);
-    let second = step();
+    let second = step(false);
     eprintln!("experts read: {first}, then {second}");
     assert!(first > 80, "{first} experts");
     assert_eq!(second, 0, "of {first} experts read before");
@@ -3847,7 +3890,13 @@ fn qwen4exp_expert_stats_add_up() {
         "{stats:?}"
     );
     assert!(decoding <= 2 * 8 * 40, "{stats:?}");
-    assert!(stats.promoted <= 2 * 64, "{stats:?}");
+    let promote_max = desc
+        .tunables()
+        .iter()
+        .find(|t| t.name == "promote_max")
+        .expect("promote_max tunable")
+        .default as u64;
+    assert!(stats.promoted <= 2 * promote_max, "{stats:?}");
 }
 
 #[cfg(feature = "cuda")]
@@ -4484,7 +4533,7 @@ fn qwen4exp_prefill_is_bit_identical_across_tunables() {
     // the multi-wave path (more experts per layer than slots), which must equal the planned
     // placement's pinned logits too.
     let baseline = {
-        let mut eng = create(&desc, MAX_SEQ, &[]);
+        let mut eng = create(&desc, MAX_SEQ, &[("kv_mode", 0)]);
         prefill_sha(&mut eng, prompt)
     };
     assert_eq!(baseline, pinned_sha("implement"), "multi-wave fallback");
@@ -4492,7 +4541,7 @@ fn qwen4exp_prefill_is_bit_identical_across_tunables() {
     // Up to 16 columns the experts run in groups; 16 columns choose more experts than the 16 slots
     // hold, so their groups take several waves too.
     for pf_cols in [7, 16, 64, 130, 1000, 2048] {
-        let mut eng = create(&desc, MAX_SEQ, &[("pf_cols", pf_cols)]);
+        let mut eng = create(&desc, MAX_SEQ, &[("kv_mode", 0), ("pf_cols", pf_cols)]);
         assert_eq!(
             prefill_sha(&mut eng, prompt),
             baseline,
@@ -4500,7 +4549,7 @@ fn qwen4exp_prefill_is_bit_identical_across_tunables() {
         );
     }
     for gemv_cols in 1..=16 {
-        let mut eng = create(&desc, MAX_SEQ, &[("gemv_cols", gemv_cols)]);
+        let mut eng = create(&desc, MAX_SEQ, &[("kv_mode", 0), ("gemv_cols", gemv_cols)]);
         assert_eq!(
             prefill_sha(&mut eng, prompt),
             baseline,

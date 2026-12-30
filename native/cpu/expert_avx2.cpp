@@ -236,86 +236,101 @@ inline __m256i dots_signed(__m256i w, __m256i x) {
 
 // ---- IQ4_XS
 
-// The unscaled dots of blocks t .. t + 3, one call each.
-inline __m128i block_dots_iq4_xs(const uint8_t* blk, const int8_t* x, int t) {
-    const __m256i table =
-        _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4Values)));
-    const auto dots = [&](int i) {
-        // 16 bytes: the low nibbles are values 0-15 and the high nibbles 16-31.
-        const __m256i q =
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 8 + 16 * i)));
-        const __m256i index = low_nibbles(_mm256_srlv_epi64(q, _mm256_setr_epi64x(0, 0, 4, 4)));
-        return dots_signed(_mm256_shuffle_epi8(table, index), loadu(x + 32 * i));
-    };
-    const __m256i sums =
-        _mm256_hadd_epi32(_mm256_hadd_epi32(dots(t), dots(t + 1)), _mm256_hadd_epi32(dots(t + 2), dots(t + 3)));
-    return _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
-}
-
-// Super-block b feeds lanes 0-7 if b is even and 8-15 if it is odd, one call each.
-void gemv_iq4_xs(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int row0, int row1, int K) {
+// Multi-column IQ4_XS: unpacks each super-block's 8 signed weight vectors, 6-bit scales and fp16 d once for all nc.
+void gemv_cols_iq4_xs(const uint8_t* W, const int8_t* const* xq, const float* const* xd, float* const* y, int nc,
+                      int row0, int row1, int K) {
     constexpr int kBytes = 136;
     const int blocks = K / 256;
+    const __m256i table =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4Values)));
+    const __m256i sh_nib = _mm256_setr_epi64x(0, 0, 4, 4);
+    const __m256i sh_lo = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+    const __m256i sh_hi = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i m15 = _mm256_set1_epi32(15);
+    const __m256i m3 = _mm256_set1_epi32(3);
+    const __m256i c32 = _mm256_set1_epi32(32);
+
+    const uint8_t* blk = W + static_cast<size_t>(row0) * blocks * kBytes;
     for (int r = row0; r < row1; ++r) {
-        const uint8_t* blk = W + static_cast<size_t>(r) * blocks * kBytes;
-        __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+        __m256 acc0[kMaxGemvCols], acc1[kMaxGemvCols];
+        for (int c = 0; c < nc; ++c) {
+            acc0[c] = _mm256_setzero_ps();
+            acc1[c] = _mm256_setzero_ps();
+        }
         for (int b = 0; b < blocks; ++b, blk += kBytes) {
             prefetch<kBytes>(blk);
-            const int8_t* x = xq + 256 * b;
-            const __m256i dots = _mm256_set_m128i(block_dots_iq4_xs(blk, x, 4), block_dots_iq4_xs(blk, x, 0));
-            // 6-bit scales less 32: 4 low bits from the nibbles of bytes 4-7, 2 high bits from the 16 bits at byte 2.
+            __m256i w[8];
+            for (int j = 0; j < 8; ++j) {
+                const __m256i q =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 8 + 16 * j)));
+                w[j] = _mm256_shuffle_epi8(table, low_nibbles(_mm256_srlv_epi64(q, sh_nib)));
+            }
             const __m256i low =
-                _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(load_u32(blk + 4))),
-                                                   _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28)),
-                                 _mm256_set1_epi32(15));
-            const __m256i high = _mm256_and_si256(
-                _mm256_srlv_epi32(_mm256_set1_epi32(load_u16(blk + 2)), _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14)),
-                _mm256_set1_epi32(3));
-            const __m256i scale =
-                _mm256_sub_epi32(_mm256_or_si256(low, _mm256_slli_epi32(high, 4)), _mm256_set1_epi32(32));
-            const __m256 d = _mm256_mul_ps(fp16x8(blk), _mm256_loadu_ps(xd + 8 * b));
-            acc[b & 1] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(_mm256_mullo_epi32(dots, scale)), acc[b & 1]);
+                _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(load_u32(blk + 4))), sh_lo), m15);
+            const __m256i high =
+                _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(load_u16(blk + 2)), sh_hi), m3);
+            const __m256i scale = _mm256_sub_epi32(_mm256_or_si256(low, _mm256_slli_epi32(high, 4)), c32);
+            const __m256 dw = fp16x8(blk);
+            __m256* dst = (b & 1) ? acc1 : acc0;
+            for (int c = 0; c < nc; ++c) {
+                const int8_t* x = xq[c] + 256 * b;
+                const auto half_dots = [&](int t) {
+                    const __m256i sums = _mm256_hadd_epi32(
+                        _mm256_hadd_epi32(dots_signed(w[t], loadu(x + 32 * t)),
+                                          dots_signed(w[t + 1], loadu(x + 32 * (t + 1)))),
+                        _mm256_hadd_epi32(dots_signed(w[t + 2], loadu(x + 32 * (t + 2))),
+                                          dots_signed(w[t + 3], loadu(x + 32 * (t + 3)))));
+                    return _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+                };
+                const __m256i dots = _mm256_set_m128i(half_dots(4), half_dots(0));
+                const __m256 d = _mm256_mul_ps(dw, _mm256_loadu_ps(xd[c] + 8 * b));
+                dst[c] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(_mm256_mullo_epi32(dots, scale)), dst[c]);
+            }
         }
-        y[r] = xor_reduce(acc[0], acc[1]);
+        for (int c = 0; c < nc; ++c) y[c][r] = xor_reduce(acc0[c], acc1[c]);
     }
 }
 
 // ---- Q8_0
-
-// The scales of eight blocks times those of their activations.
-inline __m256 factors_q8_0(const uint8_t* blk, const float* d8) {
-    const auto half = [blk](int i) { return static_cast<short>(load_u16(blk + 34 * i)); };
-    const __m128i d = _mm_setr_epi16(half(0), half(1), half(2), half(3), half(4), half(5), half(6), half(7));
-    return _mm256_mul_ps(_mm256_cvtph_ps(d), _mm256_loadu_ps(d8));
-}
 
 // The sums of neighbours: a0 + a1, a2 + a3, ..., b0 + b1, ...
 inline __m256i add_pairs(__m256i a, __m256i b) {
     return _mm256_permute4x64_epi64(_mm256_hadd_epi32(a, b), _MM_SHUFFLE(3, 1, 2, 0));
 }
 
-// Eight blocks per step, one call (two neighbouring ints) for each of the 32 lanes.
-void gemv_q8_0(const uint8_t* W, const int8_t* xq, const float* xd, float* y, int row0, int row1, int K) {
+// Multi-column Q8_0: loads 8 blocks (256 weights + 8 fp16 scales) once for all nc columns.
+void gemv_cols_q8_0(const uint8_t* W, const int8_t* const* xq, const float* const* xd, float* const* y, int nc,
+                    int row0, int row1, int K) {
     constexpr int kBytes = 8 * 34;
     const int steps = K / 256;
+    const uint8_t* blk = W + static_cast<size_t>(row0) * steps * kBytes;
     for (int r = row0; r < row1; ++r) {
-        const uint8_t* blk = W + static_cast<size_t>(r) * steps * kBytes;
-        __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+        __m256 acc[4][kMaxGemvCols];
+        for (int i = 0; i < 4; ++i) {
+            for (int c = 0; c < nc; ++c) acc[i][c] = _mm256_setzero_ps();
+        }
         for (int b = 0; b < steps; ++b, blk += kBytes) {
             prefetch<kBytes>(blk);
-            const __m256 d = factors_q8_0(blk, xd + 8 * b);
-            __m256i pair = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);  // the blocks behind a register's calls
-            for (int i = 0; i < 4; ++i) {
-                const uint8_t* q = blk + 68 * i;
-                const int8_t* x = xq + 256 * b + 64 * i;
-                const __m256i sums =
-                    add_pairs(dots_signed(loadu(q + 2), loadu(x)), dots_signed(loadu(q + 34 + 2), loadu(x + 32)));
-                acc[i] = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(d, pair), _mm256_cvtepi32_ps(sums), acc[i]);
-                pair = _mm256_add_epi32(pair, _mm256_set1_epi32(2));
+            __m256i w[8];
+            for (int j = 0; j < 8; ++j) w[j] = loadu(blk + 34 * j + 2);
+            const auto half = [blk](int k) { return static_cast<short>(load_u16(blk + 34 * k)); };
+            const __m256 dw = _mm256_cvtph_ps(
+                _mm_setr_epi16(half(0), half(1), half(2), half(3), half(4), half(5), half(6), half(7)));
+            for (int c = 0; c < nc; ++c) {
+                const __m256 d = _mm256_mul_ps(dw, _mm256_loadu_ps(xd[c] + 8 * b));
+                __m256i pair = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
+                for (int i = 0; i < 4; ++i) {
+                    const int8_t* x = xq[c] + 256 * b + 64 * i;
+                    const __m256i sums =
+                        add_pairs(dots_signed(w[2 * i], loadu(x)), dots_signed(w[2 * i + 1], loadu(x + 32)));
+                    acc[i][c] = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(d, pair), _mm256_cvtepi32_ps(sums), acc[i][c]);
+                    pair = _mm256_add_epi32(pair, _mm256_set1_epi32(2));
+                }
             }
         }
-        // Offset 16 first: lanes 0-15 are acc[0], acc[1] and lanes 16-31 acc[2], acc[3].
-        y[r] = xor_reduce(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
+        for (int c = 0; c < nc; ++c) {
+            y[c][r] = xor_reduce(_mm256_add_ps(acc[0][c], acc[2][c]), _mm256_add_ps(acc[1][c], acc[3][c]));
+        }
     }
 }
 
@@ -393,16 +408,9 @@ void gemv_cols(int code, const uint8_t* W, const ActBlock* const* acts, const in
         case akd::kQtQ4_K: return gemv_cols_k<FormatQ45K<false>>(W, acts, y, nc, row0, row1, K);
         case akd::kQtQ5_K: return gemv_cols_k<FormatQ45K<true>>(W, acts, y, nc, row0, row1, K);
         case akd::kQtQ6_K: return gemv_cols_k<FormatQ6K>(W, acts, y, nc, row0, row1, K);
+        case akd::kQtIQ4_XS: return gemv_cols_iq4_xs(W, xq, xd, y, nc, row0, row1, K);
+        case akd::kQtQ8_0: return gemv_cols_q8_0(W, xq, xd, y, nc, row0, row1, K);
         default: break;
-    }
-    // These two are stored almost as they are multiplied. The columns share the reads of a few rows.
-    constexpr int kRows = 8;
-    for (int r = row0; r < row1; r += kRows) {
-        const int end = row1 - r < kRows ? row1 : r + kRows;
-        for (int c = 0; c < nc; ++c) {
-            if (code == akd::kQtQ8_0) gemv_q8_0(W, xq[c], xd[c], y[c], r, end, K);
-            if (code == akd::kQtIQ4_XS) gemv_iq4_xs(W, xq[c], xd[c], y[c], r, end, K);
-        }
     }
 }
 

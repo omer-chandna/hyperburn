@@ -125,6 +125,7 @@ ak_status reset_state(Q4Engine& e) {
     }
     accept_columns(e, 0);
     e.round = 0;
+    e.fill_recorded = false;
     e.seq_tokens.clear();
     return AK_OK;
 }

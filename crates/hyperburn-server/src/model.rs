@@ -14,11 +14,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyperburn_gguf::{GgufFile, SamplingDefaults};
 use hyperburn_runtime::{Finish, GenRequest, PrefixCache, RuntimeError, snap_points};
-use hyperburn_sys::engine::{Engine, EngineDesc, ModelInfo, NativeEngine, Status};
+use hyperburn_sys::engine::{Engine, EngineDesc, ExpertStats, ModelInfo, NativeEngine, Status};
 use hyperburn_tokenizer::{ChatTemplate, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -253,9 +253,26 @@ pub(crate) enum Msg {
     Count(usize),
 }
 
-pub(crate) struct Job {
-    pub req: ChatRequest,
-    pub tx: UnboundedSender<Msg>,
+/// Point-in-time snapshot of the loaded engine and its expert-tier instrumentation for
+/// `GET /hyperburn/stats`.
+#[derive(Debug, Clone)]
+pub(crate) struct ServerStats {
+    pub loaded: bool,
+    pub model: Option<String>,
+    pub engine: Option<String>,
+    pub ctx: Option<usize>,
+    pub vram_bytes: Option<u64>,
+    pub experts: Option<ExpertStats>,
+}
+
+pub(crate) enum Job {
+    Chat {
+        req: Box<ChatRequest>,
+        tx: UnboundedSender<Msg>,
+    },
+    Stats {
+        tx: tokio::sync::oneshot::Sender<ServerStats>,
+    },
 }
 
 /// Starts the engine thread. It ends, dropping the model, when every sender of the returned queue
@@ -341,9 +358,11 @@ impl Out {
 
 impl Worker {
     fn run(mut self) {
+        let mut last_active = Instant::now();
         loop {
             let job = if self.loaded.is_some() {
-                match self.rx.recv_timeout(self.cfg.idle_unload) {
+                let wait = self.cfg.idle_unload.saturating_sub(last_active.elapsed());
+                match self.rx.recv_timeout(wait) {
                     Ok(j) => j,
                     Err(RecvTimeoutError::Timeout) => {
                         self.unload();
@@ -357,9 +376,39 @@ impl Worker {
                     Err(_) => break,
                 }
             };
-            self.handle(job);
+            match job {
+                Job::Chat { req, tx } => {
+                    self.handle(*req, tx);
+                    last_active = Instant::now();
+                }
+                Job::Stats { tx } => {
+                    let _ = tx.send(self.stats());
+                }
+            }
         }
         self.unload();
+    }
+
+    fn stats(&mut self) -> ServerStats {
+        let Some(l) = &mut self.loaded else {
+            return ServerStats {
+                loaded: false,
+                model: None,
+                engine: None,
+                ctx: None,
+                vram_bytes: None,
+                experts: None,
+            };
+        };
+        let info = l.engine.info().clone();
+        ServerStats {
+            loaded: true,
+            model: Some(l.name.clone()),
+            engine: Some(l.key.1.clone()),
+            ctx: Some(info.max_seq),
+            vram_bytes: Some(info.vram_bytes),
+            experts: l.engine.expert_stats().ok(),
+        }
     }
 
     fn unload(&mut self) {
@@ -368,8 +417,8 @@ impl Worker {
         }
     }
 
-    fn handle(&mut self, job: Job) {
-        let out = Out { tx: job.tx };
+    fn handle(&mut self, req: ChatRequest, tx: UnboundedSender<Msg>) {
+        let out = Out { tx };
         if out.gone() {
             return;
         }
@@ -378,7 +427,7 @@ impl Worker {
             return;
         }
         (self.hook)(Event::Started);
-        let run = catch_unwind(AssertUnwindSafe(|| self.chat(&job.req, &out)));
+        let run = catch_unwind(AssertUnwindSafe(|| self.chat(&req, &out)));
         match run {
             Ok(Ok(())) => {}
             Ok(Err(e)) => out.fail(e),
@@ -1100,7 +1149,7 @@ mod tests {
                 max_tokens: Some(8),
                 ..ChatRequest::default()
             };
-            worker.handle(Job { req, tx });
+            worker.handle(req, tx);
             let mut last = None;
             while let Ok(m) = rx.try_recv() {
                 last = Some(m);

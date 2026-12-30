@@ -117,6 +117,7 @@ struct Wide {
     std::vector<uint8_t> on_loan;        // by slot
     std::vector<uint64_t> slot_wave;     // by slot: the last wave that reads it
     std::vector<uint64_t> slot_copy;     // by slot: the copy that filled it, 0 = none of a wide pass
+    std::vector<uint64_t> ram_copy;      // by RAM place: the last direct pinned copy reading it
     std::vector<float> worth;            // [n_layers * kNExp], in the unit of ExpertManager::freq
     double ms_per_byte = 0;  // of a copy to VRAM, measured when the engine is created
     // Measured, as moving averages.
@@ -352,6 +353,8 @@ struct Q4Engine {
     uint8_t* wblob = nullptr;
     char* arena = nullptr;
     Bufs b{};
+    Bufs b_narrow{};  // active outside wide_pass
+    Bufs b_wide{};    // active during wide_pass (points wide-only scratch into vram_blob tail when overlapped)
     PinnedRows embd;
     uint8_t* h_rows = nullptr;           // pinned [tc][kRowBytes]
     uint8_t* h_ple_raw = nullptr;        // pinned [tc][kPleHeads][ple_row_bytes]
@@ -378,6 +381,7 @@ struct Q4Engine {
     bool stuck = false;                  // the GPU did not finish its work in time: nothing may be reused or freed
     int p = 0;                           // committed positions
     int round = 0;                       // columns of a round that waits for its commit
+    bool fill_recorded = false;          // ev_fill[0..1] holds an accepted-only mtp_fill queued by q_commit
     double prof_ms[kProfileKinds] = {};  // of all rounds: first, chain and verify, as hyperburn_round_out has them
     int prof_n[kProfileKinds] = {};      // rounds, drafts after a round's first, rounds
     Due due;
