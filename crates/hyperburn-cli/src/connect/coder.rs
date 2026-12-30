@@ -4,3 +4,4 @@
 pub const DESCRIPTION: &str = include_str!("../../assets/coder/description.md");
 pub const SYSTEM: &str = include_str!("../../assets/coder/system.md");
 pub const DELEGATION: &str = include_str!("../../assets/coder/delegation.md");
+pub const DELEGATION_T3CODE: &str = include_str!("../../assets/coder/delegation_t3code.md");

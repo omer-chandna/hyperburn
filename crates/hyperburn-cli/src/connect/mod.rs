@@ -9,7 +9,9 @@ pub mod coder;
 pub mod codex;
 pub mod jsonc;
 pub mod opencode;
+pub mod orca;
 pub mod store;
+pub mod t3code;
 pub mod toml_doc;
 
 use serde::{Deserialize, Serialize};

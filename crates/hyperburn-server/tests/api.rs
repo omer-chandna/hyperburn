@@ -1161,3 +1161,145 @@ async fn hyperburn_stats_polling_does_not_delay_idle_unload() {
         .await;
     assert_eq!(after, json!({"loaded": false}));
 }
+
+#[tokio::test]
+async fn streaming_chat_sends_keepalive_while_queued() {
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let (go_tx, go_rx) = channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let held = std::sync::atomic::AtomicBool::new(false);
+    let hook: Hook = Arc::new(move |e| {
+        if let Event::Tokens { .. } = e
+            && !held.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = ev_tx.send("holding");
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    });
+    let mut cfg = config(8192);
+    cfg.ping_every = Duration::from_millis(200);
+    let addr = start(cfg, Some(hook)).await;
+
+    let a = tokio::spawn(async move {
+        post_json(addr, "/v1/chat/completions", &chat("first request", 40)).await
+    });
+    while tokio::time::timeout(deadline(), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        != "holding"
+    {}
+
+    let mut b_body = chat("second", 8);
+    b_body["stream"] = json!(true);
+    let mut b = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&b_body.to_string()),
+    )
+    .await;
+    assert_eq!(b.status, 200);
+
+    let first_chunk = tokio::time::timeout(deadline(), b.next_chunk())
+        .await
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8(first_chunk).unwrap();
+    assert!(
+        first_text.starts_with(": keepalive"),
+        "expected keepalive comment while queued, got {first_text:?}"
+    );
+
+    go_tx.send(()).unwrap();
+    assert_eq!(a.await.unwrap().0, 200);
+
+    let mut saw_done = false;
+    let mut saw_chunk = false;
+    while let Some(raw) = b.next_chunk().await {
+        let text = String::from_utf8(raw).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if payload == "[DONE]" {
+                    saw_done = true;
+                } else {
+                    let v: Value = serde_json::from_str(payload).unwrap();
+                    assert_eq!(v["object"], "chat.completion.chunk");
+                    saw_chunk = true;
+                }
+            }
+        }
+    }
+    assert!(saw_chunk && saw_done, "missing chat completion SSE chunks");
+}
+
+#[tokio::test]
+async fn streaming_chat_emits_error_frame_when_queued_request_fails_after_keepalive() {
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let (go_tx, go_rx) = channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let held = std::sync::atomic::AtomicBool::new(false);
+    let hook: Hook = Arc::new(move |e| {
+        if let Event::Tokens { .. } = e
+            && !held.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = ev_tx.send("holding");
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    });
+    let mut cfg = config(8192);
+    cfg.ping_every = Duration::from_millis(200);
+    let addr = start(cfg, Some(hook)).await;
+
+    let a = tokio::spawn(async move {
+        post_json(addr, "/v1/chat/completions", &chat("first request", 40)).await
+    });
+    while tokio::time::timeout(deadline(), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        != "holding"
+    {}
+
+    // Second request names a nonexistent model, so it fails once dequeued after keepalive started.
+    let bad = json!({
+        "model": "no-such-model",
+        "stream": true,
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let mut b = request(addr, "POST", "/v1/chat/completions", Some(&bad.to_string())).await;
+    assert_eq!(b.status, 200);
+
+    let first_chunk = tokio::time::timeout(deadline(), b.next_chunk())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8(first_chunk)
+            .unwrap()
+            .starts_with(": keepalive")
+    );
+
+    go_tx.send(()).unwrap();
+    assert_eq!(a.await.unwrap().0, 200);
+
+    let mut saw_error = false;
+    let mut saw_done = false;
+    while let Some(raw) = b.next_chunk().await {
+        let text = String::from_utf8(raw).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if payload == "[DONE]" {
+                    saw_done = true;
+                } else {
+                    let v: Value = serde_json::from_str(payload).unwrap();
+                    if v["error"]["code"] == "model_not_found" {
+                        saw_error = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_error && saw_done, "expected late error frame + [DONE]");
+}

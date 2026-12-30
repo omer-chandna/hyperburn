@@ -112,7 +112,7 @@ pub struct ServerConfig {
     pub tune_dir: Option<PathBuf>,
     /// The engine is dropped after this long without a request.
     pub idle_unload: Duration,
-    /// A streaming Messages response sends a `ping` event when nothing else was sent for this long.
+    /// Streaming responses send a keepalive / ping event when nothing else was sent for this long.
     #[doc(hidden)]
     pub ping_every: Duration,
     /// How long `GET /v1/models` waits for the upstream list before returning local models alone.

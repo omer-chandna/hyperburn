@@ -27,7 +27,7 @@ use crate::anthropic::{AnthropicError, SseState, message_json, to_chat};
 use crate::model::{
     Event, Hook, Job, ModelSource, Msg, Route, ServeError, ServerConfig, ServerStats, spawn,
 };
-use crate::openai::{ApiError, ChatRequest, openai_render};
+use crate::openai::{ApiError, ChatRequest, ChatSseFrame, openai_render};
 use crate::proxy::{Meter, TapFormat, Upstream};
 use crate::render::MsgStream;
 use crate::responses::{self, ResponsesError};
@@ -570,20 +570,33 @@ async fn anthropic_models(
         .into_response()
 }
 
-/// Which coding agent sent a Chat Completions request: `X-Hyperburn-Agent: opencode` (written by
-/// `hyperburn connect opencode`, or legacy `X-Torsion-Agent: opencode`), else a `User-Agent`
-/// naming OpenCode (for hand-edited setups), else `Other`.
-fn chat_agent(headers: &HeaderMap) -> Agent {
-    let explicit = headers
+/// Explicit coding agent header (`X-Hyperburn-Agent`, or legacy `X-Torsion-Agent`).
+fn explicit_agent(headers: &HeaderMap) -> Option<Agent> {
+    for v in headers
         .get_all("x-hyperburn-agent")
         .iter()
         .chain(headers.get_all("x-torsion-agent").iter())
-        .any(|v| {
-            v.to_str()
-                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("opencode"))
-        });
-    if explicit {
-        return Agent::Opencode;
+    {
+        let Ok(s) = v.to_str() else {
+            continue;
+        };
+        match s.trim().to_ascii_lowercase().as_str() {
+            "t3code" => return Some(Agent::T3Code),
+            "orca" => return Some(Agent::Orca),
+            "opencode" => return Some(Agent::Opencode),
+            "codex" => return Some(Agent::Codex),
+            "claude-code" => return Some(Agent::ClaudeCode),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Which coding agent sent a Chat Completions request: explicit `X-Hyperburn-Agent` (or legacy
+/// `X-Torsion-Agent`), else a `User-Agent` naming OpenCode (for hand-edited setups), else `Other`.
+fn chat_agent(headers: &HeaderMap) -> Agent {
+    if let Some(agent) = explicit_agent(headers) {
+        return agent;
     }
     let ua = headers.get_all(header::USER_AGENT).iter().any(|v| {
         v.to_str()
@@ -631,14 +644,25 @@ async fn chat(
     }
     // Dropping `rx` (the client left) is how the engine thread learns to stop.
     if stream {
-        let first = match rx.recv().await {
-            Some(Msg::Fail(e)) => return e.into_response(),
-            Some(m) => m,
-            None => return ApiError::server("the request was dropped").into_response(),
+        // A failure before the first `ping_every` keeps its HTTP status; a request still queued
+        // behind another (or prefilling a large prompt) starts its stream so clients receive
+        // `: keepalive` comments instead of timing out waiting for response headers.
+        let first = match tokio::time::timeout(s.ping_every, rx.recv()).await {
+            Ok(Some(Msg::Fail(e))) => return e.into_response(),
+            Ok(Some(m)) => Some(m),
+            Ok(None) => return ApiError::server("the request was dropped").into_response(),
+            Err(_) => None,
         };
         let include_usage = s_include_usage;
-        let events = MsgStream::new(Some(first), rx, openai_render(include_usage))
-            .map(|d| Ok::<_, Infallible>(SseEvent::default().data(d)));
+        let events = MsgStream::new(first, rx, openai_render(include_usage))
+            .with_ping(s.ping_every, || ChatSseFrame::Keepalive)
+            .map(|frame| {
+                let ev = match frame {
+                    ChatSseFrame::Data(d) => SseEvent::default().data(d),
+                    ChatSseFrame::Keepalive => SseEvent::default().comment("keepalive"),
+                };
+                Ok::<_, Infallible>(ev)
+            });
         return Sse::new(events).into_response();
     }
     loop {
@@ -859,16 +883,8 @@ async fn count_tokens(
 }
 
 fn responses_agent(headers: &HeaderMap) -> Agent {
-    let explicit = headers
-        .get_all("x-hyperburn-agent")
-        .iter()
-        .chain(headers.get_all("x-torsion-agent").iter())
-        .any(|v| {
-            v.to_str()
-                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("codex"))
-        });
-    if explicit {
-        return Agent::Codex;
+    if let Some(agent) = explicit_agent(headers) {
+        return agent;
     }
     let ua = headers.get_all(header::USER_AGENT).iter().any(|v| {
         v.to_str()

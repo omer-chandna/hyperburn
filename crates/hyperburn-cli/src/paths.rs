@@ -16,6 +16,7 @@ struct Layout {
     hw_cache: PathBuf,
     models: PathBuf,
     connect: PathBuf,
+    profiles: PathBuf,
     usage: PathBuf,
     tune: PathBuf,
     logs: PathBuf,
@@ -37,6 +38,7 @@ fn under(base: &Path) -> Layout {
         hw_cache: base.join("hw.json"),
         models: base.join("models"),
         connect: base.join("connect"),
+        profiles: base.join("profiles"),
         usage: base.join("usage.jsonl"),
         tune: base.join("tune"),
         logs: base.join("logs"),
@@ -126,6 +128,12 @@ pub fn connect_dir() -> PathBuf {
     current().connect
 }
 
+/// Where isolated agent worker profiles (e.g. T3 Code and Orca OpenCode/Claude profiles) live:
+/// on the data side, separate from `connect/` backup manifests.
+pub fn profiles_dir() -> PathBuf {
+    current().profiles
+}
+
 /// Where `hyperburn tune` keeps its results.
 pub fn tune_dir() -> PathBuf {
     current().tune
@@ -176,6 +184,7 @@ mod tests {
         assert_eq!(l.hw_cache, Path::new("/u/AppData/Local/hyperburn/hw.json"));
         assert_eq!(l.models, Path::new("/u/AppData/Local/hyperburn/models"));
         assert_eq!(l.connect, Path::new("/u/AppData/Local/hyperburn/connect"));
+        assert_eq!(l.profiles, Path::new("/u/AppData/Local/hyperburn/profiles"));
         assert_eq!(l.usage, Path::new("/u/AppData/Local/hyperburn/usage.jsonl"));
         assert_eq!(l.logs, Path::new("/u/AppData/Local/hyperburn/logs"));
         assert_eq!(l.service, Path::new("/u/AppData/Local/hyperburn/service"));
@@ -214,6 +223,7 @@ mod tests {
             assert_eq!(l.hw_cache, Path::new("/hb/hw.json"));
             assert_eq!(l.models, Path::new("/hb/models"));
             assert_eq!(l.connect, Path::new("/hb/connect"));
+            assert_eq!(l.profiles, Path::new("/hb/profiles"));
             assert_eq!(l.usage, Path::new("/hb/usage.jsonl"));
 
             let legacy = layout_with(inputs(None, Some("/legacy"), windows), &|_| true);
@@ -229,6 +239,7 @@ mod tests {
         assert_eq!(fresh.hw_cache, Path::new("/u/.hyperburn/hw.json"));
         assert_eq!(fresh.models, Path::new("/u/.hyperburn/models"));
         assert_eq!(fresh.connect, Path::new("/u/.hyperburn/connect"));
+        assert_eq!(fresh.profiles, Path::new("/u/.hyperburn/profiles"));
         assert_eq!(fresh.usage, Path::new("/u/.hyperburn/usage.jsonl"));
 
         let legacy = layout_with(inputs(None, None, false), &|p| {

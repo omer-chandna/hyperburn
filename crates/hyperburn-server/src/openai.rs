@@ -404,10 +404,18 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// One frame on a Chat Completions SSE stream: either a `data:` payload or a comment keepalive.
+pub(crate) enum ChatSseFrame {
+    Data(String),
+    Keepalive,
+}
+
 /// Renders the engine's messages as Chat Completions stream payloads (the text of each `data:` line): the role
 /// chunk on `Started`, a chunk per delta, then the tool-call chunks, the finish chunk, the usage chunk (with
 /// `include_usage`) and `[DONE]`. A failure after the start is the error body, then `[DONE]`.
-pub(crate) fn openai_render(include_usage: bool) -> impl FnMut(Msg) -> Rendered<String> + Unpin {
+pub(crate) fn openai_render(
+    include_usage: bool,
+) -> impl FnMut(Msg) -> Rendered<ChatSseFrame> + Unpin {
     let mut head: Option<(String, u64, String)> = None;
     move |m| {
         let mut items = Vec::new();
@@ -416,13 +424,13 @@ pub(crate) fn openai_render(include_usage: bool) -> impl FnMut(Msg) -> Rendered<
             Msg::Started {
                 id, created, model, ..
             } => {
-                items.push(chunk(
+                items.push(ChatSseFrame::Data(chunk(
                     &id,
                     created,
                     &model,
                     json!({"role": "assistant", "content": ""}),
                     None,
-                ));
+                )));
                 head = Some((id, created, model));
             }
             Msg::Delta(d) => {
@@ -435,25 +443,39 @@ pub(crate) fn openai_render(include_usage: bool) -> impl FnMut(Msg) -> Rendered<
                         delta.insert("content".into(), json!(d.content));
                     }
                     if !delta.is_empty() {
-                        items.push(chunk(id, *created, model, Value::Object(delta), None));
+                        items.push(ChatSseFrame::Data(chunk(
+                            id,
+                            *created,
+                            model,
+                            Value::Object(delta),
+                            None,
+                        )));
                     }
                 }
             }
             Msg::Done(c) => {
                 for (i, call) in c.tool_calls.iter().enumerate() {
                     let delta = json!({"tool_calls": [tool_call_json(call, Some(i))]});
-                    items.push(chunk(&c.id, c.created, &c.model, delta, None));
+                    items.push(ChatSseFrame::Data(chunk(
+                        &c.id, c.created, &c.model, delta, None,
+                    )));
                 }
-                items.push(chunk(&c.id, c.created, &c.model, json!({}), Some(c.finish)));
+                items.push(ChatSseFrame::Data(chunk(
+                    &c.id,
+                    c.created,
+                    &c.model,
+                    json!({}),
+                    Some(c.finish),
+                )));
                 if include_usage {
-                    items.push(usage_chunk(&c));
+                    items.push(ChatSseFrame::Data(usage_chunk(&c)));
                 }
-                items.push("[DONE]".into());
+                items.push(ChatSseFrame::Data("[DONE]".into()));
                 end = true;
             }
             Msg::Fail(e) => {
-                items.push(e.body().to_string());
-                items.push("[DONE]".into());
+                items.push(ChatSseFrame::Data(e.body().to_string()));
+                items.push(ChatSseFrame::Data("[DONE]".into()));
                 end = true;
             }
             Msg::Count(_) => {}

@@ -177,6 +177,38 @@ It writes three things (keeping existing comments, `[profiles.*]`, `[mcp_servers
 
 Local models run on `hyperburn serve`; everything else forwards byte-for-byte to `https://chatgpt.com/backend-api/codex` (or `https://api.openai.com/v1` with `--api-key`, or `connect.codex_upstream` if set) on loopback only, with `Authorization` and `ChatGPT-Account-ID` untouched. **Restart `hyperburn serve` after connect** (and after undo), and keep it running while you use Codex. Because Codex mounts under `/codex`, `claude-code`, `opencode`, and `codex` can all stay connected to one `hyperburn serve` at the same time. If `config.toml` already points `model_provider` at a custom gateway, connect refuses and names `hyperburn config set connect.codex_upstream <url>`.
 
+### Connect T3 Code
+
+`hyperburn connect t3code` configures **T3 Code** (`pingdotgg/t3code`) in **Mode A (direct frontier + isolated local OpenCode worker)**: your frontier Claude Code and Codex threads keep talking directly to Anthropic / OpenAI with zero gateway feature loss (keeping Claude Code settings sync and standalone CLI Remote Control intact), while T3 Code delegates substantial coding and test tasks in-place (`delegate_task` with `isolation: "shared"`, `mode: "async"`) to a locked local `hyperburn` provider instance backed by OpenCode + `hyperburn serve`.
+
+```
+hyperburn connect t3code                         # registers providerInstances.hyperburn in ~/.t3/userdata/settings.json
+hyperburn connect t3code --model qwen4-35b-a3b:Q4_K_M --ctx 64K
+hyperburn connect t3code --undo
+```
+
+It writes three things (leaving your standalone `~/.config/opencode/opencode.json` untouched):
+
+- an isolated OpenCode config under Hyperburn's data directory (`profiles/t3code/config/opencode/opencode.json`) locked to `enabled_providers: ["hyperburn"]` with `timeout: false` and `X-Hyperburn-Agent: t3code`;
+- `providerInstances.hyperburn` (`driver: "opencode"`) in `~/.t3/userdata/settings.json` (or `$T3CODE_HOME/userdata/settings.json`, preserving JSONC comments), pointing T3 Code's managed OpenCode instance at that isolated config;
+- a marked `delegate_task` block in `~/.claude/CLAUDE.md` (and `~/.codex/AGENTS.md` when `~/.codex` exists) enforcing one local GPU delegation at a time.
+
+Pair with `hyperburn service install` so `hyperburn serve` stays listening on `127.0.0.1:8090` while you steer threads remotely via `T3 Connect` from web or mobile. For stricter isolation on remote `T3 Connect` sessions, set `"enablePreviewTunnel": false` in `~/.t3/userdata/settings.json`.
+
+### Connect Orca
+
+`hyperburn connect orca` prepares isolated Hyperburn profiles for **Orca** (`stablyai/orca`) without touching Orca's live SQLite profile database (`profile-state.db`) or your global `~/.claude/settings.json`:
+
+```
+hyperburn connect orca                           # isolated Hyperburn OpenCode profile + customAcpAgents snippet
+hyperburn connect orca --claude-profile          # also creates an isolated Claude Code profile (keeps global /rc intact)
+hyperburn connect orca --undo
+```
+
+- **Structured Chat / CLI delegation (default):** writes `profiles/orca/opencode/opencode.json` (locked to `enabled_providers: ["hyperburn"]`, `timeout: false`, `X-Hyperburn-Agent: orca`) and prints the ready-to-paste `customAcpAgents` entry (`opencode acp` with isolated `OPENCODE_CONFIG_DIR` + XDG dirs) plus the `orca orchestration worker-start --worktree new-child --agent hyperburn` command (or `--agent opencode --model hyperburn/<model>` when `hyperburn connect opencode` is also connected).
+- **Isolated hybrid Claude Code (`--claude-profile`):** writes a standalone Claude Code config under `profiles/orca/claude/` and prints the `customCliAgents` entry (`hookPreset: "claude-hooks"`, `CLAUDE_CONFIG_DIR`), enabling Anthropic pass-through on `hyperburn serve` without modifying `~/.claude/settings.json`.
+- **Remote GPU rig & gotchas:** pair `hyperburn service install` on your GPU workstation with `orca serve` (or SSH-managed `orcad`) and Orca's mobile companion app — agents inherit `127.0.0.1:8090` directly on the GPU host (note Windows WSL2 NAT hosts isolate localhost from Windows). Do not put `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` in Orca's per-project `envVars` (Orca strips them); if Orca's `httpProxyUrl` setting is enabled, include `127.0.0.1,localhost` in `httpProxyBypassRules`.
+
 ### Usage
 
 `hyperburn serve` appends one JSON line per completed request to `usage.jsonl` in the data directory (beside `connect/`). Each line stores only timestamp, agent, model, local/upstream and token counts — never prompts, completions, headers or credentials.
@@ -187,7 +219,7 @@ hyperburn usage --since 1h --models # split by model to compare with Claude Code
 hyperburn usage --json              # raw counts (input, cache_read, cache_write, output)
 ```
 
-`LOCAL IN` / `FRONTIER IN` show non-cached input tokens (for Anthropic frontier models, `input_tokens + cache_creation_input_tokens`; for OpenAI Responses / Codex, `input_tokens - cached_tokens`); `LOCAL CACHED` / `FRONTIER CACHED` show cache reads (`cache_read_input_tokens` / `cached_tokens`). OpenCode talks to its frontier provider directly, so its frontier columns stay `-`. If you connected OpenCode before `hyperburn usage` landed, run `hyperburn connect opencode` once more so OpenCode sends `X-Hyperburn-Agent: opencode` (legacy `X-Torsion-Agent: opencode` headers are also accepted; otherwise requests count under `other`, unless `User-Agent` names OpenCode).
+`LOCAL IN` / `FRONTIER IN` show non-cached input tokens (for Anthropic frontier models, `input_tokens + cache_creation_input_tokens`; for OpenAI Responses / Codex, `input_tokens - cached_tokens`); `LOCAL CACHED` / `FRONTIER CACHED` show cache reads (`cache_read_input_tokens` / `cached_tokens`). OpenCode, T3 Code (Mode A), and Orca (unproxied) talk to their frontier providers directly, so their frontier columns stay `-`. Requests carrying `X-Hyperburn-Agent: t3code`, `orca`, `opencode`, or `codex` (as well as legacy `X-Torsion-Agent`) are attributed to their respective agent rows.
 
 `hyperburn bench` supports three suites via `--suite`: `coding` (default: six coding prompts, warm-up then best of `--reps` runs of 256 tokens each, printing per-task decode/prompt tok/s and geometric mean), `agent` (6,144-token first prompt followed by 150-token and 750-token prefix-cached follow-ups), and `long` (32K or 256K long-context prefill and decode, controlled by `--ctx`). With `--output`, it saves the measurements and generated tokens as JSON. It prints the settings it ran with: those `hyperburn tune` stored, the defaults with `--untuned`, and `--set NAME=VALUE` over either.
 

@@ -1,7 +1,7 @@
 use crate::commands;
 use crate::config::Config;
 use crate::connect::store::Store;
-use crate::connect::{self, Meta, claude_code, codex};
+use crate::connect::{self, Meta, claude_code, codex, orca};
 use crate::model_source::CliModelSource;
 use crate::paths;
 use anyhow::{Context, Result};
@@ -51,13 +51,17 @@ fn host_warning(host: &str) -> Option<String> {
 }
 
 /// Anthropic's API, where Claude Code's own traffic goes unless `connect.anthropic_upstream` says otherwise.
-const ANTHROPIC_API: &str = "https://api.anthropic.com";
+pub(crate) const ANTHROPIC_API: &str = "https://api.anthropic.com";
 
-/// Where to forward Anthropic models this server does not run: only while Claude Code is connected (at any scope).
+/// Where to forward Anthropic models this server does not run: while Claude Code is connected
+/// (at any scope), or while Orca is connected with `--claude-profile` (`meta.upstream` set).
 pub fn upstream_for(cfg: &Config, connections: &[(String, Meta)]) -> Option<String> {
     connections
         .iter()
-        .any(|(key, _)| connect::agent_of(key) == claude_code::ID)
+        .any(|(key, meta)| {
+            connect::agent_of(key) == claude_code::ID
+                || (connect::agent_of(key) == orca::ID && meta.upstream.is_some())
+        })
         .then(|| {
             cfg.connect
                 .anthropic_upstream
@@ -122,8 +126,8 @@ pub fn run(args: Args) -> Result<()> {
     let codex_upstream = codex_upstream_for(&cfg, &connections);
     if upstream.is_some() && !hyperburn_server::is_loopback_host(&args.host) {
         eprintln!(
-            "warning: Claude Code is connected, but its own requests are not forwarded to Anthropic while --host \
-             {} is not a loopback address",
+            "warning: Anthropic forwarding is enabled (Claude Code / Orca Claude profile), but \
+             requests are not forwarded upstream while --host {} is not a loopback address",
             args.host
         );
     }
@@ -198,6 +202,15 @@ mod tests {
             Some("https://llm.corp.example")
         );
         assert_eq!(upstream_for(&cfg, &conn(&["opencode"])), None);
+        // Orca without --claude-profile does not turn on Anthropic pass-through; with it, it does.
+        assert_eq!(
+            upstream_for(&cfg, &[("orca".into(), test_meta(None))]),
+            None
+        );
+        assert_eq!(
+            upstream_for(&cfg, &[("orca".into(), test_meta(Some(ANTHROPIC_API)))]).as_deref(),
+            Some("https://llm.corp.example")
+        );
     }
 
     #[test]
