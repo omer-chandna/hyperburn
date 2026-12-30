@@ -318,7 +318,7 @@ void carve_permanent(Arena& a, const Model& m, int bc, int max_seq, int kv_mode,
     b->vram_groups = a.take<VramGroup>(kGroupMaxCols * kNUsed);
     b->n_vram_groups = a.take<int>(1);
     b->hand_idle = a.take<unsigned long long>(2);
-    b->predicted = a.take<int>(kMaxLookahead);
+    b->predicted = a.take<int>(kPredictStateInts);
     b->ple_conv_state = a.take<float>(static_cast<uint64_t>(kPleHist) * kDH);
     b->ple_saved = a.take<float>(static_cast<uint64_t>(kMaxCols) * kDH);
     if (m.cfg.draft_layer) {
@@ -1619,8 +1619,8 @@ void launch_prediction(Q4Engine& e, const HybridPass& hp, int layer) {
         const Layer& to = e.m.layers[layer + 1 + d];
         targets.at[d] = {fp(to.hc_ffn_norm), fp(to.router), e.look.h + d};
     }
-    k_predict<<<dim3(kPredictBlocks, n), 256, 0, e.stream>>>(e.b.R, targets, e.look.experts, e.b.rlog, e.b.predicted,
-                                                             hp.number(layer));
+    k_predict<<<dim3(kPredictBlocks, n, hp.T), 256, 0, e.stream>>>(e.b.R, targets, e.look.experts, e.b.rlog,
+                                                                   e.b.predicted, hp.number(layer));
 }
 
 // The launches of a hybrid MoE layer. Its kernels, like all others of a hybrid pass, are loaded by load_kernels.
@@ -2784,7 +2784,7 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
         TRY(pin(sizeof(Prediction) * kMaxLookahead, "the lookahead's predictions", &q));
         std::memset(q, 0, sizeof(Prediction) * kMaxLookahead);
         e->look.h = static_cast<Prediction*>(q);
-        TRY(ck(cudaMemsetAsync(e->b.predicted, 0, sizeof(int) * kMaxLookahead, e->stream)));
+        TRY(ck(cudaMemsetAsync(e->b.predicted, 0, sizeof(int) * kPredictStateInts, e->stream)));
     }
     apply_tunables(*e, t);
     TRY(ck(cudaStreamSynchronize(e->stream)));

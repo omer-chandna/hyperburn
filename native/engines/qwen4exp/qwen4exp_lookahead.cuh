@@ -24,10 +24,13 @@ namespace q4x {
 
 constexpr int kMaxLookahead = 2;       // layers
 constexpr int kMaxLookaheadExtra = 16;  // experts beyond the kNUsed a layer chooses
+constexpr int kMaxPredictCols = kGroupMaxCols;  // verify columns predicted per layer
+constexpr int kPredictStateInts = kMaxLookahead * (kMaxPredictCols + 1);
+static_assert(kMaxLookahead * kMaxPredictCols <= kMaxCols, "b.rlog holds lookahead logits for all targets x cols");
 
 struct Prediction {
     HandFlag posted;  // the number of the layer that made it
-    alignas(64) int ids[kNUsed + kMaxLookaheadExtra];  // likeliest first
+    alignas(64) int ids[kMaxPredictCols * (kNUsed + kMaxLookaheadExtra)];  // by column c: ids[c * n + 0..n-1]
 };
 
 namespace {
@@ -45,15 +48,22 @@ struct PredictionTargets {
 
 constexpr int kPredictBlocks = 16;
 
-// Predicts the n experts each target layer will choose. Every block computes the router's input, then the logits of
-// kNExp / kPredictBlocks experts; the last one to finish ranks them all. logits: scratch [targets][kNExp]. finished:
-// blocks that are done, [targets], 0 before and after. grid (kPredictBlocks, targets), 256 threads.
+// Predicts the n experts each target layer will choose for T = gridDim.z columns (1..kMaxPredictCols). Every block
+// computes the router's input for column c = blockIdx.z, then the logits of kNExp / kPredictBlocks experts; the last
+// block for (target, c) ranks them into target.to->ids[c * n + 0..n-1], and the last column for target posts
+// target.to->posted = layer. logits: scratch [targets * T][kNExp]. finished: [kPredictStateInts], 0 before and after.
+// grid (kPredictBlocks, targets, T), 256 threads.
 __global__ void __launch_bounds__(256)
     k_predict(const float* R, PredictionTargets targets, int n, float* logits, int* finished,
               unsigned long long layer) {
     __shared__ float sm[8];
     __shared__ float x[kD];
-    const PredictionTarget target = targets.at[blockIdx.y];
+    const int d = static_cast<int>(blockIdx.y);
+    const int c = static_cast<int>(blockIdx.z);
+    const int T = static_cast<int>(gridDim.z);
+    const int slice = d * T + c;
+    const PredictionTarget target = targets.at[d];
+    const float* Rc = R + static_cast<size_t>(c) * kDH;
     const int t = threadIdx.x;
     float mean[8] = {};
 #pragma unroll
@@ -62,7 +72,7 @@ __global__ void __launch_bounds__(256)
         float ss = 0.f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            v[j] = R[s * kD + t + 256 * j];
+            v[j] = Rc[s * kD + t + 256 * j];
             ss += v[j] * v[j];
         }
         const float inv = rsqrtf(block_sum<8>(ss, sm) / static_cast<float>(kD) + 1e-6f);
@@ -75,7 +85,7 @@ __global__ void __launch_bounds__(256)
 
     // Two experts per warp.
     constexpr int kRows = kNExp / kPredictBlocks / 8;
-    volatile float* all = logits + static_cast<size_t>(blockIdx.y) * kNExp;
+    volatile float* all = logits + static_cast<size_t>(slice) * kNExp;
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
         const int row = (blockIdx.x * 8 + t / 32) * kRows + r;
@@ -89,7 +99,7 @@ __global__ void __launch_bounds__(256)
     __shared__ bool last;
     __threadfence();
     __syncthreads();
-    if (t == 0) last = atomicAdd(finished + blockIdx.y, 1) == kPredictBlocks - 1;
+    if (t == 0) last = atomicAdd(finished + slice, 1) == kPredictBlocks - 1;
     __syncthreads();
     if (!last) return;
     if (t < 32) {
@@ -99,11 +109,20 @@ __global__ void __launch_bounds__(256)
         for (int k = 0; k < n; ++k) {
             float value;
             const int expert = take_highest(v, &value);
-            if (t == 0) static_cast<volatile int*>(target.to->ids)[k] = expert;
+            if (t == 0) static_cast<volatile int*>(target.to->ids)[c * n + k] = expert;
         }
-        if (t == 0) finished[blockIdx.y] = 0;
+        if (t == 0) finished[slice] = 0;
     }
-    hand_set(target.to->posted, layer);
+    __syncthreads();
+    __shared__ bool all_cols_done;
+    if (t == 0) {
+        __threadfence_system();
+        int* done_cols = finished + kMaxLookahead * kMaxPredictCols;
+        all_cols_done = atomicAdd(done_cols + d, 1) == T - 1;
+        if (all_cols_done) done_cols[d] = 0;
+    }
+    __syncthreads();
+    if (all_cols_done) hand_set(target.to->posted, layer);
 }
 
 }  // namespace

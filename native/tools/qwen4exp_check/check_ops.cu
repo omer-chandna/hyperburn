@@ -1208,37 +1208,44 @@ static void check_prediction(std::mt19937& rng) {
     Pool m;
     Prediction* p = nullptr;
     CK(cudaHostAlloc(reinterpret_cast<void**>(&p), sizeof(Prediction) * kMaxLookahead, cudaHostAllocDefault));
-    const std::vector<float> R0 = randn(kDH, rng, 3.f);
+    const std::vector<float> R0 = randn(static_cast<size_t>(kMaxPredictCols) * kDH, rng, 3.f);
     PredictionTargets targets{};
-    std::vector<int> want[kMaxLookahead];
+    std::vector<int> want[kMaxLookahead][kMaxPredictCols];
     for (int d = 0; d < kMaxLookahead; ++d) {
         const std::vector<float> norm = randn(kDH, rng), router = randn(static_cast<size_t>(kNExp) * kD, rng);
         targets.at[d] = {m.to(norm), m.to(router), p + d};
-        std::vector<double> x(kD), logits(kNExp);
-        for (int s = 0; s < kHc; ++s) {
-            double ss = 0;
-            for (int i = 0; i < kD; ++i) ss += static_cast<double>(R0[s * kD + i]) * R0[s * kD + i];
-            const double inv = 1 / std::sqrt(ss / kD + 1e-6);
-            for (int i = 0; i < kD; ++i) x[i] += inv * R0[s * kD + i] * norm[s * kD + i] / kHc;
+        for (int c = 0; c < kMaxPredictCols; ++c) {
+            std::vector<double> x(kD), logits(kNExp);
+            const float* Rc = R0.data() + static_cast<size_t>(c) * kDH;
+            for (int s = 0; s < kHc; ++s) {
+                double ss = 0;
+                for (int i = 0; i < kD; ++i) ss += static_cast<double>(Rc[s * kD + i]) * Rc[s * kD + i];
+                const double inv = 1 / std::sqrt(ss / kD + 1e-6);
+                for (int i = 0; i < kD; ++i) x[i] += inv * Rc[s * kD + i] * norm[s * kD + i] / kHc;
+            }
+            for (int e = 0; e < kNExp; ++e) {
+                for (int i = 0; i < kD; ++i) logits[e] += x[i] * router[static_cast<size_t>(e) * kD + i];
+                want[d][c].push_back(e);
+            }
+            std::sort(want[d][c].begin(), want[d][c].end(), [&](int a, int b) { return logits[a] > logits[b]; });
         }
-        for (int e = 0; e < kNExp; ++e) {
-            for (int i = 0; i < kD; ++i) logits[e] += x[i] * router[static_cast<size_t>(e) * kD + i];
-            want[d].push_back(e);
-        }
-        std::sort(want[d].begin(), want[d].end(), [&](int a, int b) { return logits[a] > logits[b]; });
     }
-    float *R = m.to(R0), *logits = m.n<float>(kMaxLookahead * kNExp);
-    int* finished = m.to(std::vector<int>(kMaxLookahead, 0));
+    float *R = m.to(R0), *logits = m.n<float>(kMaxLookahead * kMaxPredictCols * kNExp);
+    int* finished = m.to(std::vector<int>(kPredictStateInts, 0));
     unsigned long long number = 6;
-    for (const int n : {kNUsed, kNUsed + kMaxLookaheadExtra}) {
-        std::memset(static_cast<void*>(p), 0xff, sizeof(Prediction) * kMaxLookahead);
-        ++number;
-        k_predict<<<dim3(kPredictBlocks, kMaxLookahead), 256>>>(R, targets, n, logits, finished, number);
-        CK(cudaDeviceSynchronize());
-        for (int d = 0; d < kMaxLookahead; ++d) {
-            expect_bits("prediction: ids", p[d].ids, want[d].data(), n);
-            const unsigned long long posted = p[d].posted.value;
-            expect_bits("prediction: posted", &posted, &number, 1);
+    for (const int T : {1, 4, kMaxPredictCols}) {
+        for (const int n : {kNUsed, kNUsed + kMaxLookaheadExtra}) {
+            std::memset(static_cast<void*>(p), 0xff, sizeof(Prediction) * kMaxLookahead);
+            ++number;
+            k_predict<<<dim3(kPredictBlocks, kMaxLookahead, T), 256>>>(R, targets, n, logits, finished, number);
+            CK(cudaDeviceSynchronize());
+            for (int d = 0; d < kMaxLookahead; ++d) {
+                for (int c = 0; c < T; ++c) {
+                    expect_bits("prediction T=" + std::to_string(T) + ": ids", p[d].ids + c * n, want[d][c].data(), n);
+                }
+                const unsigned long long posted = p[d].posted.value;
+                expect_bits("prediction T=" + std::to_string(T) + ": posted", &posted, &number, 1);
+            }
         }
     }
     CK(cudaFreeHost(p));

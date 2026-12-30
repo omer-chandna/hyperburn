@@ -106,7 +106,7 @@ HybridPass begin_hybrid(Q4Engine& e, int T, int base, int end) {
     hp.T = T;
     hp.base = hp.launched = hp.served = hp.flushed = base;
     hp.first = hy.last_layer + 1;
-    hp.predicts = e.look.layers > 0 && T == 1 && end - base > 1;
+    hp.predicts = e.look.layers > 0 && T <= kMaxPredictCols && end - base > 1;
     hy.last_layer += static_cast<uint64_t>(end - base);
     hy.pass = hp.first;
     hy.base = base;
@@ -205,16 +205,42 @@ void take_predictions(Q4Engine& e, const HybridPass& hp, int layer) {
         la.taken[d - 1] = number;
         const uint64_t by = number + static_cast<uint64_t>(d);
         size_t at = la.replace(by);
+        // Count how many columns predict each expert (for T > 1, multi-column consensus is highest confidence;
+        // single-column guesses are limited to top-6 ranks unless lookahead_extra explicitly asks for more).
+        const int max_rank = hp.T > 1 && la.experts == kNUsed ? 6 : la.experts;
+        std::array<uint8_t, kNExp> votes{};
+        std::array<int, kNExp> best_rank{};
+        best_rank.fill(kNExp);
         for (int i = 0; i < la.experts; ++i) {
-            const int x = static_cast<const volatile int*>(made.ids)[i];
-            if (x < 0 || x >= kNExp) continue;
+            for (int c = 0; c < hp.T; ++c) {
+                const int x = static_cast<const volatile int*>(made.ids)[c * la.experts + i];
+                if (x < 0 || x >= kNExp) continue;
+                ++votes[x];
+                if (i < best_rank[x]) best_rank[x] = i;
+            }
+        }
+        auto emit = [&](int x) {
             const size_t key = ExpertManager::key(layer + d, x);
-            if (ex.slot_of[key] >= 0) continue;
+            if (ex.slot_of[key] >= 0) return;
             if (ex.ram.place_of[key] >= 0) {
                 ex.ram.places[ex.ram.place_of[key]].wanted_by = by;
-                continue;
+                return;
             }
             la.wanted.insert(la.wanted.begin() + static_cast<std::ptrdiff_t>(at++), {by, layer + d, x});
+        };
+        // First emit experts agreed upon by >= 2 columns (ascending best rank), then top-ranked single-column guesses.
+        std::array<uint8_t, kNExp> emitted{};
+        for (int pass_multi = 1; pass_multi >= 0; --pass_multi) {
+            const int lim = pass_multi ? la.experts : max_rank;
+            for (int i = 0; i < lim; ++i) {
+                for (int c = 0; c < hp.T; ++c) {
+                    const int x = static_cast<const volatile int*>(made.ids)[c * la.experts + i];
+                    if (x < 0 || x >= kNExp || emitted[x]) continue;
+                    if (pass_multi && votes[x] < 2) continue;
+                    emitted[x] = 1;
+                    emit(x);
+                }
+            }
         }
     }
 }
@@ -660,6 +686,9 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
         if (gave_up(e)) return fail_gave_up(e);
         Served done;
         TRY(serve_layer(e, hp, &done));
+        // k_predict for the layer just served ran during Wait B; submit async file reads for layer + 1 immediately
+        // so they overlap with promote(), GPU layer_trunk(layer + 1), and RAM CPU experts of layer + 1.
+        TRY(look_ahead(e, hp));
         TRY(promote(e, hp, done));
     }
 }
