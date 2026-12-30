@@ -1968,7 +1968,7 @@ ak_status take_routes(Q4Engine& e, WidePass& wp, int b) {
                 at.at[x] = At::kMissing;
                 at.tier[x] = ex.ram.find(key) ? HYPERBURN_TIER_RAM : HYPERBURN_TIER_FILE;
                 if (ex.ram.place_of[key] < 0) {
-                    const int place = ram_place(e, layer_expert_bytes(e.m.layers[at.layer]));
+                    const int place = ram_place(e, at.layer, layer_expert_bytes(e.m.layers[at.layer]));
                     if (place >= 0) (void)submit_expert(e, at.layer, x, place);  // if refused, read directly later
                 }
             }
@@ -2155,6 +2155,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
         (e.hy.wide_pool ? e.hy.wide_pool : e.hy.pool)->begin();
     }
     if (!ex.full_preload) {
+        if (w.ram_copy.size() < ex.ram.places.size()) w.ram_copy.resize(ex.ram.places.size(), 0);
         // The counts are whole numbers: among equals, what was known before decides.
         for (size_t k = 0; k < w.worth.size(); ++k) {
             w.worth[k] = static_cast<float>(ex.freq[k]) + std::min(0.01f * w.worth[k], 0.5f);

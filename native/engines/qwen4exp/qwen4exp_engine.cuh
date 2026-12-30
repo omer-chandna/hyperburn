@@ -117,6 +117,7 @@ struct Wide {
     std::vector<uint8_t> on_loan;        // by slot
     std::vector<uint64_t> slot_wave;     // by slot: the last wave that reads it
     std::vector<uint64_t> slot_copy;     // by slot: the copy that filled it, 0 = none of a wide pass
+    std::vector<uint64_t> ram_copy;      // by RAM place: the last direct pinned copy reading it
     std::vector<float> worth;            // [n_layers * kNExp], in the unit of ExpertManager::freq
     double ms_per_byte = 0;  // of a copy to VRAM, measured when the engine is created
     // Measured, as moving averages.

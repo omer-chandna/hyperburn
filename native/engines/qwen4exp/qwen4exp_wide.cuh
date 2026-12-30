@@ -281,25 +281,50 @@ int next_slot(Q4Engine& e, const WidePass& wp, bool steal) {
 
 // ---- Weights in host memory
 
-// A place in the RAM tier for an expert of `bytes` from the files: that of an expert which is in VRAM as well, where
-// this pass leaves it. So the two hold more different experts between them. -1: none.
-int ram_place(Q4Engine& e, uint64_t bytes) {
+// A place in the RAM tier for an expert of `bytes` from the files:
+// 1. An empty place.
+// 2. Else one whose expert is safely in VRAM as well (so VRAM + RAM hold more unique experts).
+// 3. Else the coldest RAM place from an already-finished layer (< layer), or failing that any other layer (!= layer),
+//    so take_routes can prefetch file experts asynchronously in parallel instead of stalling on QD=1 sync reads.
+int ram_place(Q4Engine& e, int layer, uint64_t bytes) {
     ExpertManager& ex = e.ex;
-    int best = -1;
-    float most = -1.f;
+    Wide& w = e.wide;
+    const uint64_t ended = copies_ended(e);
+    int best_dup = -1;
+    float most_dup = -1.f;
+    int best_past = -1;
+    float least_past = 1e30f;
+    int best_other = -1;
+    float least_other = 1e30f;
     for (size_t i = 0; i < ex.ram.places.size(); ++i) {
         const hyperburn::RamPlace& p = ex.ram.places[i];
         if (p.bytes != bytes || p.copying || p.reading > 0) continue;
+        if (i < w.ram_copy.size() && w.ram_copy[i] > ended) continue;
         if (p.key == hyperburn::RamPlace::kEmpty) return static_cast<int>(i);
+        const int owner_layer = static_cast<int>(p.key / kNExp);
+        if (owner_layer == layer) continue;
+        const float worth = w.worth[p.key];
         const int sl = ex.slot_of[p.key];
-        // A copy from this place may still be under way.
-        if (sl < 0 || e.wide.on_loan[sl] || e.wide.slot_copy[sl] > e.wide.copies_ended) continue;
-        if (e.wide.worth[p.key] > most) {
-            most = e.wide.worth[p.key];
-            best = static_cast<int>(i);
+        if (sl >= 0 && !w.on_loan[sl] && w.slot_copy[sl] <= ended) {
+            if (worth > most_dup) {
+                most_dup = worth;
+                best_dup = static_cast<int>(i);
+            }
+            continue;
+        }
+        if (owner_layer < layer) {
+            if (worth < least_past) {
+                least_past = worth;
+                best_past = static_cast<int>(i);
+            }
+        } else if (worth < least_other) {
+            least_other = worth;
+            best_other = static_cast<int>(i);
         }
     }
-    return best;
+    if (best_dup >= 0) return best_dup;
+    if (best_past >= 0) return best_past;
+    return best_other;
 }
 
 // The next staging slot that no copy reads.
@@ -361,6 +386,10 @@ ak_status copy_expert(Q4Engine& e, WidePass& wp, int x, int sl) {
     TRY(ck(cudaEventRecord(ex.ev_slot_ready[sl], cs)));
     w.copies.push_back(sl);
     w.slot_copy[sl] = ++w.copy;
+    if (in_ram && stage < 0) {
+        const int p = ex.ram.place_of[key];
+        if (p >= 0 && static_cast<size_t>(p) < w.ram_copy.size()) w.ram_copy[p] = w.copy;
+    }
     w.slot_wave[sl] = 0;
     ex.fill_slot(sl, layer, x);
     wp.at.at[x] = At::kVram;
