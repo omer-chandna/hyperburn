@@ -18,6 +18,9 @@ pub enum Agent {
     ClaudeCode,
     Opencode,
     Codex,
+    #[serde(rename = "t3code")]
+    T3Code,
+    Orca,
     #[default]
     Other,
 }

@@ -88,12 +88,58 @@ async fn local_requests_are_recorded_per_front_door() {
     assert_eq!(r.status, 200);
     let _ = r.json().await;
 
+    // 3b. /v1/chat/completions with X-Hyperburn-Agent: t3code overrides OpenCode User-Agent
+    let r = request_headers(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &chat.to_string(),
+        &[
+            ("X-Hyperburn-Agent", "t3code"),
+            ("User-Agent", "opencode/latest/2.3.2/acp"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let _ = r.json().await;
+
+    // 3c. /v1/chat/completions with X-Hyperburn-Agent: orca overrides OpenCode User-Agent
+    let r = request_headers(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &chat.to_string(),
+        &[
+            ("X-Hyperburn-Agent", "orca"),
+            ("User-Agent", "opencode/latest/2.3.2/acp"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let _ = r.json().await;
+
+    // 3d. /v1/responses with X-Hyperburn-Agent: t3code overrides Codex User-Agent
+    let resp_req = json!({"model": "toy-a", "max_output_tokens": 8, "input": "hello world"});
+    let r = request_headers(
+        addr,
+        "POST",
+        "/v1/responses",
+        &resp_req.to_string(),
+        &[
+            ("X-Hyperburn-Agent", "t3code"),
+            ("User-Agent", "codex/0.179.0"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let _ = r.json().await;
+
     // 4. /v1/chat/completions with neither → other
     let (status, _) = post_json(addr, "/v1/chat/completions", &chat).await;
     assert_eq!(status, 200);
 
-    let lines = read_lines(&log, 5).await;
-    assert_eq!(lines.len(), 5);
+    let lines = read_lines(&log, 8).await;
+    assert_eq!(lines.len(), 8);
     let recs: Vec<Record> = lines
         .iter()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -105,9 +151,15 @@ async fn local_requests_are_recorded_per_front_door() {
             Agent::Opencode,
             Agent::Opencode,
             Agent::Opencode,
+            Agent::T3Code,
+            Agent::Orca,
+            Agent::T3Code,
             Agent::Other
         ]
     );
+    assert!(lines[4].contains("\"agent\":\"t3code\""), "{}", lines[4]);
+    assert!(lines[5].contains("\"agent\":\"orca\""), "{}", lines[5]);
+    assert!(lines[6].contains("\"agent\":\"t3code\""), "{}", lines[6]);
     for r in &recs {
         assert_eq!(r.served, Served::Local);
         assert_eq!(r.model, "toy-a");
