@@ -96,6 +96,7 @@ public:
 
 private:
     Q4Engine& e;
+    bool park_pool_;
 };
 
 // Layers [base, end) for T columns.
@@ -295,7 +296,8 @@ struct Missed {
 struct Served {
     int layer = 0;
     uint64_t tick = 0;  // of its first use of an expert
-    std::vector<Missed> missed;
+    int n_missed = 0;
+    std::array<Missed, kMaxPairs> missed{};
 };
 
 // Starts background copies of a layer's missed experts to slots of experts used less: those of the file tier first,
@@ -305,7 +307,6 @@ struct Served {
 ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
     ExpertManager& ex = e.ex;
     const int layer = of.layer;
-    std::vector<Missed>& missed = of.missed;
     TRY(finish_promotions(e, false));
     // The stand-in has served since: the staging slots may hold other experts now, and the ticks are old.
     if (hp.served != layer + 1 || e.hy.failed != HYPERBURN_OK) return AK_OK;
@@ -313,7 +314,7 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
     // draft layer gets as much as one of those.
     const int NL = e.m.cfg.n_layers;
     const int budget = (e.hy.promote_max * (layer + 1 - hp.base) + NL - 1) / NL;
-    if (hp.promoted >= budget || missed.empty()) return AK_OK;
+    if (hp.promoted >= budget || of.n_missed == 0) return AK_OK;
     const uint64_t eb = layer_expert_bytes(e.m.layers[layer]);
     if (!ex.cacheable(eb)) return AK_OK;
     auto uses = [&](const Missed& m) { return ex.freq[ExpertManager::key(layer, m.x)]; };
@@ -321,7 +322,9 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
     auto free_stage = [&] {
         return static_cast<int>(std::find(ex.stage_busy, ex.stage_busy + kFileStage, false) - ex.stage_busy);
     };
-    std::stable_sort(missed.begin(), missed.end(), [&](const Missed& a, const Missed& b) {
+    Missed* const m_begin = of.missed.data();
+    Missed* const m_end = m_begin + of.n_missed;
+    std::stable_sort(m_begin, m_end, [&](const Missed& a, const Missed& b) {
         return in_ram(a) != in_ram(b) ? in_ram(b) : uses(a) > uses(b);
     });
     // A copy holds on to its staging slot. Leave enough of them for the next reads, which may not wait for a copy.
@@ -332,9 +335,10 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         const uint8_t* from;
         cudaEvent_t done;
     };
-    std::vector<Copy> copies;  // the last ones of ex.promotions
-    copies.reserve(missed.size());
-    for (const Missed& m : missed) {
+    std::array<Copy, kMaxPairs> copies;  // the last ones of ex.promotions
+    int n_copies = 0;
+    for (Missed* mp = m_begin; mp != m_end; ++mp) {
+        const Missed& m = *mp;
         if (hp.promoted >= budget) break;
         if (ex.promotions.size() >= static_cast<size_t>(e.hy.promote_max)) break;
         const size_t key = ExpertManager::key(layer, m.x);
@@ -357,8 +361,8 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         uint8_t* dst = ex.slot_mut(victim);
         const int place = staged ? -1 : ex.ram.place_of[key];
         // First what may throw: whatever is marked below is in `promotions`, where Call::abandon finds it.
-        copies.push_back({dst, staged ? ex.h_fstage[stage] : ram, ex.ev_slot_ready[victim]});
         ex.promotions.push_back({victim, stage, place, false});
+        copies[n_copies++] = {dst, staged ? ex.h_fstage[stage] : ram, ex.ev_slot_ready[victim]};
         ex.empty_slot(victim);
         ex.fill_slot(victim, layer, m.x);
         ex.slot_copying[victim] = 1;
@@ -371,20 +375,21 @@ ak_status promote(Q4Engine& e, HybridPass& hp, Served& of) {
         ++hp.promoted;
         ++e.hy.promoted;
     }
-    if (copies.empty()) return AK_OK;
+    if (n_copies == 0) return AK_OK;
     // Marked as under way, a copy keeps its slot and its source from everyone until finish_promotions has seen its end.
     size_t started = 0;
     ak_status st = AK_OK;
     {
         const Away away(e);
-        for (const Copy& c : copies) {
+        for (int i = 0; i < n_copies; ++i) {
+            const Copy& c = copies[i];
             st = ck(cudaMemcpyAsync(c.to, c.from, eb, cudaMemcpyHostToDevice, e.copy_stream));
             if (st == AK_OK) st = ck(cudaEventRecord(c.done, e.copy_stream));
             if (st != AK_OK) break;
             ++started;
         }
     }
-    const auto first = ex.promotions.end() - static_cast<std::ptrdiff_t>(copies.size());
+    const auto first = ex.promotions.end() - static_cast<std::ptrdiff_t>(n_copies);
     std::for_each(first, first + static_cast<std::ptrdiff_t>(started),
                   [](ExpertManager::Promotion& c) { c.started = true; });
     return st == AK_OK ? flush(e, e.copy_stream) : st;  // if it fails, so does the call, which empties the other slots
@@ -428,7 +433,9 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
     int n_reads = 0;
     std::array<int, kMaxPairs> waiting;  // the pairs that need them
     int n_waiting = 0;
-    std::vector<Missed> missed;
+    out->layer = layer;
+    out->tick = layer_tick;
+    out->n_missed = 0;
 
     const ExpertLayout at = expert_layout(L);
     auto add_job = [&](int p, const uint8_t* w) {
@@ -457,7 +464,7 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
             if (slot[x] >= 0) {
                 ex.slot_last[slot[x]] = ex.lfu_tick;
             } else {
-                missed.push_back({x, -1});
+                out->missed[out->n_missed++] = {x, -1};
             }
             if (place >= 0 && slot[x] < 0 && ex.ram.places[place].read_for == number) ++e.look.used;
         }
@@ -577,7 +584,8 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
                 if (!ex.stage_busy[fi]) break;
             }
             if (ex.stage_busy[fi]) return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: no free staging");
-            for (Missed& m : missed) {
+            for (int mi = 0; mi < out->n_missed; ++mi) {
+                Missed& m = out->missed[mi];
                 if (m.stage == fi) m.stage = -1;
                 if (m.x == x) m.stage = fi;
             }
@@ -599,7 +607,6 @@ ak_status serve_layer(Q4Engine& e, HybridPass& hp, Served* out) {
         hy.awaits_files = false;
         hy.at = {hp.served, false, std::chrono::steady_clock::now(), 0, 0};
     }
-    *out = {layer, layer_tick, std::move(missed)};
     return AK_OK;
 }
 
@@ -662,14 +669,16 @@ ak_status serve(Q4Engine& e, HybridPass& hp, int lead) {
 // finds the buffers unused.
 class Call {
 public:
-    explicit Call(Q4Engine& engine) : e(engine) { begin(); }
+    explicit Call(Q4Engine& engine, bool park_pool = true) : e(engine), park_pool_(park_pool) { begin(); }
     ~Call() {
         if (!ok) {
             abandon();
             cudaGetLastError();  // a failed launch would fail the next call as well
         }
-        if (e.hy.pool) e.hy.pool->end();
-        if (e.hy.wide_pool) e.hy.wide_pool->end();
+        if (park_pool_) {
+            if (e.hy.pool) e.hy.pool->end();
+            if (e.hy.wide_pool) e.hy.wide_pool->end();
+        }
     }
     Call(const Call&) = delete;
     Call& operator=(const Call&) = delete;
@@ -717,6 +726,7 @@ private:
     }
 
     Q4Engine& e;
+    bool park_pool_;
 };
 
 }  // namespace

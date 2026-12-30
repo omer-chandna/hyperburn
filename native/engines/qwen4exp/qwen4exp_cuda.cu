@@ -2213,7 +2213,7 @@ ak_status narrow_moe(Q4Engine& e, HybridPass& hp, bool hybrid, int layer, int T)
 // there, and which snapshots they give. A wide one takes `snaps` on its way. may_wait: it may be a hybrid one, whose
 // waits for the host have a limit.
 ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, bool may_wait,
-               const Snaps& snaps = {}) {
+               const Snaps& snaps = {}, bool fill_mtp = true) {
     const bool hybrid = may_wait && e.hy.on && T <= kMaxCols;
     if (hybrid) {
         if (e.hy.wide_pool) e.hy.wide_pool->end();
@@ -2258,7 +2258,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
     {
         const Away away(e);
         if (n_out > 0) TRY(output_head(e, T, pos0, n_out));
-        if (e.m.cfg.draft_layer) {
+        if (fill_mtp && e.m.cfg.draft_layer) {
             TRY(ck(cudaEventRecord(e.ev_fill[0], e.stream)));
             TRY(mtp_fill(e, T, pos0));
             TRY(ck(cudaEventRecord(e.ev_fill[1], e.stream)));
@@ -2478,10 +2478,10 @@ ak_status try_twice(Q4Engine& e, Call& call, const std::string& what, const Run&
 // ended. It can run a second time, since it leaves the recurrent state as it was. What the first try replayed into the
 // state belongs there, and is no longer due; what it wrote by position is written again.
 ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int pos0, int n_out, int32_t* argmax,
-                      float* last_logits) {
+                      float* last_logits, bool fill_mtp = true) {
     const std::string what = "the pass of " + std::to_string(T) + " tokens at " + std::to_string(pos0);
     return try_twice(e, call, what, [&]() -> ak_status {
-        TRY(pass(e, tokens, T, pos0, n_out, call.may_wait));
+        TRY(pass(e, tokens, T, pos0, n_out, call.may_wait, {}, fill_mtp));
         return fetch(e, n_out, argmax, last_logits, e.m.cfg.vocab);
     });
 }
@@ -2501,11 +2501,12 @@ ak_status mtp_draft(Q4Engine& e, Call& call, const float* h, int32_t token, int 
 // Drafts [from, k) of a chain for what follows `token`, which itself follows the sequence; out has those before them.
 // logits: as many drafts' as fit into a vocabulary's, may be null. made: how many drafts the chain has, also if one
 // fails. The sequence stays as it is then too: what drafts write lies behind it.
-ak_status draft_chain(Q4Engine& e, int32_t token, int from, int k, int32_t* out, float* logits, int* made) {
+ak_status draft_chain(Q4Engine& e, int32_t token, int from, int k, int32_t* out, float* logits, int* made,
+                      bool park_pool = true) {
     *made = from;
     if (!e.m.cfg.draft_layer) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: this model has no draft layer");
     e.seq_tokens.resize(static_cast<size_t>(e.p));  // a restore leaves more, which the drafts overwrite
-    Call call(e);
+    Call call(e, park_pool);
     settle_h(e);
     const int rows = draft_rows(e);
     for (int i = from; i < k; ++i) {
@@ -2964,6 +2965,7 @@ hyperburn_status q_prefill(hyperburn_engine* eng, const int32_t* tokens, int32_t
             e.p = 0;
             TRY(reset_state(e));
         }
+        e.fill_recorded = false;
         // From here on the attention caches hold no more than the passes that ended have written.
         e.seq_tokens.resize(static_cast<size_t>(start));
         const hyperburn_snap* next = snaps;
@@ -2995,12 +2997,13 @@ hyperburn_status q_prefill(hyperburn_engine* eng, const int32_t* tokens, int32_t
 }
 
 // A narrow pass at the end of the sequence, and the argmax of its columns. The caller says how many of them count.
-hyperburn_status decode(Q4Engine& e, const int32_t* tokens, int T, int32_t* argmax) {
+hyperburn_status decode(Q4Engine& e, const int32_t* tokens, int T, int32_t* argmax, bool fill_mtp = true,
+                        bool park_pool = true) {
     TRY(use_device(e));
     e.ready = false;
     e.seq_tokens.resize(static_cast<size_t>(e.p));  // a restore leaves more
-    Call call(e);
-    TRY(narrow_pass(e, call, tokens, T, e.p, T, argmax, nullptr));
+    Call call(e, park_pool);
+    TRY(narrow_pass(e, call, tokens, T, e.p, T, argmax, nullptr, fill_mtp));
     call.ok = true;
     e.seq_tokens.insert(e.seq_tokens.end(), tokens, tokens + T);
     e.ready = true;
@@ -3022,6 +3025,7 @@ hyperburn_status q_forward(hyperburn_engine* eng, const int32_t* tokens, int32_t
         }
         TRY(check_tokens(e, tokens, n, "forward"));
         TRY(decode(e, tokens, n, argmax));
+        e.fill_recorded = false;
         accept_columns(e, n);
         e.p += n;
         e.restored = false;
@@ -3051,6 +3055,8 @@ hyperburn_status q_set_tunables(hyperburn_engine* eng, const int32_t* tunables) 
         e.slots.drop_all();
         stop_reads(e);
         TRY(use_device(e));
+        TRY(ck(cudaStreamSynchronize(e.stream)));
+        e.fill_recorded = false;
         TRY(finish_promotions(e, true));
         TRY(reset_experts(e));
         apply_tunables(e, t);
@@ -3060,9 +3066,9 @@ hyperburn_status q_set_tunables(hyperburn_engine* eng, const int32_t* tunables) 
 
 // The drafts of a round that come from the draft layer: draft_chain, and how many there are. A round goes on without
 // those that fail, down to none.
-int make_drafts(Q4Engine& e, int32_t g, int from, int k, int32_t* out) {
+int make_drafts(Q4Engine& e, int32_t g, int from, int k, int32_t* out, bool park_pool = true) {
     int made = from;
-    if (draft_chain(e, g, from, k, out, nullptr, &made) != AK_OK) {
+    if (draft_chain(e, g, from, k, out, nullptr, &made, park_pool) != AK_OK) {
         std::fprintf(stderr, "%s; the round goes on with the %d drafts before that\n", hyperburn_last_error(), made);
     }
     return made;
@@ -3112,6 +3118,15 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
         TRY(check_tokens(e, tokens.data(), n_lookup + 1, "round"));
         TRY(use_device(e));
 
+        // Keep the CPU pool spinning across drafting and verification (1 wake/park per round instead of 3).
+        struct PoolPark {
+            Q4Engine& e;
+            ~PoolPark() {
+                if (e.hy.pool) e.hy.pool->end();
+                if (e.hy.wide_pool) e.hy.wide_pool->end();
+            }
+        } pool_park{e};
+
         const double began = now_ms();
         double first_ms = 0.0;
         double chain_ms = 0.0;
@@ -3119,14 +3134,16 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
         bool rejected = false;
         if (n_mtp > 0) {
             std::array<int32_t, kMaxCols> drafts{};
-            const int one = make_drafts(e, in->g, 0, 1, drafts.data());
+            const int one = make_drafts(e, in->g, 0, 1, drafts.data(), false);
             first_ms = now_ms() - began;
+            // Previous q_commit's mtp_fill ran ahead of draft 0 on e.stream and is already included in first_ms.
+            e.fill_recorded = false;
             // Without a first draft there is no gate, and the lookup's drafts stand.
             rejected = gate && one == 1 && drafts[0] != in->lookup[0];
             if (!gate || rejected) {
                 if (one == 1 && n_mtp > 1) {
                     const double chain_began = now_ms();
-                    k = make_drafts(e, in->g, 1, n_mtp, drafts.data());
+                    k = make_drafts(e, in->g, 1, n_mtp, drafts.data(), false);
                     chain_ms = now_ms() - chain_began;
                 } else {
                     k = one;
@@ -3136,11 +3153,15 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
         }
         const double drafted = now_ms();
         std::array<int32_t, kMaxCols> target{};
-        TRY(decode(e, tokens.data(), k + 1, target.data()));
+        TRY(decode(e, tokens.data(), k + 1, target.data(), false, false));
         const double verified = now_ms();
-        // The pass fills the draft layer's caches, which engine.h counts with the first draft.
+        // When no draft ran in this round, the previous q_commit's mtp_fill ran ahead of decode on e.stream;
+        // attribute its GPU time to first_ms (the fill cost) rather than verify_ms.
         float fill = 0.f;
-        if (e.m.cfg.draft_layer) TRY(ck(cudaEventElapsedTime(&fill, e.ev_fill[0], e.ev_fill[1])));
+        if (e.fill_recorded) {
+            TRY(ck(cudaEventElapsedTime(&fill, e.ev_fill[0], e.ev_fill[1])));
+            e.fill_recorded = false;
+        }
 
         *out = {};
         out->k = k;
@@ -3162,15 +3183,29 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
 }
 
 hyperburn_status q_commit(hyperburn_engine* eng, int32_t n) {
-    if (!eng) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: NULL engine");
-    Q4Engine& e = *E(eng);
-    if (!e.ready || e.round == 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: no round to commit");
-    if (n < 1 || n > e.round) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: %d outside 1..%d", n, e.round);
-    accept_columns(e, n);
-    e.p += n;
-    e.seq_tokens.resize(static_cast<size_t>(e.p));
-    e.round = 0;
-    return HYPERBURN_OK;
+    return hyperburn_guard([&]() -> hyperburn_status {
+        if (!eng) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: NULL engine");
+        Q4Engine& e = *E(eng);
+        if (!e.ready || e.round == 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: no round to commit");
+        if (n < 1 || n > e.round) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: %d outside 1..%d", n, e.round);
+        if (e.m.cfg.draft_layer) {
+            TRY(use_device(e));
+            TRY(ck(cudaEventRecord(e.ev_fill[0], e.stream)));
+            TRY(mtp_fill(e, n, e.p));
+            TRY(ck(cudaEventRecord(e.ev_fill[1], e.stream)));
+            if (e.kv_tiered) {
+                TRY(ck(cudaStreamSynchronize(e.stream)));
+            } else {
+                TRY(ck(cudaGetLastError()));
+            }
+            e.fill_recorded = true;
+        }
+        accept_columns(e, n);
+        e.p += n;
+        e.seq_tokens.resize(static_cast<size_t>(e.p));
+        e.round = 0;
+        return HYPERBURN_OK;
+    });
 }
 
 hyperburn_status q_snapshot(hyperburn_engine* eng, int32_t slot) {
@@ -3212,6 +3247,7 @@ hyperburn_status q_restore(hyperburn_engine* eng, int32_t slot) {
         call.ok = true;
         accept_columns(e, 0);
         e.round = 0;
+        e.fill_recorded = false;
         e.p = static_cast<int>(prefix.size());
         e.restored = true;
         e.ready = true;

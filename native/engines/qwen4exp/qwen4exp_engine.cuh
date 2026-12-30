@@ -380,6 +380,7 @@ struct Q4Engine {
     bool stuck = false;                  // the GPU did not finish its work in time: nothing may be reused or freed
     int p = 0;                           // committed positions
     int round = 0;                       // columns of a round that waits for its commit
+    bool fill_recorded = false;          // ev_fill[0..1] holds an accepted-only mtp_fill queued by q_commit
     double prof_ms[kProfileKinds] = {};  // of all rounds: first, chain and verify, as hyperburn_round_out has them
     int prof_n[kProfileKinds] = {};      // rounds, drafts after a round's first, rounds
     Due due;

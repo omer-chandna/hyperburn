@@ -341,10 +341,12 @@ void ExpertPool::Impl::set_state(State state) {
 
 void ExpertPool::Impl::begin() {
     leave_callers_core();
-    set_state(State::Spinning);
+    if (state_.load(std::memory_order_relaxed) != State::Spinning) set_state(State::Spinning);
 }
 
-void ExpertPool::Impl::end() { set_state(State::Parked); }
+void ExpertPool::Impl::end() {
+    if (state_.load(std::memory_order_relaxed) != State::Parked) set_state(State::Parked);
+}
 
 void ExpertPool::Impl::worker() {
     set_default_float_env();
