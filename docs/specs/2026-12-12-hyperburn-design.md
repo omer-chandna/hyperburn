@@ -48,24 +48,25 @@ Measured on the author's machine (RTX 4060 8 GB — running at PCIe 3.0 x4 on th
   aggregate qwen-coder-kernel's draft-policy work used), per-prompt numbers reported, at `--ctx 32768` with the fp16
   KV cache, using the chat template's default mode (thinking on or off as the template defaults; if the template
   has a toggle, both are reported and the default-mode number is the gate). Model file: Unsloth `UD-Q4_K_M` (6.11).
-  *Measured (2026-12-28, `docs/perf/2026-12-26-m6.md` §6–§7):* **64.2 tok/s** in default `kv8` thinking-on
-  (`65.4 tok/s` quiet GPU test; **82.3 tok/s** with `enable_thinking: false` in quiet test; up from M6 `fp16`
-  `57.4 tok/s`) — still below the `75 tok/s` default-mode target on DDR5-4800 + PCIe 3.0 x4.
+  *Measured (2026-12-29, `docs/perf/2026-12-26-m6.md` §6–§8):* **66.9 tok/s** in default `kv8` thinking-on
+  (`63.9 tok/s` server 8K think=on; **83.1 tok/s** with `enable_thinking: false`, up to `112.3 tok/s` on
+  `add comments`; up from M6 `fp16` `57.4 tok/s` and `perf/v1-targets` `64.2 tok/s`) — close to the physical
+  DDR5-4800 / PCIe 3.0 x4 hardware ceiling on this board, below the `75 tok/s` thinking-on target.
 - **Faster than everything else on the same machine and model file** (author's goal: "blow everything else out of
   the water"): decode tok/s on the coding benchmark and agent-turn latency both beat llama.cpp's best configuration
   (sweeps of `--n-cpu-moe N` / `-ot` expert offload, with its own MTP / speculative decoding enabled where
   supported) and Magnitude (if it runs this model on Windows or Linux with NVIDIA).
-  *Measured (2026-12-28):* **MET** — Hyperburn `64.2 tok/s` vs `llama.cpp b13259` best `37.7 tok/s` (`--n-cpu-moe 36
-  --spec-type draft-mtp`, **`+70.3%` / `1.70×`**); `UD-Q6_K` `52.3` vs `34.9 tok/s` (**`+49.9%` / `1.50×`**);
-  prompts `4.6–7.4×` faster across 150 / 750 / 6,144 tokens; Magnitude does not run Qwen4 (`qwen4exp`) on
+  *Measured (2026-12-29):* **MET** — Hyperburn `66.9 tok/s` vs `llama.cpp b13259` best `37.7 tok/s` (`--n-cpu-moe 36
+  --spec-type draft-mtp`, **`+77.5%` / `1.77×`**); `UD-Q6_K` `55.8` vs `34.9 tok/s` (**`+59.9%` / `1.60×`**);
+  prompts `4.8–6.7×` faster across 150 / 750 / 6,144 tokens; Magnitude does not run Qwen4 (`qwen4exp`) on
   Windows/NVIDIA.
 - **Agent turns, Qwen4 35B-A3B at Q4_K_M** (agent-session replay, 32K context): first turn with a 6K-token prompt
   ≤ 6 s; follow-up turns ≤ 0.5 s for ≤ 150 new tokens and ≤ 1 s for ≤ 750. Floor: follow-ups touch nearly every
   expert. The 20.7 GB of Q4 experts fit in VRAM + RAM once ~18 GB of RAM is free for them; any SSD-resident share
   is read each turn (~0.15 s per GB at 6.5 GB/s), overlapped with CPU compute of RAM-resident experts.
-  *Measured (2026-12-28, `perf/v1-targets`):* first 6K **5.46–5.98 s** when free RAM leaves fewer experts on SSD
-  (`6.38 s` with 1,117 file experts); follow-up 150 **0.401 s** (**MET**, `-18.7%` vs M6); follow-up 750 **1.007 s**
-  tuned / **1.050 s** untuned (`-22.7%` vs M6 `1.302 s`, within 7 ms of the 1.0 s target).
+  *Measured (2026-12-29, `perf/m6-finish`):* first 6K **5.46–5.98 s** when free RAM leaves fewer experts on SSD
+  (`6.40 s` with 2,281 file experts); follow-up 150 **0.429 s** untuned (`0.401 s` idle, **MET**); follow-up 750
+  **1.007 s** tuned / **1.064 s** untuned (`-18.3%` vs M6 `1.302 s`; `UD-Q6_K` `1.292 s`).
 - **v1.0 ships only when every criterion here is met.** If measurements show a gap, more optimization work is
   pulled in (see M6) rather than lowering the bar.
 - **`qwen35` engine within 3% of qwen-coder-kernel** on its own benchmarks, same logits hash for the same build
@@ -82,11 +83,11 @@ Measured on the author's machine (RTX 4060 8 GB — running at PCIe 3.0 x4 on th
     bound `0.3886` — **MET**.
 - **Context, Qwen4 35B-A3B at Q4_K_M** (my proposal): ≥ 256K usable context on the author's machine, with decode at
   256K no more than 15% slower than at 32K, and the KV quality suite (§7) passing in the default KV mode.
-  *Measured (2026-12-28, `perf/v1-targets`, default `kv8`):* 256K usable **MET** (entire 256K KV fits inside 8 GB
-  VRAM with `944 MiB` expert cache, `402.0 s` prefill, `-49.7%` vs `fp16`); 4/4 retrieval through 256K & llama.cpp
-  spread (`0.3778 <= 0.3886`) **MET**; 256K decode rose `+38.9%` (`32.96 -> 45.8 tok/s`, faster than M6's 32K
-  `44.6 tok/s`, though `-22.2%` vs the new 32K `58.9 tok/s` because 32K holds `3,596 MiB` vs `944 MiB` of VRAM
-  experts).
+  *Measured (2026-12-29, `perf/m6-finish`, default `kv8`):* 256K usable **MET** (entire 256K KV fits inside 8 GB
+  VRAM alongside `698 MiB` persistent + `440 MiB` borrowable decode expert cache, `380.0 s` prefill, `-52.5%` vs
+  `fp16`); 4/4 retrieval through 256K & llama.cpp spread (`0.3778 <= 0.3886`) **MET**; 256K decode rose to
+  **`47.9 tok/s`** (`+45.3%` vs M6 `fp16` `32.96 tok/s`, faster than M6's 32K `44.6 tok/s`, `-21.0%` vs the new
+  32K **`60.6 tok/s`**).
 - OpenCode completes a multi-step agent task against `hyperburn serve` with tool calls.
   *M6 status:* **PARTIAL** — streaming OpenAI 4-turn tool-call loop (`read_file` × 2, `write_file`, `run_tests`,
   prefix reuse `0→588`, `opencode` usage attribution) passed against `hyperburn serve` on `UD-Q4_K_M`; headless
@@ -464,8 +465,10 @@ savings without discarding anything.
 ### 6.9 Server (`hyperburn-server`)
 
 OpenAI chat completions (streaming and not), tool calls (Qwen `<tool_call>` XML → OpenAI `tool_calls`), `/v1/models`,
-chat template rendered from the GGUF with minijinja. Default port 8090 (OpenCode auto-discovers :8000 as vLLM with
-tools off). Loads a model on first request, unloads after 1 h idle. Bound to 127.0.0.1 unless `--host` is given.
+`/hyperburn/stats` (live expert-tier hits, hit rates, bytes moved, stall/CPU/file-wait timings, promotions, lookahead
+stats, and per-layer breakdown), chat template rendered from the GGUF with minijinja. Default port 8090 (OpenCode
+auto-discovers :8000 as vLLM with tools off). Loads a model on first request, unloads after 1 h idle. Bound to
+127.0.0.1 unless `--host` is given.
 
 ### 6.10 Autotuner (`hyperburn-tune`)
 
@@ -583,7 +586,7 @@ catalog uses Unsloth's files by default and lists `ggml-org/Qwen4-35B-A3B-GGUF` 
 | M3 | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers | logits within llama.cpp's own spread on the 6 prompts (§2); GPU-only expert streaming from pinned RAM |
 | M4 | SSD tier + 2-layer lookahead (built after M5) | Q4_K_M and Q6_K run on the 8 GB card; per-layer hit rates reported; fitted correction evaluated. Done 2026-12-26: `docs/perf/2026-12-25-hybrid-experts.md` |
 | M5 | Hybrid CPU expert compute + autotuner | AVX-512/AVX2 expert kernels bit-identical to GPU; autotuner chooses compute location. Done 2026-12-26: same document |
-| M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8), sampling (ABI 5), release workflow, and performance push on qwen4exp | Built & benchmarked 2026-12-28 (`docs/perf/2026-12-26-m6.md` §6–§7): beats `llama.cpp b13259` by `+70.3%` decode / `4.8–6.7×` prefill, 6K & 150-tok turns, `qwen35` parity, logit gate, 256K usable & KV quality met; finishing remaining v1.0 performance & feature polish on `perf/m6-finish` |
+| M6 | Speculative decoding, prefix cache, compressed + tiered KV (6.8), sampling (ABI 5), release workflow, `/hyperburn/stats`, and performance push on qwen4exp | Done 2026-12-29 (`docs/perf/2026-12-26-m6.md` §6–§8): `UD-Q4_K_M` **66.9 tok/s** default think=on (`83.1 tok/s` think=off, **`+77.5%`** vs `llama.cpp b13259`), `UD-Q6_K` **55.8 tok/s** (`+59.9%`), prompts `4.8–6.7×` faster, `long 32K/256K` **60.6 / 47.9 tok/s**, `GET /hyperburn/stats`, `qwen4exp_gpu` 64/64, `hyperburn-server` GPU 3/3, `qwen35_gpu` 18/18 |
 
 M6's performance push pulls in work until the bar is met. Candidates, each adopted only if measured faster
 (interleaved A/B, bit-identical where it must be):

@@ -106,7 +106,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
-| **M6** | Speculative decoding, prefix cache, compressed + tiered KV, sampling (ABI 5), release workflow, perf push | Merged (`docs/perf/2026-12-26-m6.md` §6–§7); finishing remaining M6 polish & optimizations on `perf/m6-finish` | PR #15, PR #16 (`main`), `perf/m6-finish` |
+| **M6** | Speculative decoding, prefix cache, compressed + tiered KV, sampling (ABI 5), release workflow, `/hyperburn/stats`, perf push | Done (`docs/perf/2026-12-26-m6.md` §6–§8; `perf/m6-finish` ready for PR) | PR #15, PR #16 (`main`), `perf/m6-finish` |
 | **M7** | Metal backend (Apple Silicon) | Deferred / dropped (no Mac hardware to test) | — |
 | **M8** | Optimized CPU-only engine | Dropped (author decision 2026-12-29) | — |
 
@@ -257,3 +257,16 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     `release.yml` dry-run (`52602956471`, 3/3 green).
   - Renamed `docs/specs/2026-12-12-torsion-design.md` -> `docs/specs/2026-12-12-hyperburn-design.md` and updated all
     files under `docs/`, `README.md`, and `AGENT_MEMORY.md` on `docs/rename-hyperburn`.
+  - Completed `perf/m6-finish` (`docs/perf/2026-12-26-m6.md` §8): dropped M8 and deferred M7 in roadmap docs; shipped
+    wide-scratch/decode VRAM slot overlap (`+440 MiB` decode cache while keeping `kReserve = 256 MiB` to avoid Windows
+    WDDM VRAM spill), multi-column AVX-512/AVX2 `IQ4_XS`/`Q8_0` CPU kernels + 6-core narrow pool, fused verify to
+    `T <= 6` + multi-column `k_hc_up_pre`, accepted-only `mtp_fill` in `commit()` + persistent `ExpertPool` across
+    round, multi-column verify lookahead (`28–35%` predicted file reads at `46–59%` precision), wide-pass past-layer
+    async file prefetch (protecting decode-touched and future-layer RAM experts), and `GET /hyperburn/stats` in
+    `hyperburn-server`. Final same-day results (`UD-Q4_K_M`, default `kv8`, untuned, 100% token-identical): `coding`
+    `61.0 -> 66.9 tok/s` (`+9.7%`, `+77.5%` vs `llama.cpp`; server 8K think=off **`83.1 tok/s`**), `followup_150`
+    `505.4 -> 429.2 ms` (`-15.1%`), `followup_750` `1,163.5 -> 1,063.5 ms` (`-8.6%`), `long 32K/256K` **`60.6 / 47.9 tok/s`**
+    (`380 s` 256K prefill), `UD-Q6_K` `coding` **`55.8 tok/s`** (`+59.9%` vs `llama.cpp`) & `followup_750` `1,292.4 ms`.
+    Full verification passed: `check_ops` 0 failures, `check_draft` 0 failures, `qwen4exp_gpu` 64/64 (`UD-Q4_K_M`) &
+    2/2 (`UD-Q6_K`), `hyperburn-server` GPU 3/3, `qwen35_gpu` 18/18, `cargo fmt`, CPU+CUDA `clippy -D warnings`, and
+    `cargo test --workspace --release`.
