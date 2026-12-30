@@ -537,3 +537,110 @@ real vendor backends or real logins. The live gates still stand.
   on the live gate.
 - Codex also calls `chatgpt.com/backend-api/...` directly (plugins, `wham` account and settings, analytics, apps MCP)
   with the ChatGPT token; failures there only warn.
+
+## 12. Orchestrator spike findings (C5.0, 2026-12-30)
+
+Verified directly against upstream source (`pingdotgg/t3code` v0.1.18 `299d8276` and `stablyai/orca` v1.4.214) plus live
+workstation runs of `opencode v2.3.2` (`opencode acp` and `opencode models --standalone`) against `hyperburn serve`
+running `Qwen4-35B-A3B` `UD-Q4_K_M` on the RTX 4060.
+
+### OpenCode v2.3.2 + Live GPU Findings
+
+- **V1 config still works in OpenCode v2.3.2:** `provider.hyperburn` (`npm: "@ai-sdk/openai-compatible"`,
+  `options.baseURL`, `options.headers`, `models.<id>.limit`) is discovered cleanly.
+- **Airtight model lock via `enabled_providers: ["hyperburn"]`:** Without `enabled_providers`, OpenCode v2.3.2
+  auto-discovers local Ollama models and built-in free OpenCode models even in an empty `XDG_CONFIG_HOME`. Setting
+  `"enabled_providers": ["hyperburn"]` and `"model": "hyperburn/<id>"` restricts `opencode models --standalone` and
+  `opencode acp` `session/new` (`configOptions[id="model"]`) to **only** the single local Hyperburn model.
+- **Wire details in OpenCode v2.3.2:**
+  - Sends `max_completion_tokens: 8192` (`max_tokens: null`) — already handled by `openai.rs`
+    (`max_completion_tokens.or(max_tokens)`).
+  - Sends `options.headers` (`X-Hyperburn-Agent: t3code`) on every request, alongside `User-Agent: opencode/latest/2.3.2/acp`
+    and `X-Opencode-Client: acp`.
+  - Accepts `"options": { "timeout": false }` cleanly (prevents upstream client timeouts during queued GPU turns).
+  - Fixed prompt prefix with 12 tools is ~25.9 KB (~6.3K tokens, up from ~4K in v1.19.6) — raise orchestrator
+    worker minimum `--ctx` to `16384`.
+  - Fires a tiny ~2.1 KB background title-generation turn concurrently with the first user turn (serialized cleanly by
+    `hyperburn serve`).
+- **Live GPU tool execution (`opencode acp` → `hyperburn serve` `UD-Q4_K_M`):** Cold load + title turn + tool call
+  (`read hello.txt`) + tool result completed end-to-end in `21.9 s` (`stopReason: "end_turn"`, exact answer returned),
+  hitting **`6,317 / 6,380` cached prompt tokens (`99.0%`)** on turn 2 (`~1 s`).
+- **Interleaved 2-worktree prefix cache measurement:** Alternating two divergent system prompts (`Worktree A` →
+  `Worktree B` → `Worktree A`) dropped cache reuse to the `13`-token shared prefix (`520` tokens re-prefilled per switch)
+  because `hyperburn-server` holds one active KV branch in VRAM. Serializing local worker tasks ("one local worker at a
+  time") is essential to keep the `99%` (~1 s) prefix-cache path.
+- **Server gap caught in C5.0 (`crates/hyperburn-server/src/app.rs`):** Unlike `/v1/messages` and `/codex/responses`,
+  `POST /v1/chat/completions` (`chat()`) blocks on `rx.recv().await` without `timeout(s.ping_every, ...)` or
+  `.with_ping(...)`. Under queued multi-worktree load or 32K–256K prefills, no HTTP headers or SSE keepalives reach
+  OpenCode until the first token arrives. Fix in C5.1 by adding `: keepalive\n\n` pings and late SSE error frames to
+  `chat()`, plus `Agent::T3Code` / `Agent::Orca` attribution for `X-Hyperburn-Agent: t3code | orca`.
+
+### T3 Code (`pingdotgg/t3code` v0.1.18)
+
+- **Settings path (identical across Windows, Linux, and macOS):** `<baseDir>/userdata/settings.json`, where `baseDir`
+  is `--base-dir`, else `$T3CODE_HOME`, else `~/.t3` (`%USERPROFILE%\.t3` on Windows; does **not** use `%APPDATA%` or
+  `~/.config`; no `T3CODE_STATE_DIR` env var exists). Parsed as lenient JSONC (`fromLenientJson`), so Hyperburn's
+  `jsonc.rs` edits it safely while preserving comments.
+- **Project `t3.json`** (`packages/contracts/src/t3ProjectFile.ts`) covers worktree/script settings only — no provider,
+  model, or prompt keys.
+- **Native `driver: "opencode"` beats Local ACP (`driver: "acpRegistry"`) on Windows:**
+  - `driver: "opencode"` supports multiple isolated instances (`providerInstances["hyperburn"]`), runs both OpenCode
+    1.x and 2.x via `opencode serve --hostname=127.0.0.1 --port=<ephemeral>`, forwards per-instance `environment[]`
+    (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `OPENCODE_CONFIG`,
+    `OPENCODE_DISABLE_MODELS_FETCH`), and handles Windows npm `.cmd`/`.ps1` shims automatically (`bypassNpmShim: true`).
+  - By contrast, Local ACP (`driver: "acpRegistry"`, `source: "local"`) launches with `shell: false` and explicitly
+    rejects `.cmd`/`.bat` wrappers on Windows.
+- **Model-lock nuance:** `providerModelPreferences[id].hiddenModels` (note key name `hiddenModels`, not `hideModels`) is
+  a UI filter only — `OrchestratorMcpService::requireAdvertisedModel` validates `delegate_task` against the full
+  `provider.models` list, so `hiddenModels` alone cannot stop frontier escalation. Locking the isolated OpenCode
+  instance via `enabled_providers: ["hyperburn"]` + isolated `XDG_CONFIG_HOME`/`XDG_DATA_HOME` is airtight at both T3
+  and OpenCode layers.
+- **`textGenerators` are utility-only:** Custom OpenAI-compatible endpoints in `settings.json` (`textGenerators`) power
+  only thread titles, commit messages, PR descriptions, and branch names — not coding agent threads.
+- **`delegate_task` semantics:**
+  - Target format: `target: { providerInstanceId: "hyperburn", model: "hyperburn/<id>" }`.
+  - Default `isolation: "shared"` edits the parent thread's checkout/worktree in place (`isolation: "worktree"` forks
+    from `HEAD` without uncommitted parent changes).
+  - Default `mode: "async"` has **no turn duration timeout** and automatically wakes the parent thread on completion
+    with the child's summary (`mode: "wait"` clamps `timeoutMs` to `45 s`, never cancels the child, and upgrades to
+    async wake on timeout).
+  - Neither `settings.json` nor `t3.json` holds general delegation routing prompts; T3 loads `~/.claude/CLAUDE.md` /
+    `./CLAUDE.md` (for Claude Code) and `~/.codex/AGENTS.md` / `./AGENTS.md` (for Codex) natively alongside its own
+    orchestration instructions.
+- **Remote (`T3 Connect`) & timeouts:**
+  - `T3 Connect` binds `cloudflared` strictly to T3's own loopback port; `hyperburn serve` stays strictly on
+    `127.0.0.1:8090`. Note `enablePreviewTunnel` defaults to `true` (allowing authenticated sessions with
+    `AuthTerminalOperateScope` to open loopback tunnels via `/api/preview/tunnel?port=<N>`); document setting
+    `"enablePreviewTunnel": false` for stricter isolation.
+  - Turn streaming has **no turn-duration timeout** on OpenCode 1.x, OpenCode 2.x (which emits 10–15 s `/api/event`
+    heartbeats and reconnects/backfills if silent >45 s), or Local ACP.
+
+### Orca (`stablyai/orca` v1.4.214)
+
+- **No `orca.local.yaml` exists:** Orca loads only `<repo>/orca.yaml` (`scripts`, `defaultTabs`, `commands`, `secrets`
+  names only, `worktree`, `environmentRecipes`; cannot hold agent binaries or env values).
+- **Host settings live in SQLite WAL:** All agent commands, env vars, and custom agent slots live in
+  `<userData>/profiles/<profileId>/profile-state.db` (`%APPDATA%\orca` on Windows, `~/Library/Application Support/orca`
+  on macOS, `$XDG_CONFIG_HOME/orca` on Linux). Portable `~/.orca/settings.json` intentionally strips paths, commands,
+  and env vars for security. Hyperburn must **never** mutate Orca's live SQLite DB directly.
+- **First-class cross-agent delegation & custom agent slots:**
+  - Orca ships SQLite-backed CLI orchestration: `orca orchestration worker-start --spec "..." --worktree new-child
+    --agent opencode --model hyperburn/<id>` (and `--on <gpu-server>` for federated remote servers). `orca mcp` is only
+    a host MCP secret bridge, not an orchestration MCP server.
+  - Host settings expose two custom agent registries (up to 32 entries each):
+    1. `customAcpAgents`: dedicated Structured Chat slot running `opencode acp` with `env: { OPENCODE_CONFIG_DIR: ... }`
+       (isolated Hyperburn OpenCode worker without touching `~/.config/opencode`).
+    2. `customCliAgents`: dedicated Terminal TUI slot running `claude` with `hookPreset: "claude-hooks"` and
+       `env: { CLAUDE_CONFIG_DIR: ... }` (isolated Hyperburn Claude profile that bypasses Orca managed-account
+       `CLAUDE_CONFIG_DIR` overrides and leaves global `claude` + native `/rc` untouched).
+- **Critical Orca footguns:**
+  - `Project.config.envVars` **silently strips** `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`
+    (`project-runtime-secret-env.ts`). Put base URLs in `CLAUDE_CONFIG_DIR/settings.json`, `agentDefaultEnv`, or
+    `customCliAgents[].env` instead.
+  - If Orca's `httpProxyUrl` setting is enabled, `NO_PROXY` does not auto-include `127.0.0.1,localhost` — add them to
+    `httpProxyBypassRules`.
+  - Under SSH-managed `orcad` and `orca serve`, agents execute on the GPU host and inherit `127.0.0.1:8090` directly
+    (except Windows WSL2 NAT hosts, which isolate localhost from Windows).
+  - Orca imposes **zero turn-streaming timeouts** across PTY, Claude Agent SDK, Codex notifications, and OpenCode ACP
+    (`timeoutMs: null`); idle sweep protects active turns.
+

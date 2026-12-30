@@ -27,19 +27,21 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-29, Hyperburn rename merged + docs updated)
+## 2. Current Status Snapshot (2026-12-30, PRs #18–#21 merged + C5.0 spike done)
 
-- **State:** M6 (PR #15, `b292970`), `perf/v1-targets` (PR #16, `86d1526`), and the full Hyperburn rename (PR #17,
-  `ed21735`) are all merged into `main`. Release dry-run `52602956471` passed 3/3 on `main` (Linux x64 `.tar.gz`,
-  Windows x64 `.zip`, `SHA256SUMS.txt` with `hyperburn` / `hyperburn_cuda` and bundled cuBLAS). Automatic legacy
-  fallbacks remain active for `~/.torsion` / `%APPDATA%\torsion` / `%LOCALAPPDATA%\torsion`, `TORSION_*` env vars,
-  legacy `torsion/models` discovery, and `X-Torsion-Agent`.
+- **State:** M6 (PR #15, `b292970`), `perf/v1-targets` (PR #16, `86d1526`), Hyperburn rename (PR #17, `ed21735`),
+  docs rename (PR #18, `c3f18ff`), Claude Code Remote Control warning + C5 plan (PR #19, `84fb153`), `hyperburn service`
+  background login daemon (PR #20, `8385d82`), and `perf/m6-finish` (PR #21, `78b566d`) are all merged into `main`.
+  Release dry-run `52602956471` passed 3/3 on `main` (Linux x64 `.tar.gz`, Windows x64 `.zip`, `SHA256SUMS.txt` with
+  `hyperburn` / `hyperburn_cuda` and bundled cuBLAS). Automatic legacy fallbacks remain active for `~/.torsion` /
+  `%APPDATA%\torsion` / `%LOCALAPPDATA%\torsion`, `TORSION_*` env vars, legacy `torsion/models` discovery, and
+  `X-Torsion-Agent`.
 - **CI hygiene:** `.github/workflows/ci.yml` scopes `push` to `main` plus `pull_request` with `concurrency`
   (`cancel-in-progress: true`) and marks `macos-latest` `continue-on-error` so GitHub arm64 runner capacity outages
   do not block PR checks.
 - **Before M6:** M5 and M4 were merged into `main` (PR #14, 2026-12-26); results in `docs/perf/2026-12-25-hybrid-experts.md`.
   The Agent Connect live gates (C1–C4) are still open.
-- **Open PRs:** pending `docs/rename-hyperburn`.
+- **Open PRs:** `docs/c5-0-spike-findings` (C5.0 orchestrator spike findings).
 - **Name:** Hyperburn (formerly Torsion; GitHub repo `omer-chandna/hyperburn`). All code, CLI, C ABI, workflows,
   `README.md`, `CONTRIBUTING.md`, and `docs/` now use Hyperburn.
 - **Superseded branch on `origin`:** `feat/m3-qwen4exp-engine` (HEAD `15f4b57`), an earlier cloud build of M3's Tasks
@@ -56,6 +58,8 @@
 | **C2** | Anthropic Messages front door, SSE streaming, pass-through proxy, `hyperburn connect claude-code` | Code Done + Deferred Polish Merged; Live Gate Open | PR #5, PR #6 (`main`) | See deferred triage below & live checklist. |
 | **C3** | Usage accounting (`usage.jsonl`, streaming frontier meter, `hyperburn usage`) | Code Done; Live Gate Open | PR #7 (`main`) | Tasks 1–3 merged; Task 4 live gate on author's machine. |
 | **C4** | OpenAI Codex CLI (`responses.rs`, `/codex/*` pass-through + usage tap, `hyperburn connect codex`) | Code Done (Tasks 1–4); C4.0 answered by container sim (spec §11) except real-backend items; Live Gate Open | PR #11 (`main`); fixes on `claude/magical-meitner-9t89cp` | Sim proved native `hyperburn-coder` routing on ChatGPT + API-key login; `codex_coder.json` is now a real (trimmed) capture. |
+| **C5.0** | Orchestrator spike (`pingdotgg/t3code` v0.1.18, `stablyai/orca` v1.4.214, live `opencode v2.3.2` ACP + GPU) | Done | `docs/c5-0-spike-findings` | Findings in spec §12; updated C5 plan locked. |
+| **C5.2** | `hyperburn service` user-level loopback login daemon (Windows, Linux, macOS) + `serve.idle_timeout` + Unix `SIGTERM` | Done | PR #20 (`main`, `8385d82`) | Verified with workspace tests + live Windows 11 Task Scheduler smoke test. |
 
 ### C2 Deferred Review Items (from PR #5)
 
