@@ -1147,6 +1147,7 @@ fn connect_claude_code_writes_three_files_and_undo_restores() {
     );
     assert!(out.contains("pass through to Anthropic unchanged"), "{out}");
     assert!(err.contains("settings sync"), "{err}");
+    assert!(err.contains("remote control"), "{err}");
     let settings: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(claude.join("settings.json")).unwrap()).unwrap();
     assert_eq!(
@@ -1219,7 +1220,11 @@ fn connect_claude_code_without_a_terminal_needs_yes() {
     connect(&e, &home, &["claude-code", "--model", "m"])
         .failure()
         .code(1)
-        .stderr(predicate::str::contains("settings sync").and(predicate::str::contains("--yes")));
+        .stderr(
+            predicate::str::contains("settings sync")
+                .and(predicate::str::contains("remote control"))
+                .and(predicate::str::contains("--yes")),
+        );
     assert!(!home.join(".claude").exists());
 }
 
@@ -1233,6 +1238,7 @@ fn accept_feature_loss_skips_the_question() {
     let a = connect(&e, &home, &["claude-code", "--model", "m"]).success();
     let err = stderr(&a);
     assert!(err.contains("settings sync"), "{err}");
+    assert!(err.contains("remote control"), "{err}");
     assert!(!err.contains("Continue without them?"), "{err}");
     assert!(home.join(".claude/settings.json").is_file());
 }
