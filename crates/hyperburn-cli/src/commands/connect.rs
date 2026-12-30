@@ -225,7 +225,13 @@ pub fn run(args: Args) -> Result<()> {
                          use Claude Code."
                     );
                     if !was_connected && server_up(port) {
-                        println!("restart hyperburn serve so it starts forwarding");
+                        if service_installed_here() {
+                            println!(
+                                "restart the service so it starts forwarding: hyperburn service restart"
+                            );
+                        } else {
+                            println!("restart hyperburn serve so it starts forwarding");
+                        }
                     }
                 }
                 Agent::Codex => {
@@ -238,7 +244,13 @@ pub fn run(args: Args) -> Result<()> {
                          Keep hyperburn serve running while you use Codex."
                     );
                     if !was_connected && server_up(port) {
-                        println!("restart hyperburn serve so it starts forwarding");
+                        if service_installed_here() {
+                            println!(
+                                "restart the service so it starts forwarding: hyperburn service restart"
+                            );
+                        } else {
+                            println!("restart hyperburn serve so it starts forwarding");
+                        }
                     }
                 }
                 Agent::Opencode => {}
@@ -261,11 +273,25 @@ pub fn run(args: Args) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     if !server_up(port) {
-        eprintln!(
-            "note: no hyperburn serve on port {port}; start it with: hyperburn serve --port {port} --ctx {ctx}"
-        );
+        if service_installed_here() {
+            eprintln!(
+                "note: no hyperburn serve on port {port}; start the service with: hyperburn service start"
+            );
+        } else {
+            eprintln!(
+                "note: no hyperburn serve on port {port}; start it with: hyperburn serve --port {port} --ctx {ctx}"
+            );
+        }
     }
     Ok(())
+}
+
+fn service_installed_here() -> bool {
+    crate::service::load_meta(&paths::service_dir())
+        .ok()
+        .flatten()
+        .is_some()
+        && crate::service::is_installed()
 }
 
 /// Tells the user which Claude Code features stop working behind a gateway, and goes on only if they accept:

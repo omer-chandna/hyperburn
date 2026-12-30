@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 const DEFAULT_RAM_SAFETY_GB: f64 = 2.0;
 
@@ -28,15 +29,17 @@ pub const KEYS: &[&str] = &[
     "serve.port",
     "serve.ctx",
     "serve.kv",
+    "serve.idle_timeout",
     "connect.accept_feature_loss",
     "connect.anthropic_upstream",
     "connect.codex_upstream",
 ];
 
-/// `hyperburn serve`'s port, context and KV mode when neither a flag nor the config sets them.
+/// `hyperburn serve`'s port, context, KV mode and idle unload timeout when neither a flag nor the config sets them.
 pub const DEFAULT_SERVE_PORT: u16 = 8090;
 pub const DEFAULT_SERVE_CTX: u64 = 32768;
 pub const DEFAULT_SERVE_KV: &str = "auto";
+pub const DEFAULT_SERVE_IDLE_SECS: u64 = 3600;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -105,7 +108,7 @@ impl Default for MemoryConfig {
     }
 }
 
-/// Defaults shared by `hyperburn serve` and `hyperburn connect`, so the two agree.
+/// Defaults shared by `hyperburn serve`, `hyperburn service` and `hyperburn connect`, so they agree.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct ServeConfig {
@@ -115,6 +118,9 @@ pub struct ServeConfig {
     pub ctx: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv: Option<String>,
+    /// Unload the loaded model after this long without requests, e.g. `15m`, `1h`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout: Option<String>,
 }
 
 /// `hyperburn connect` and the forwarding it sets up.
@@ -175,6 +181,38 @@ pub fn check_quant(s: &str) -> Result<()> {
         "unknown quant '{s}'; known quants: {} (or 'any')",
         known_quants().join(", ")
     )
+}
+
+/// Parses a positive duration with a unit suffix: `30s`, `15m`, `1h`, `2d`, `1w`.
+pub fn parse_duration(s: &str) -> Result<Duration> {
+    let err = || {
+        anyhow!(
+            "invalid duration '{s}'; use a positive number followed by s, m, h, d or w (e.g. 15m, 1h)"
+        )
+    };
+    let trimmed = s.trim();
+    let (digits, unit) = trimmed
+        .len()
+        .checked_sub(1)
+        .and_then(|i| trimmed.split_at_checked(i))
+        .ok_or_else(err)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err());
+    }
+    let n: u64 = digits.parse().map_err(|_| err())?;
+    if n == 0 {
+        return Err(err());
+    }
+    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 7 * 86_400,
+        _ => return Err(err()),
+    };
+    let secs = n.checked_mul(mult).ok_or_else(err)?;
+    Ok(Duration::from_secs(secs))
 }
 
 /// Parses a context length: a plain integer, or a `K`/`M` suffix (`128K` is 131072).
@@ -382,6 +420,14 @@ impl Config {
                 }
                 self.serve.kv = opt(value);
             }
+            "serve.idle_timeout" => {
+                if none {
+                    self.serve.idle_timeout = None;
+                } else {
+                    parse_duration(value)?;
+                    self.serve.idle_timeout = Some(value.trim().to_ascii_lowercase());
+                }
+            }
             "connect.accept_feature_loss" => {
                 self.connect.accept_feature_loss = match value.to_ascii_lowercase().as_str() {
                     _ if none => None,
@@ -437,6 +483,7 @@ impl Config {
             "serve.port" => self.serve.port.map(|v| v.to_string()),
             "serve.ctx" => self.serve.ctx.map(|v| v.to_string()),
             "serve.kv" => self.serve.kv.clone(),
+            "serve.idle_timeout" => self.serve.idle_timeout.clone(),
             "connect.accept_feature_loss" => {
                 self.connect.accept_feature_loss.map(|v| v.to_string())
             }
@@ -456,6 +503,13 @@ impl Config {
 
     pub fn serve_kv(&self) -> &str {
         self.serve.kv.as_deref().unwrap_or(DEFAULT_SERVE_KV)
+    }
+
+    pub fn serve_idle_timeout(&self) -> Result<Duration> {
+        match &self.serve.idle_timeout {
+            Some(raw) => parse_duration(raw),
+            None => Ok(Duration::from_secs(DEFAULT_SERVE_IDLE_SECS)),
+        }
     }
 
     /// The RAM safety margin in bytes (decimal GB).
@@ -524,17 +578,25 @@ mod tests {
         c.set("serve.port", "8123").unwrap();
         c.set("serve.ctx", "80K").unwrap();
         c.set("serve.kv", "kv8").unwrap();
+        c.set("serve.idle_timeout", "15M").unwrap();
         assert_eq!(
             (c.serve_port(), c.serve_ctx(), c.serve_kv()),
             (8123, 81920, "kv8")
         );
         assert_eq!(c.get("serve.ctx").as_deref(), Some("81920"));
+        assert_eq!(c.get("serve.idle_timeout").as_deref(), Some("15m"));
+        assert_eq!(c.serve_idle_timeout().unwrap(), Duration::from_secs(900));
         assert!(c.set("serve.kv", "kv3").is_err());
         assert!(c.set("serve.port", "99999").is_err());
         assert!(c.set("serve.port", "0").is_err());
         assert!(c.set("serve.ctx", "0").is_err());
+        for bad in ["0s", "0m", "10", "m", "-5m", "1y", ""] {
+            assert!(c.set("serve.idle_timeout", bad).is_err(), "{bad}");
+        }
         c.set("serve.kv", "none").unwrap();
+        c.set("serve.idle_timeout", "none").unwrap();
         assert_eq!(c.serve_kv(), "auto");
+        assert_eq!(c.serve_idle_timeout().unwrap(), Duration::from_secs(3600));
     }
 
     #[test]

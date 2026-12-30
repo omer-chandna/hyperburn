@@ -3,6 +3,7 @@ mod config;
 mod connect;
 mod model_source;
 mod paths;
+mod service;
 mod table;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -29,6 +30,8 @@ enum Command {
     Config(commands::config::Args),
     /// Serve an OpenAI-compatible API.
     Serve(commands::serve::Args),
+    /// Manage `hyperburn serve` as a background login service.
+    Service(commands::service::Args),
     /// Measure decode speed on a model.
     Bench(commands::bench::Args),
     /// Find the fastest settings for a model on this machine, and keep them for serve and bench.
@@ -63,6 +66,7 @@ fn main() {
         Command::Pull(a) => commands::pull::run(a),
         Command::Config(a) => commands::config::run(a),
         Command::Serve(a) => commands::serve::run(a),
+        Command::Service(a) => commands::service::run(a),
         Command::Bench(a) => commands::bench::run(a),
         Command::Tune(a) => commands::tune::run(a),
         Command::Connect(a) => commands::connect::run(a),

@@ -35,8 +35,9 @@ hyperburn models                # GGUFs already on disk (Ollama, LM Studio, Hugg
 hyperburn pull qwen4-35b-a3b:q6_k   # resumable, SHA-256 verified download (~51 GB; q4_k_m is ~35 GB)
 hyperburn config set recommend.quant q5_k_m
 hyperburn config get recommend.quant
-hyperburn config set serve.ctx 80K   # hyperburn serve and hyperburn connect defaults: serve.port, serve.ctx, serve.kv
+hyperburn config set serve.ctx 80K   # hyperburn serve, service and connect defaults: serve.port, serve.ctx, serve.kv, serve.idle_timeout
 hyperburn config set serve.kv kv8
+hyperburn config set serve.idle_timeout 15m
 hyperburn config path
 ```
 
@@ -48,7 +49,7 @@ The GPU engines live in a plugin that is built only with the `cuda` feature (CUD
 cargo build --release --features cuda
 hyperburn tune <name from hyperburn models>   # optional: find the fastest settings for this PC
 hyperburn serve                  # OpenAI-compatible API on http://127.0.0.1:8090/v1
-hyperburn serve --port 8080 --ctx 16384 --kv kv8
+hyperburn serve --port 8080 --ctx 16384 --kv kv8 --idle-timeout 15m
 hyperburn bench <name from hyperburn models> --reps 2 --output bench.json
 ```
 
@@ -67,6 +68,24 @@ The API has no authentication. It reads a POST body only when it is sent as `Con
 A request whose prompt plus `max_tokens` is longer than `--ctx` gets a 400 `context_length_exceeded`, so the agent must know the context `hyperburn serve` runs with.
 
 It also answers the Anthropic Messages API (`POST /v1/messages`, streaming or not, and `/v1/messages/count_tokens`) for its local models, which is how Claude Code's coder reaches it. There `max_tokens` is cut to the context left after the prompt, and a prompt that leaves less than 1,024 tokens gets the error Claude Code compacts on: `prompt is too long: N tokens > M maximum`, where `M` is `--ctx` − 1024.
+
+### Run as a background login service
+
+`hyperburn service` registers `hyperburn serve` to start automatically at login without administrator privileges so connected coding agents and remote orchestrators (such as T3 Code or Orca) always find it listening. It always binds strictly to `127.0.0.1` (loopback only) and unloads the GPU model automatically after `--idle-timeout` (default `1h`, or `serve.idle_timeout` in `config.toml`), freeing VRAM when idle and reloading on the next request.
+
+```
+hyperburn service install                         # install and start using config defaults (127.0.0.1:8090)
+hyperburn service install --ctx 64K --idle-timeout 15m
+hyperburn service status                          # installed backend, running state, binary, args, log path
+hyperburn service logs --tail 100                 # inspect recent server logs (`--path` prints the file path)
+hyperburn service restart                         # reload after `hyperburn connect` or config changes
+hyperburn service stop
+hyperburn service uninstall                       # stop and remove the login service
+```
+
+- **Windows:** user-level Task Scheduler logon task (`HyperburnServe`) launching headlessly via `conhost.exe --headless` with rotating logs at `%LOCALAPPDATA%\hyperburn\logs\serve.log`.
+- **Linux:** `systemd --user` unit (`~/.config/systemd/user/hyperburn.service`) logging to `~/.hyperburn/logs/serve.log`.
+- **macOS:** `launchd` user agent (`~/Library/LaunchAgents/dev.hyperburn.serve.plist`) logging to `~/.hyperburn/logs/serve.log`.
 
 ### Connect a coding agent
 

@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use hyperburn_server::{KvMode, ServerConfig};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Serve an OpenAI-compatible API (`/v1/chat/completions`). Each request's `model` is a name
 /// from `hyperburn models`, a catalog id of a downloaded model, or the absolute path of a `.gguf`
@@ -33,6 +34,10 @@ pub struct Args {
     /// engine takes for itself. The tier gets less if it would leave less than that margin free.
     #[arg(long, value_name = "GB", value_parser = commands::parse_ram_budget)]
     ram_budget: Option<u64>,
+    /// Unload the loaded model after this long without requests, e.g. `15m`, `1h`
+    /// [default: config `serve.idle_timeout`, else 1h].
+    #[arg(long, value_name = "DURATION", value_parser = parse_idle_timeout)]
+    idle_timeout: Option<Duration>,
 }
 
 /// What to say when `host` lets other machines in.
@@ -91,6 +96,10 @@ fn parse_ctx(s: &str) -> Result<usize, String> {
     }
 }
 
+fn parse_idle_timeout(s: &str) -> Result<Duration, String> {
+    crate::config::parse_duration(s).map_err(|e| e.to_string())
+}
+
 pub fn run(args: Args) -> Result<()> {
     if let Some(w) = host_warning(&args.host) {
         eprintln!("{w}");
@@ -103,6 +112,10 @@ pub fn run(args: Args) -> Result<()> {
     let kv = match args.kv {
         Some(kv) => kv,
         None => cfg.serve_kv().parse().map_err(anyhow::Error::msg)?,
+    };
+    let idle_unload = match args.idle_timeout {
+        Some(d) => d,
+        None => cfg.serve_idle_timeout()?,
     };
     let connections = Store::new(paths::connect_dir()).list();
     let upstream = upstream_for(&cfg, &connections);
@@ -132,6 +145,7 @@ pub fn run(args: Args) -> Result<()> {
         kv,
         ram_budget: args.ram_budget,
         ram_safety,
+        idle_unload,
         upstream,
         codex_upstream,
         usage_log: Some(paths::usage_path()),
