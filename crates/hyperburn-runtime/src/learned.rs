@@ -8,17 +8,18 @@
 //! of its width.
 //!
 //! - **Times** ([`Costs`]) belong to the engine and are kept from one request to the next: what a pass costs hardly
-//!   depends on the text, and a request need not start by measuring. The newest samples count most. One slow pass counts
-//!   for at most half more than usual. What was not measured for long goes back to what the other widths suggest.
+//!   depends on the text, and a request need not start by measuring. The newest samples count most. One slow pass
+//!   counts for at most half more than usual. What was not measured for long goes back to what the other widths
+//!   suggest.
 //! - **Acceptance** belongs to the text and starts anew with each request, from the same values as for `qwen35`.
 //! - **Doubt** ([`Trust`]). The draft head says how sure it is of each draft. A column pays if its draft counts, which
 //!   means that it and all before it are right, with a greater probability than the tokens per ms of the plan times the
 //!   ms of a column. The engine drops the drafts below that ([`Plan::keep_above`]), so a plan's drafts are the most
 //!   there may be. How often drafts counted for how sure the head was belongs to the engine, as the times do, but is
 //!   not the same for greedy and for sampled drafts. A head that proves to know nothing is not stopped.
-//! - **Trying again.** The plan is the one with the most expected tokens per ms by the evidence so far. Evidence gets old
-//!   while its drafts are not made. If a plan were better with the old evidence set aside, it is tried, and what that
-//!   may cost is paid from a budget of [`TRY_SHARE`] of the time spent.
+//! - **Trying again.** The plan is the one with the most expected tokens per ms by the evidence so far. Evidence gets
+//!   old while its drafts are not made. If a plan were better with the old evidence set aside, it is tried, and what
+//!   that may cost is paid from a budget of [`TRY_SHARE`] of the time spent.
 //! - **The bound.** Evidence can be lucky, and then drafts are made that do not pay. So the time that drafts have saved
 //!   or cost against plain steps is kept as well. When it is used up, plain steps follow until
 //!   [`LOSS_SHARE`] of their time has made up for it. So no text is decoded slower than plainly by more than that share
@@ -32,6 +33,7 @@ use crate::lookup::lookup;
 use crate::policy::{
     K_GATE_SKIP, K_LA_PRIOR, K_MAX_COLS, LA_BUCKETS, NGRAM_MAX, NGRAM_MIN, Plan, la_bucket,
 };
+use crate::trust::Trust;
 
 /// What a further column is taken to cost before any was measured, as a share of a pass of one column.
 const COLUMN_GUESS: f32 = 0.25;
@@ -46,20 +48,13 @@ const SLOW: f32 = 1.5;
 /// The weight of what the other widths suggest, in samples.
 const LINE_WEIGHT: f32 = 0.5;
 /// P(a draft is right | those before it were), before the text has shown any. As in [`crate::policy::Policy::new`].
-const DRAFT_PRIOR: f32 = 0.8;
+pub(crate) const DRAFT_PRIOR: f32 = 0.8;
 /// The weight of what is assumed about acceptance, in drafts.
 const PRIOR_WEIGHT: f32 = 2.0;
 /// Most drafts that evidence about acceptance counts for, so that it follows the text.
 const EVIDENCE: f32 = 9.0;
 /// What is left of the weight of such evidence after a round that adds none.
 const EVIDENCE_AGING: f32 = 0.97;
-/// Classes of drafts by how sure the head is of them.
-const CLASSES: usize = 8;
-/// The weight of the head's own word about a class, in drafts.
-const WORD_WEIGHT: f32 = 8.0;
-/// What is left of the weight of drafts seen after a round with drafts of the head. So what a class was once found to be
-/// is forgotten if its drafts are not made any more.
-const TRUST_AGING: f32 = 0.998;
 /// The share of the time that may be lost by trying again.
 const TRY_SHARE: f32 = 0.0125;
 /// The share of the time that drafts may cost altogether, against plain steps.
@@ -122,103 +117,6 @@ impl Times {
 
     fn last(&self) -> Option<u64> {
         self.0.back().map(|s| s.round)
-    }
-}
-
-/// How often drafts of one kind counted: that they and all before them were right.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Seen {
-    share: f32,
-    /// The drafts it is the share of, the older the less they weigh.
-    drafts: f32,
-}
-
-impl Seen {
-    fn add(&mut self, counted: f32) {
-        self.drafts += 1.0;
-        self.share += (counted - self.share) / self.drafts;
-    }
-
-    /// The share together with what is assumed without drafts, and the weight of both.
-    fn with(&self, word: f32) -> (f32, f32) {
-        let weight = self.drafts + WORD_WEIGHT;
-        let share = (self.share * self.drafts + word * WORD_WEIGHT) / weight;
-        (share, weight)
-    }
-}
-
-/// What the draft head's own probabilities are worth.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Trust {
-    /// The drafts by how sure the head was that they count: the product of the probabilities it gave them and those
-    /// before. The classes are equal parts of 0 to 1.
-    classes: [Seen; CLASSES],
-    /// The same drafts by their places in the chain, from 1 on.
-    places: [Seen; K_MAX_COLS],
-    /// By how much the classes tell better than the places which drafts count, in squares of what each was wrong by.
-    /// Below 0, the head knows nothing that its drafts' places do not tell.
-    gain: f32,
-}
-
-impl Trust {
-    /// The middle of a class, which is what the head says of its drafts.
-    fn middle(class: usize) -> f32 {
-        (class as f32 + 0.5) / CLASSES as f32
-    }
-
-    /// The drafts of a round: the probabilities the head gave them, how many of them were right.
-    fn add(&mut self, given: &[f32], right: usize) {
-        for seen in self.classes.iter_mut().chain(&mut self.places) {
-            seen.drafts *= TRUST_AGING;
-        }
-        self.gain *= TRUST_AGING;
-        let mut sure = 1.0;
-        for (place, p) in (1..).zip(given) {
-            sure *= p;
-            let counted = f32::from(u8::from(place <= right));
-            // What is no number is in class 0.
-            let c = ((sure * CLASSES as f32) as usize).min(CLASSES - 1);
-            let by_class = self.classes[c].with(Self::middle(c)).0;
-            let by_place = self.places[place].with(DRAFT_PRIOR.powi(place as i32)).0;
-            self.gain += (by_place - counted).powi(2) - (by_class - counted).powi(2);
-            self.classes[c].add(counted);
-            self.places[place].add(counted);
-        }
-    }
-
-    /// How sure the head must be of a draft for it to count with probability `p`: on the line from (0, 0) through the
-    /// middles of the classes to (1, 1). 0 if the head knows nothing.
-    fn least(&self, p: f32) -> f32 {
-        if self.gain < 0.0 {
-            return 0.0;
-        }
-        // Classes that seem worse than those below them are made one with them: share, weight, number of classes.
-        let mut runs: Vec<(f32, f32, usize)> = Vec::with_capacity(CLASSES);
-        for (c, seen) in self.classes.iter().enumerate() {
-            let (share, weight) = seen.with(Self::middle(c));
-            let mut run = (share, weight, 1);
-            while let Some(&(share, weight, n)) = runs.last()
-                && share >= run.0
-            {
-                let both = weight + run.1;
-                run = ((share * weight + run.0 * run.1) / both, both, n + run.2);
-                runs.pop();
-            }
-            runs.push(run);
-        }
-        let shares = runs.iter().flat_map(|r| std::iter::repeat_n(r.0, r.2));
-        let points = shares
-            .enumerate()
-            .map(|(c, share)| (Self::middle(c), share));
-        let mut before = (0.0, 0.0);
-        for at in points.chain([(1.0, 1.0)]) {
-            if p <= at.1 {
-                return before.0 + (at.0 - before.0) * (p - before.1) / (at.1 - before.1);
-            }
-            before = at;
-        }
-        // More than certain: no draft pays.
-        p
     }
 }
 
@@ -776,8 +674,8 @@ mod tests {
             }
         }
 
-        /// A chain of up to `k` drafts: the probabilities the head gives those it keeps, how many of them are right, and
-        /// how many it made.
+        /// A chain of up to `k` drafts: the probabilities the head gives those it keeps, how many of them are right,
+        /// and how many it made.
         fn chain(&mut self, k: usize, keep_above: f32) -> (Vec<f32>, usize, usize) {
             let (mut told, mut got, mut all) = (Vec::new(), 0, 1.0);
             for made in 1..=k {
@@ -983,8 +881,8 @@ mod tests {
         }
     }
 
-    /// ms per token of eight texts whose drafts differ in how likely they are, in the first 512 tokens (some 200 rounds)
-    /// and in 4096 after them.
+    /// ms per token of eight texts whose drafts differ in how likely they are, in the first 512 tokens (some 200
+    /// rounds) and in 4096 after them.
     fn told(says: Says) -> (f64, f64) {
         let (mut first, mut late) = (0.0, 0.0);
         for seed in 1..=8 {
@@ -1022,30 +920,6 @@ mod tests {
         let (_, truth) = told(Says::Truth);
         let (_, late) = told(Says::TooMuch);
         assert!(late < 1.02 * truth);
-    }
-
-    /// Before any draft, the head is taken at its word. Afterwards its word is what was seen of it, a likelier draft never
-    /// has to be less sure, and probabilities of 0 or 1 or that are no number leave a number.
-    #[test]
-    fn trust_begins_with_the_heads_word() {
-        let mut t = Trust::default();
-        for p in [0.0, 0.03, 0.3, 0.5, 0.9, 1.0, 1.5] {
-            assert!((t.least(p) - p).abs() < 1e-6, "{p}: {}", t.least(p));
-        }
-        // Drafts of which the head is sure to 0.7 count in one case of four; those from 0.875 on always do.
-        for i in 0..400 {
-            t.add(&[0.7], usize::from(i % 4 == 0));
-            t.add(&[0.99], 1);
-        }
-        assert!(t.least(0.2) < 0.7 && t.least(0.4) > 0.7 && t.least(0.9) < 1.0);
-        for given in [f32::NAN, 0.0, 1.0, f32::INFINITY, -1.0] {
-            t.add(&[given; MAX_K], 3);
-        }
-        let least: Vec<f32> = (0..=20).map(|i| t.least(i as f32 / 20.0)).collect();
-        assert!(
-            least.is_sorted() && least[0] >= 0.0 && least[20] <= 1.0,
-            "{least:?}"
-        );
     }
 
     /// The first round is a plain step, whose time is all that the second one needs. A request on an engine that has

@@ -17,6 +17,7 @@ pub mod learned;
 pub mod lookup;
 pub mod policy;
 pub mod prefix;
+mod trust;
 
 pub use generate::{
     Finish, GenOutput, GenRequest, Reuse, SpecStats, generate, generate_with, greedy_reference,
