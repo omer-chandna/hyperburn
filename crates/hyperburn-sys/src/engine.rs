@@ -271,7 +271,7 @@ pub struct ModelInfo {
     /// the engine.
     pub routed_experts: bool,
     /// Rounds and `forward` leave, bit for bit, the state that a prefill of the same tokens leaves. qwen35 decodes with
-    /// other arithmetic than it reads prompts with, so there it is false.
+    /// other arithmetic than it reads prompts with, so there it is false. True only for engines whose tests show it.
     pub decodes_as_prefill: bool,
 }
 
@@ -532,6 +532,12 @@ fn cstr(p: *const c_char) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
+/// See [`ModelInfo::decodes_as_prefill`]. An engine that is not named here only does without the speed it allows; a
+/// wrong name would change what it generates.
+fn decodes_as_prefill(engine: &str) -> bool {
+    ["qwen4exp", "toy", "toy_greedy"].contains(&engine)
+}
+
 impl EngineDesc {
     fn d(&self) -> &RawDesc {
         // SAFETY: `raw` points at a descriptor that outlives `self` (static, or kept
@@ -734,7 +740,7 @@ impl EngineDesc {
             n_snapshot_slots: info.n_snapshot_slots.max(0) as usize,
             vram_bytes: info.vram_bytes,
             routed_experts: placement.is_some_and(|p| p.n_moe_layers > 0),
-            decodes_as_prefill: self.name() != "qwen35",
+            decodes_as_prefill: decodes_as_prefill(&self.name()),
         };
         Ok(NativeEngine {
             desc: self.clone(),
@@ -1330,6 +1336,17 @@ impl Engine for NativeEngine {
 mod tests {
     use super::*;
     use crate::io::{Completion, ShardIo};
+
+    #[test]
+    fn only_engines_known_to_be_exact_decode_as_they_prefill() {
+        assert!(decodes_as_prefill("qwen4exp"));
+        assert!(!decodes_as_prefill("qwen35"));
+        assert!(!decodes_as_prefill("a_new_engine"));
+        for desc in builtin_engines() {
+            let toy = desc.create(Path::new("toy.gguf"), 64, &[]).expect("toy");
+            assert!(toy.info().decodes_as_prefill, "{}", desc.name());
+        }
+    }
 
     #[test]
     fn file_reads_line_tells_both_rates_of_the_predictor() {

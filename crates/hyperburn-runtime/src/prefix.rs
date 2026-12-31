@@ -142,7 +142,8 @@ impl PrefixCache {
     ///
     /// The state at the end of the generation gets one of the slots that are left: a free one, else
     /// the restored one if it holds the end of an earlier reply (this one goes on from there), else
-    /// the least recently used. None if the points and the restored point need them all.
+    /// the least recently used, else the restored one after all. None if the points need them all.
+    /// The slot holds what it held until that state is saved.
     ///
     /// Call [`committed`](Self::committed) once the generation succeeded, or [`clear`](Self::clear)
     /// if it failed in the engine. Until then the cache trusts nothing past the restored position:
@@ -204,9 +205,12 @@ impl PrefixCache {
             snaps.push(Snap { pos: at, slot });
             taken.push(slot);
         }
+        // Once restored, a slot serves later requests only, and those name the points they may share.
+        let restored = best.filter(|_| !points.contains(&start));
         let end = free(&taken)
-            .or(best.filter(|&i| self.at_end[i]))
-            .or_else(|| oldest(&taken));
+            .or(restored.filter(|&i| self.at_end[i]))
+            .or_else(|| oldest(&taken))
+            .or(restored);
         // From here on, positions >= start are being rewritten.
         self.kv.truncate(start);
         for s in &snaps {
