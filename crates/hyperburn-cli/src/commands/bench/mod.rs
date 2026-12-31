@@ -49,7 +49,8 @@ pub struct Args {
     model: String,
     /// The benchmark suite: `coding` (six prompts), `edit` (two of them without thinking, long replies), `agent`
     /// (three turns of one session), `session` (four turns of one conversation, then two conversations in turn),
-    /// or `long` (one long prompt).
+    /// or `long` (one long prompt). `session` is for prompt times: its text repeats itself, so more drafts are right
+    /// and its decode speeds are higher than in real use.
     #[arg(long, default_value = "coding", value_parser = ["coding", "edit", "agent", "session", "long"])]
     suite: String,
     /// Sample with the model file's `general.sampling.*` defaults, with seeds 1 to `--reps` (`coding` and `edit`).
@@ -710,10 +711,7 @@ pub fn run(args: Args) -> Result<()> {
                 ControlFlow::Continue(())
             })?;
             let rep = run_session_suite(&mut engine, &first, &deltas, SESSION_N_GEN, args.reps)?;
-            println!(
-                "session summary: follow-up {:.1} ms | switch {:.1} ms",
-                rep.followup_ms, rep.switch_ms
-            );
+            println!("{}", rep.summary());
             let doc = json!({
                 "model": spec.name,
                 "engine": spec.engine.name(),

@@ -110,6 +110,18 @@ pub(super) struct SessionReport {
     pub(super) switch_ms: f64,
 }
 
+impl SessionReport {
+    /// What is printed after the turns.
+    pub(super) fn summary(&self) -> String {
+        format!(
+            "session summary: follow-up {:.1} ms | switch {:.1} ms\n\
+             The decode speeds above are higher than in real use: this suite's text repeats itself, so more drafts are \
+             right. Compare the prompt times.",
+            self.followup_ms, self.switch_ms
+        )
+    }
+}
+
 /// Runs the session suite through [`PrefixCache`]: four turns of one conversation that starts with `first`, then
 /// two conversations A and B in turn (A, B, A, B) that share the start of `first`. [`session_prompts`] says what
 /// `deltas` holds. Each reply is `n_reply` tokens and is part of its conversation's next prompt.
@@ -395,6 +407,21 @@ mod tests {
         assert_eq!(rep.turns[7]["prompt_ms_runs"].as_array().unwrap().len(), 2);
         let tokens = field("tokens");
         assert!(tokens.iter().all(|t| t.as_array().unwrap().len() == reply));
+    }
+
+    #[test]
+    fn the_summary_says_that_the_decode_speeds_are_too_high() {
+        let rep = SessionReport {
+            turns: Vec::new(),
+            followup_ms: 409.6,
+            switch_ms: 6884.9,
+        };
+        assert_eq!(
+            rep.summary(),
+            "session summary: follow-up 409.6 ms | switch 6884.9 ms\n\
+             The decode speeds above are higher than in real use: this suite's text repeats itself, so more drafts are \
+             right. Compare the prompt times."
+        );
     }
 
     #[test]

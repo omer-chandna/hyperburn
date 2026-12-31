@@ -853,7 +853,8 @@ fn bench_help_lists_flags() {
         .stdout(predicate::str::contains("--reps"))
         .stdout(predicate::str::contains("--output"))
         .stdout(predicate::str::contains("--untuned"))
-        .stdout(predicate::str::contains("--set"));
+        .stdout(predicate::str::contains("--set"))
+        .stdout(predicate::str::contains("its text repeats itself"));
 }
 
 #[test]
