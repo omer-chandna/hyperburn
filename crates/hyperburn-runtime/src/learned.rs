@@ -399,7 +399,9 @@ impl Learned {
             return best;
         };
         // The gate asks the draft head, whose first draft the round then needs anyway if it is rejected. It makes no
-        // sense where that head's drafts do not pay, nor for a kind of match that is nearly always right.
+        // sense where that head's drafts do not pay, nor for a kind of match that is nearly always right. The share is
+        // that of all lookups, used or not. Those that pass a gate are right more often, so a gated plan is worth more
+        // than it says here.
         let p = self.lookup_share(bucket, how);
         let k_mtp = best.plan.k;
         let gated = k_mtp > 0 && p < K_GATE_SKIP;
