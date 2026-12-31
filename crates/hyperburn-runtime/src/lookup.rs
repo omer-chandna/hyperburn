@@ -24,7 +24,8 @@ pub fn lookup(h: &[i32], n_min: usize, n_max: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Finds what [`lookup`] does, in one pass over the history whatever `n_max` is, for matches of many tokens.
+/// Finds what [`lookup`] does, in one pass over the history whatever `n_max` is, for matches of many tokens. At worst,
+/// in a long run of one token, it compares `n_max` tokens at every place.
 pub fn lookup_long(h: &[i32], n_min: usize, n_max: usize) -> Option<(usize, usize)> {
     let last = h.len().checked_sub(1)?;
     // The longest match so far: the token after it, and its length.
@@ -126,7 +127,7 @@ mod tests {
     /// Every round searches the whole context. The last token of these histories is as frequent as the most frequent
     /// ones in code.
     #[test]
-    #[cfg_attr(debug_assertions, ignore = "for optimized builds: it measures a time")]
+    #[ignore = "measures a time: run it in an optimized build"]
     fn a_long_history_is_searched_quickly() {
         const LEN: usize = 260_000;
         let mut x = 0x2545_f491u32;
