@@ -3192,7 +3192,6 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
             }
         } pool_park{e};
 
-        TRY(reserve_kv(e, e.p + widest));  // also for drafts that will be rejected
         const double began = now_ms();
         double first_ms = 0.0;
         double chain_ms = 0.0;

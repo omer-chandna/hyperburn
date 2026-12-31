@@ -319,8 +319,9 @@ ak_status finish_promotions(Q4Engine& e, bool wait) {
 // have it, and often RAM.
 
 // Makes positions [0, n) of the KV cache writable, whatever lies there. The only way to do so: every pass and draft
-// asks first. A kernel launched earlier may still read an expert there. It is on the compute stream, before those that
-// will write. Copies are on another one, so they have to end now.
+// asks first, for all of its columns, also those that will be rejected. A kernel launched earlier may still read an
+// expert there. It is on the compute stream, before those that will write. Copies are on another one, so they have to
+// end now. Inside a Call, which cleans up if one of them failed.
 ak_status reserve_kv(Q4Engine& e, int n) {
     ExpertManager& ex = e.ex;
     if (n <= ex.kv_limit) return AK_OK;
