@@ -71,10 +71,12 @@ pub fn resolve(source: &CliModelSource, name: &str) -> Result<ModelSpec> {
     })
 }
 
-/// The token ids of conversations, each with a name for the error, as the model at `gguf` reads them.
+/// The token ids of conversations, each with a name for the error, as the model at `gguf` reads them when its chat
+/// template gets the variables in `kwargs`.
 pub fn encode<'a>(
     gguf: &Path,
     conversations: impl Iterator<Item = (&'a str, &'a [serde_json::Value])>,
+    kwargs: &serde_json::Value,
 ) -> Result<Vec<Vec<i32>>> {
     let gguf = GgufFile::open(gguf).with_context(|| gguf.display().to_string())?;
     let tok = Tokenizer::from_gguf(&gguf).context("tokenizer")?;
@@ -82,7 +84,7 @@ pub fn encode<'a>(
     conversations
         .map(|(name, messages)| {
             let text = template
-                .render(messages, None, &serde_json::json!({}))
+                .render(messages, None, kwargs)
                 .with_context(|| format!("rendering `{name}`"))?;
             Ok(tok.encode(&text))
         })
