@@ -73,12 +73,12 @@ T3 Code Server (on GPU workstation, ~/.t3/userdata/settings.json)
 
 **Two supported modes for `hyperburn connect t3code`:**
 
-- **Mode A — Direct Frontier + Isolated OpenCode Worker (Default, decided 2026-12-30):**
+- **Mode A — Direct Frontier + Isolated OpenCode Worker (Default, decided 2026-12-30; shipped in PR #23):**
   - Frontier Claude Code and Codex threads talk **directly** to Anthropic / OpenAI (no `ANTHROPIC_BASE_URL` or
     `model_provider = "hyperburn"` rewrite). Settings sync and standalone CLI `/rc` stay intact, and frontier threads
     still run if `hyperburn serve` is stopped.
   - Hyperburn writes an **isolated OpenCode config** under Hyperburn's data directory
-    (`<hyperburn_data>/connect/t3code/opencode/opencode.json`) with `"enabled_providers": ["hyperburn"]`,
+    (`<hyperburn_data>/profiles/t3code/config/opencode/opencode.json`) with `"enabled_providers": ["hyperburn"]`,
     `"model": "hyperburn/<model>"`, `"options": { "baseURL": "http://127.0.0.1:<port>/v1", "timeout": false, "headers": { "X-Hyperburn-Agent": "t3code" } }`.
     Setting `enabled_providers: ["hyperburn"]` plus isolated `XDG_CONFIG_HOME` / `XDG_DATA_HOME` is an **airtight
     model lock** (C5.0 proved `providerModelPreferences.hiddenModels` is UI-only and does not stop `delegate_task`
@@ -87,12 +87,13 @@ T3 Code Server (on GPU workstation, ~/.t3/userdata/settings.json)
     Windows, Linux, and macOS) to register `providerInstances.hyperburn` with `driver: "opencode"`, `enabled: true`,
     and isolated `environment[]` (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`,
     `OPENCODE_CONFIG`, `OPENCODE_DISABLE_MODELS_FETCH=1`), keeping existing comments and unrelated settings intact.
-  - Hyperburn installs a marked delegation block (`assets/coder/delegation_t3code.md`) in the instructions files T3
-    Code loads natively for frontier threads (`~/.claude/CLAUDE.md` / `~/.codex/AGENTS.md`, or `--project`
-    `./CLAUDE.md` / `./AGENTS.md`), instructing frontier threads to dispatch substantial coding/refactoring/test work
-    via `delegate_task` with `target: { providerInstanceId: "hyperburn", model: "hyperburn/<model>" }`,
-    `isolation: "shared"`, `mode: "async"`, strictly **one local worker task at a time** (preserving the 99% KV
-    prefix cache hit rate measured in C5.0), then review `git diff` up to 2 rounds.
+  - Hyperburn installs a marked delegation block (`assets/coder/delegation_t3code.md`) in the user-level instructions
+    files T3 Code loads natively for frontier threads (`~/.claude/CLAUDE.md`, plus `~/.codex/AGENTS.md` when `~/.codex`
+    exists), instructing frontier threads to dispatch substantial coding/refactoring/test work via `delegate_task` with
+    `target: { providerInstanceId: "hyperburn", model: "hyperburn/<model>" }`, `isolation: "shared"`, `mode: "async"`,
+    strictly **one local worker task at a time** (preserving the 99% KV prefix cache hit rate measured in C5.0), then
+    review `git diff` up to 2 rounds. (`--project` is intentionally refused because T3 Code `providerInstances` live
+    exclusively in user-level `~/.t3/userdata/settings.json`.)
   - *Tradeoff:* Because frontier calls bypass `hyperburn serve`, `hyperburn usage` records all local worker tokens
     under `t3code`, while T3 Code tracks frontier usage.
 - **Mode B — Existing CLI Subagents (Layer 0):**
@@ -113,16 +114,17 @@ Laptop (Orca Desktop UI) or Phone (Orca Mobile Companion via E2EE WS / Orca Rela
         ▼
 GPU Workstation (orca serve / SSH-managed orcad + hyperburn service on 127.0.0.1:8090)
   ├── Frontier Claude Code (unproxied) ──► orca orchestration worker-start --worktree new-child --agent opencode
-  ├── customAcpAgents["hyperburn"]     ──► opencode acp (OPENCODE_CONFIG_DIR=<hyperburn>/connect/orca/opencode)
+  ├── customAcpAgents["hyperburn"]     ──► opencode acp (OPENCODE_CONFIG_DIR=<hyperburn>/profiles/orca/opencode + XDG dirs)
   └── customCliAgents["claude-hyperburn"] (optional) ──► claude (hookPreset: claude-hooks, CLAUDE_CONFIG_DIR=<isolated>)
 ```
 
-**Scoped C5.4 design (zero SQLite mutation, zero bloat):**
+**Scoped C5.4 design (zero SQLite mutation, zero bloat; shipped in PR #23):**
 
 - `hyperburn connect orca` prepares an isolated, Hyperburn-only OpenCode profile directory under
-  `<hyperburn_data>/connect/orca/opencode/` (`enabled_providers: ["hyperburn"]`, `timeout: false`,
+  `<hyperburn_data>/profiles/orca/opencode/` (`enabled_providers: ["hyperburn"]`, `timeout: false`,
   `X-Hyperburn-Agent: orca`) and optionally an isolated Claude Code profile (`--claude-profile`, writing into
-  `<hyperburn_data>/connect/orca/claude/` without touching `~/.claude/settings.json`), with full backup and `--undo`.
+  `<hyperburn_data>/profiles/orca/claude/` without touching `~/.claude/settings.json`), with full backup, clean
+  toggle on/off cleanup, and `--undo`.
 - Prints the exact ready-to-paste `customAcpAgents` (`opencode acp` with `OPENCODE_CONFIG_DIR`) and optional
   `customCliAgents` (`claude` with `hookPreset: "claude-hooks"` + `CLAUDE_CONFIG_DIR`) settings for Orca, plus the
   `orca orchestration worker-start` workflow and documented footguns (`Project.config.envVars` strips
@@ -148,7 +150,7 @@ GPU Workstation (orca serve / SSH-managed orcad + hyperburn service on 127.0.0.1
 
 ## 4. Phased Delivery Plan
 
-### Phase C5.0 — Protocol & Config Spike (Author's Machine, Throwaway)
+### Phase C5.0 — Protocol & Config Spike — **DONE (PR #22, merged `cd76bdf`)**
 
 Before writing production code, run a focused verification pass against real **T3 Code** and **Orca** on the GPU
 workstation and record findings in `docs/specs/2026-12-16-agent-connect-design.md` §10 ("Orchestrator findings").
@@ -184,7 +186,7 @@ workstation and record findings in `docs/specs/2026-12-16-agent-connect-design.m
 
 ---
 
-### Phase C5.1 — Shared Server Keepalives & Usage Attribution (`hyperburn-server`, `hyperburn-cli`)
+### Phase C5.1 — Shared Server Keepalives & Usage Attribution (`hyperburn-server`, `hyperburn-cli`) — **DONE (PR #23, merged `6293c2a`)**
 
 **Files:**
 - Modify `crates/hyperburn-server/src/usage.rs`: add `Agent::T3Code` (`"t3code"`) and `Agent::Orca` (`"orca"`).
@@ -238,20 +240,16 @@ hyperburn service uninstall
 
 ---
 
-### Phase C5.3 — `hyperburn connect t3code`
+### Phase C5.3 — `hyperburn connect t3code` — **DONE (PR #23, merged `6293c2a`)**
 
 **Files:**
-- Create `crates/hyperburn-cli/src/connect/t3code.rs`
-- Create `crates/hyperburn-cli/assets/coder/delegation_t3code.md` (tailored for `delegate_task` with
-  `target: { providerInstanceId: "hyperburn", model: "hyperburn/<model>" }`, `isolation: "shared"`, `mode: "async"`,
-  enforcing one local worker task at a time + 2-round diff review loop)
-- Modify `crates/hyperburn-cli/src/connect/mod.rs` and `crates/hyperburn-cli/src/commands/connect.rs`: add `T3code`
-  variant to `Agent` (`min_ctx = 16384` for OpenCode v2's ~6.3K-token prefix), resolve T3 Code's state dir
-  (`$T3CODE_HOME/userdata` else `~/.t3/userdata` across Windows, Linux, and macOS), and support `--status` / `--undo`.
-- Modify `crates/hyperburn-cli/tests/cli.rs` and `README.md`.
+- Created: `crates/hyperburn-cli/src/connect/t3code.rs`, `crates/hyperburn-cli/assets/coder/delegation_t3code.md`
+- Modified: `crates/hyperburn-cli/src/paths.rs` (`profiles_dir()`), `crates/hyperburn-cli/src/connect/mod.rs`,
+  `crates/hyperburn-cli/src/connect/coder.rs`, `crates/hyperburn-cli/src/commands/connect.rs`,
+  `crates/hyperburn-cli/tests/cli.rs`, `README.md`.
 
 **What `hyperburn connect t3code` writes (exact schemas verified in C5.0):**
-1. Isolated local worker OpenCode config `<hyperburn_data>/connect/t3code/opencode/opencode.json` setting
+1. Isolated local worker OpenCode config `<hyperburn_data>/profiles/t3code/config/opencode/opencode.json` setting
    `enabled_providers: ["hyperburn"]`, `model: "hyperburn/<model>"`, and `provider.hyperburn` pointing exclusively at
    `http://127.0.0.1:<port>/v1` with `timeout: false`, `headers: { "X-Hyperburn-Agent": "t3code" }`, and model
    `limit.context` / `limit.output`.
@@ -260,34 +258,40 @@ hyperburn service uninstall
    - `driver: "opencode"`, `displayName: "Hyperburn"`, `enabled: true`, `config: { enabled: true, binaryPath: "opencode" }`,
    - `environment`: isolated `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`,
      `OPENCODE_CONFIG`, and `OPENCODE_DISABLE_MODELS_FETCH=1`.
-3. Marked delegation block in the instructions files T3 Code loads natively for frontier threads (`~/.claude/CLAUDE.md`
-   and/or `~/.codex/AGENTS.md` for user scope, or `./CLAUDE.md` / `./AGENTS.md` for `--project`).
+3. Marked delegation block in `~/.claude/CLAUDE.md` (and `~/.codex/AGENTS.md` when `~/.codex` exists); `--project` is
+   refused cleanly because T3 Code `providerInstances` are user-level only.
 4. Prints a short security note pointing out T3 Code's optional `"enablePreviewTunnel": false` setting when using
    `T3 Connect` remotely.
 
 **Verification:**
-- Isolated temp-home CLI tests: fresh install, existing `settings.json` with comments/unrelated `providerInstances`,
-  conflict refusal + `--force`, idempotence, byte-identical `--undo`, user-edit protection on undo.
-- Live end-to-end check on workstation + phone via `T3 Connect`: frontier Claude Code thread (direct on
-  `api.anthropic.com`, no `ANTHROPIC_BASE_URL`!) delegates a coding+test task to `providerInstances.hyperburn` →
-  worker runs on RTX 4060 → frontier reviews `git diff` → `hyperburn usage` logs local tokens under `t3code`.
+- Isolated temp-home CLI tests passed: fresh install, JSONC comment preservation, `$T3CODE_HOME`, min `--ctx 16384`,
+  `--project` refusal, conflict refusal + `--force`, coexistence with `claude-code` on shared `CLAUDE.md`, byte-identical
+  `--undo`.
+- Live RTX 4060 check passed: real `opencode v2.3.2` using the exact generated `settings.json` `environment[]` locked
+  strictly to `['hyperburn/qwen4-35b-a3b:Q4_K_M']`, executed a live tool call on `UD-Q4_K_M` inside headless
+  `hyperburn service`, cached `6,310` tokens on turn 2, and logged cleanly under `t3code` in `hyperburn usage`.
+- Remaining manual gate: live interactive T3 Code desktop + phone (`T3 Connect`) session in
+  `docs/perf/2026-12-agent-connect-live-checklist.md`.
 
 ---
 
-### Phase C5.4 — Orca Integration (`hyperburn connect orca` — Isolated Profiles & Orchestration Recipe)
+### Phase C5.4 — Orca Integration (`hyperburn connect orca`) — **DONE (PR #23, merged `6293c2a`)**
 
 Scoped cleanly to `stablyai/orca` v1.4.214's real host-owned SQLite architecture (zero direct DB mutation):
 
 1. **`hyperburn connect orca` (`crates/hyperburn-cli/src/connect/orca.rs`):**
-   - Writes an isolated Hyperburn-only OpenCode config under `<hyperburn_data>/connect/orca/opencode/opencode.json`
+   - Writes an isolated Hyperburn-only OpenCode config under `<hyperburn_data>/profiles/orca/opencode/opencode.json`
      (`enabled_providers: ["hyperburn"]`, `model: "hyperburn/<model>"`, `timeout: false`,
      `headers: { "X-Hyperburn-Agent": "orca" }`) with full backup, `--status`, and byte-identical `--undo`.
    - Optionally (`--claude-profile`) also writes an isolated hybrid Claude Code config under
-     `<hyperburn_data>/connect/orca/claude/` (reusing `claude_code::edits` + `accept_feature_loss`) so Orca runs
-     hybrid Claude Code without modifying global `~/.claude/settings.json` or disabling standalone CLI `/rc`.
-   - Prints ready-to-paste `customAcpAgents` (`opencode acp` + `OPENCODE_CONFIG_DIR`) and optional `customCliAgents`
-     (`claude` + `hookPreset: "claude-hooks"` + `CLAUDE_CONFIG_DIR`) snippets for Orca Settings, plus the
-     `orca orchestration worker-start --worktree new-child --agent opencode --model hyperburn/<model>` workflow.
+     `<hyperburn_data>/profiles/orca/claude/` (reusing `claude_code::edits` + `accept_feature_loss`) so Orca runs
+     hybrid Claude Code without modifying global `~/.claude/settings.json` or disabling standalone CLI `/rc`, enables
+     Anthropic pass-through in `hyperburn serve`, and cleans up the isolated Claude profile files cleanly when toggled
+     off on reconnect.
+   - Prints ready-to-paste `customAcpAgents` (`opencode acp` + isolated `OPENCODE_CONFIG_DIR` / `OPENCODE_CONFIG` /
+     `XDG_*_HOME`) and optional `customCliAgents` (`claude` + `hookPreset: "claude-hooks"` + `CLAUDE_CONFIG_DIR`)
+     snippets for Orca Settings, plus the `orca orchestration worker-start --worktree new-child --agent hyperburn`
+     workflow.
 2. **Documentation (`README.md`):**
    - Remote GPU Workstation recipe (`orca serve` / SSH-managed `orcad` + `hyperburn service` on `127.0.0.1:8090` +
      Orca mobile companion), plus verified gotchas (`Project.config.envVars` strips `ANTHROPIC_BASE_URL` /
@@ -295,29 +299,28 @@ Scoped cleanly to `stablyai/orca` v1.4.214's real host-owned SQLite architecture
      localhost isolation).
 
 **Verification:**
-- Isolated temp-home CLI tests for `hyperburn connect orca`, `--claude-profile`, `--status`, and byte-identical `--undo`.
-- Live workstation + Orca mobile companion check: open worktree → frontier plans → local Hyperburn worker executes on
-  RTX 4060 → approve/review diff from phone → verify standalone terminal `claude` outside Orca still has no
-  `ANTHROPIC_BASE_URL` and `hyperburn usage` logs local tokens under `orca`.
+- Isolated temp-home CLI tests passed: `orca`, `--claude-profile` toggle `off -> on -> off -> --undo` with restart
+  hints against a live TCP listener, `--project` refusal, and `usage --models --json`.
+- Live RTX 4060 check passed: real `opencode v2.3.2 acp` using the exact printed `customAcpAgents` env locked strictly
+  to `['hyperburn/qwen4-35b-a3b:Q4_K_M']`, ran against headless CUDA `hyperburn service`, and logged cleanly under
+  `orca` in `hyperburn usage`.
+- Remaining manual gate: live interactive Orca desktop + mobile companion check in
+  `docs/perf/2026-12-agent-connect-live-checklist.md`.
 
 ---
 
-## 5. Recommended Execution Order & Open Decisions
+## 5. Delivery Status & Author Decisions
 
-**Recommended order:**
-1. **C5.0 Spike** (30–60 min on your machine once you finish your C1–C4 interactive smoke test) — locks the exact
-   T3 Code & Orca schemas so we build zero throwaway code.
-2. **C5.2 Login Service (`hyperburn service`)** — immediately benefits C1–C4 *and* both T3 Code and Orca for remote
-   mobile coding.
-3. **C5.1 + C5.3 (`hyperburn connect t3code`)** — highest architectural payoff (unproxied frontier Claude/Codex +
-   native `delegate_task` to local GPU worker + `T3 Connect` remote).
-4. **C5.4 (Orca isolated profile + `orca.local.yaml` + remote SSH/mobile docs)** — clean, minimal footprint on top of
-   Orca's native CLI orchestration.
+**Completed (all merged into `main`, `6293c2a`):**
+- [x] **C5.2 Login Service (`hyperburn service`)** — PR #20 (`8385d82`), 4/4 CI green, live Windows Task Scheduler verified.
+- [x] **C5.0 Protocol & Config Spike** — PR #22 (`cd76bdf`), 4/4 CI green, findings recorded in spec §12.
+- [x] **C5.1 Server Keepalives & Usage Attribution** — PR #23 (`6293c2a`), 4/4 CI green.
+- [x] **C5.3 `hyperburn connect t3code` (Mode A)** — PR #23 (`6293c2a`), 4/4 CI green, live RTX 4060 verified.
+- [x] **C5.4 `hyperburn connect orca` (Isolated Profiles)** — PR #23 (`6293c2a`), 4/4 CI green, live RTX 4060 verified.
 
 **Decided by the author (2026-12-30):**
-1. **Order:** Build **`hyperburn service` (C5.2)** first so always-on local serving is ready for C1–C4, T3 Code,
-   and Orca right away; then run C5.0 spike → C5.1 + C5.3 (`hyperburn connect t3code`) → C5.4 (Orca).
+1. **Order:** Built **`hyperburn service` (C5.2)** first, followed by **C5.0 spike** → **C5.1 + C5.3 (`t3code`) + C5.4 (`orca`)**.
 2. **T3 Code default mode:** **Mode A** (unproxied frontier Claude/Codex + `delegate_task` to local Hyperburn
-   OpenCode/ACP worker; `hyperburn usage` tracks local tokens while T3 Code tracks frontier).
-3. **Orca scope:** Keep Orca lightweight (isolated `CLAUDE_CONFIG_DIR` profile + `orca.local.yaml` + remote
-   SSH/mobile workflow) unless C5.0 reveals a clean native cross-worktree delegation primitive in Orca.
+   OpenCode worker; `hyperburn usage` tracks local tokens under `t3code` while T3 Code tracks frontier).
+3. **Orca scope:** Kept lightweight and zero-SQLite-mutation (isolated OpenCode + optional `--claude-profile` +
+   `customAcpAgents`/`customCliAgents` snippets + `orca orchestration worker-start` + remote SSH/mobile docs).

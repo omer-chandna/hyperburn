@@ -1,15 +1,17 @@
 # Agent connect: live checklist (author's machine)
 
-For the live gates of `docs/specs/2026-12-16-agent-connect-design.md` (C1: OpenCode; C2: Claude Code). Fill in the
-blanks and commit this file with the results. Machine: RTX 4060 8 GB, Ryzen 5 7600X, 32 GB DDR5, 980 PRO.
+For the live gates of `docs/specs/2026-12-16-agent-connect-design.md` (C1: OpenCode; C2: Claude Code; C3: Usage;
+C4: Codex; C5: `hyperburn service`, T3 Code, and Orca). Fill in the blanks and commit this file with the results.
+Machine: RTX 4060 8 GB, Ryzen 5 7600X, 32 GB DDR5, 980 PRO.
 
 ## Common setup
 
 - Hyperburn build (commit): ______
-- Coder model (`hyperburn models` name): ______ (until `qwen4exp` lands: the `qwen35` 9B model)
-- Server: `hyperburn config set serve.ctx 81920` and `hyperburn config set serve.kv kv8` once (80K fits the 8 GB card
-  with the 8-bit KV cache, as measured in qwen-coder-kernel), then `hyperburn serve`; `hyperburn connect` reads the same
-  values. The context must stay well above the coder's fixed prefix: ~4K tokens in OpenCode, ~7K in Claude Code.
+- Coder model (`hyperburn models` name): ______ (e.g. `qwen4-35b-a3b:Q4_K_M`)
+- Server: `hyperburn config set serve.ctx 32768` (or `81920`; `kv8` is already the `qwen4exp` default) and
+  `hyperburn config set serve.idle_timeout 15m`, then either `hyperburn serve` or `hyperburn service install`;
+  `hyperburn connect` reads the same defaults. The context must stay well above the coder's fixed prefix: ~4K tokens in
+  OpenCode v1, ~6.3K in OpenCode v2 (`t3code`/`orca`), and ~7K in Claude Code / Codex.
 
 ### The task
 
@@ -31,6 +33,8 @@ between runs):
 | Claude Code, baseline (`--undo`) | — | — | — | — | | | | | |
 | Codex, coder connected | | | | | | | | | |
 | Codex, baseline (`--undo`) | — | — | — | — | | | | | |
+| T3 Code (Mode A), `hyperburn` connected | | | | | | | | | |
+| Orca, `hyperburn` connected | | | | | | | | | |
 
 Pass (spec section 2): frontier output tokens with the coder connected ≤ half of the baseline's, the frontier model
 delegated and reviewed, and the tests pass.
@@ -87,6 +91,28 @@ delegated and reviewed, and the tests pass.
    and removes `~/.codex/agents/hyperburn-coder.toml`: ______
 7. Confirm connecting both `claude-code` and `codex` to one `hyperburn serve` works simultaneously without interference:
    ______
+
+## C5: `hyperburn service`, T3 Code, and Orca
+
+1. **`hyperburn service`:** run `hyperburn service install --ctx 32K --idle-timeout 15m`, verify `hyperburn service
+   status` and `hyperburn connect --status` show `up`, confirm GPU VRAM unloads after 15m idle and reloads on the next
+   request, and verify survival across a Windows sign-out / reboot: ______
+2. **T3 Code (Mode A — direct frontier + isolated OpenCode worker):**
+   - Run `hyperburn connect t3code`; confirm `~/.t3/userdata/settings.json` registers `providerInstances.hyperburn`
+     without touching `~/.claude/settings.json` (standalone `claude remote-control` still starts cleanly): ______
+   - In T3 Code (desktop + phone via `T3 Connect`), run the multi-file task on a frontier Claude Code / Codex thread;
+     confirm `orchestrator_capabilities` lists `providerInstanceId: "hyperburn"` with only the local Hyperburn model,
+     `delegate_task` (`isolation: "shared"`, `mode: "async"`) executes on the RTX 4060, parent reviews `git diff`,
+     and `hyperburn usage --since 1h --models` records local tokens under `t3code`: ______
+   - Confirm `hyperburn connect t3code --undo` restores `~/.t3/userdata/settings.json` and `~/.claude/CLAUDE.md`
+     byte-identically: ______
+3. **Orca (isolated OpenCode + optional `--claude-profile`):**
+   - Run `hyperburn connect orca` (and optionally `--claude-profile`), add the printed `customAcpAgents` (and/or
+     `customCliAgents`) entry in Orca Settings, and verify remote desktop/mobile steering + `orca orchestration
+     worker-start --worktree new-child --agent hyperburn` runs on the RTX 4060 and logs under `orca` in
+     `hyperburn usage`: ______
+   - Confirm standalone terminal `claude` outside Orca still has no `ANTHROPIC_BASE_URL` and `hyperburn connect orca
+     --undo` cleans up `profiles/orca/` cleanly: ______
 
 ## Anything that broke
 
