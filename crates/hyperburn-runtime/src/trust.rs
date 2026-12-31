@@ -10,6 +10,9 @@ const WORD_WEIGHT: f32 = 8.0;
 /// What is left of the weight of drafts seen after a round with drafts of the head. So what a class was once found to
 /// be is forgotten if its drafts are not made any more.
 const TRUST_AGING: f32 = 0.998;
+/// Most drafts that what earlier requests have shown counts for in a new one, by class and by place. Enough to start
+/// with what is known of the head, and little enough for a text that differs to be noticed.
+const CARRIED: f32 = 32.0;
 
 /// How often drafts of one kind counted: that they and all before them were right.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -50,6 +53,19 @@ impl Trust {
     /// The middle of a class, which is what the head says of its drafts.
     fn middle(class: usize) -> f32 {
         (class as f32 + 0.5) / CLASSES as f32
+    }
+
+    /// For the start of a new request, whose text may be another one.
+    pub(crate) fn carry_over(&mut self) {
+        let sum = |t: &Self| t.classes.iter().map(|c| c.drafts).sum::<f32>();
+        let before = sum(self);
+        for seen in self.classes.iter_mut().chain(&mut self.places) {
+            seen.drafts = seen.drafts.min(CARRIED);
+        }
+        // It is a sum over these drafts.
+        if before > 0.0 {
+            self.gain *= sum(self) / before;
+        }
     }
 
     /// The drafts of a round: the probabilities the head gave them, how many of them were right.

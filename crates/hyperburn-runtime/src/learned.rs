@@ -302,7 +302,8 @@ impl Choice {
 }
 
 impl Learned {
-    pub(crate) fn new(has_mtp: bool, costs: Costs, sampled: bool) -> Self {
+    pub(crate) fn new(has_mtp: bool, mut costs: Costs, sampled: bool) -> Self {
+        costs.trust.iter_mut().for_each(Trust::carry_over);
         Self {
             costs,
             drafts: has_mtp,
@@ -609,6 +610,8 @@ mod tests {
         TooMuch,
         /// What is true, to a policy that does not listen.
         Unheard,
+        /// What would be true, but the drafts it is sure of are nearly always wrong.
+        Lies,
     }
 
     /// An engine whose passes take what `pass_ms` says, on a text whose drafts are right as often as given.
@@ -661,7 +664,11 @@ mod tests {
         }
 
         fn policy(&self) -> Policy {
-            Policy::new_for(&ModelInfo {
+            Policy::new_for(&self.info())
+        }
+
+        fn info(&self) -> ModelInfo {
+            ModelInfo {
                 vocab: 0,
                 n_layers: 1,
                 d_model: 1,
@@ -672,7 +679,7 @@ mod tests {
                 vram_bytes: 0,
                 routed_experts: true,
                 decodes_as_prefill: true,
-            })
+            }
         }
 
         /// In [0, 1).
@@ -704,7 +711,11 @@ mod tests {
                     Says::TooMuch => 1.0 - (1.0 - likely) / 3.0,
                     _ => likely,
                 };
-                let right = self.random() < likely;
+                let right = match self.says {
+                    Says::Lies if likely > 0.9 => 0.05,
+                    _ => likely,
+                };
+                let right = self.random() < right;
                 all *= p;
                 if all < keep_above && self.says != Says::Unheard {
                     return (told, got, made);
@@ -959,6 +970,26 @@ mod tests {
         let (_, truth) = told(Says::Truth);
         let (_, late) = told(Says::TooMuch);
         assert!(late < 1.02 * truth);
+    }
+
+    /// A text in which the head was wrong when it was sure does not make the next one slow.
+    #[test]
+    fn a_bad_text_is_soon_forgotten() {
+        let next = |before: Says| {
+            let mut ms = 0.0;
+            for seed in 1..=8 {
+                let mut s = Sim::new(seed, |_| 0.0);
+                (s.says, s.noise) = (before, 0.1);
+                let mut p = s.policy();
+                s.run(&mut p, 4096);
+                s.says = Says::Truth;
+                let mut p = Policy::with_costs(&s.info(), p.into_costs(), false);
+                ms += s.run(&mut p, 512) / 8.0;
+            }
+            println!("after {before:?}: {ms:.3} ms a token");
+            ms
+        };
+        assert!(next(Says::Lies) < 1.05 * next(Says::Truth));
     }
 
     /// The chain made after a gate rejects a lookup stops where that of a round without a lookup does. What the lookup
