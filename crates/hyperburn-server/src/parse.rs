@@ -351,8 +351,8 @@ fn float_value(f: f64) -> Option<Value> {
 
 /// `serve.py` `_convert`: type a parameter's text by its schema (`{"type": ...}`).
 ///
-/// A `number` that the model wrote as a whole number stays one (`serve.py` makes `20` a `20.0`): sent back by the client,
-/// the reply is then rendered as the tokens the model made, and need not be read again.
+/// A `number` that the model wrote as a whole number stays one (`serve.py` makes `20` a `20.0`): sent back by the
+/// client, the reply is then rendered as the tokens the model made, and need not be read again.
 ///
 /// Other observable differences from Python, none of which a schema-typed tool call should reach:
 /// - `NaN`/`Infinity` (from `float()` or `json.loads`) stay as the original string; JSON cannot hold them.
