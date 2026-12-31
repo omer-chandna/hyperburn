@@ -1,7 +1,7 @@
 # Engine speed, round 2 — Plan
 
-> **Status:** proposed, waiting for the author's approval. After it, each task gets its detailed steps and is built with
-> superpowers:subagent-driven-development: one implementer and one independent reviewer per task.
+> **Status:** approved on 2026-12-30 and being built. A1 to A4 are in `main`. Each task gets its detailed steps in a plan of
+> its phase and is built with one implementer and one independent reviewer.
 
 **Goal:** make Qwen4 35B-A3B faster in real use and close the open v1.0 speed goals, without changing a token of the
 output. Then clean up.
