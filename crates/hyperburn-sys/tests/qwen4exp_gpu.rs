@@ -30,7 +30,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
 use hyperburn_sys::engine::{
-    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, RoundOut, Snap, Status,
+    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, RoundOut, Sampling, Snap,
+    Status,
 };
 #[cfg(feature = "cuda")]
 use hyperburn_sys::io::{
@@ -4587,67 +4588,138 @@ fn qwen4exp_logits_match_reference() {
     }
 }
 
+/// The sampling defaults of the model file, with this seed.
+#[cfg(feature = "cuda")]
+fn file_sampling(seed: u64) -> Sampling {
+    let model = hyperburn_gguf::GgufModel::open(&shard_paths()[0]).expect("open GGUF model");
+    let defaults = model.header.sampling_defaults();
+    Sampling {
+        temperature: defaults.temperature.expect("general.sampling.temp"),
+        top_p: defaults.top_p.expect("general.sampling.top_p"),
+        top_k: defaults.top_k.expect("general.sampling.top_k"),
+        seed,
+    }
+}
+
+/// As `greedy`, but with this sampling, which stays set.
+#[cfg(feature = "cuda")]
+fn sampled(e: &mut NativeEngine, prompt: &[i32], n: usize, s: Sampling) -> Vec<i32> {
+    e.set_sampling(Some(s)).expect("set_sampling");
+    greedy(e, prompt, n)
+}
+
+/// Decodes `seq` from position `from` to `end` by rounds of one kind with `k` drafts each, and checks that they choose
+/// its tokens. right: whether a lookup's drafts are the tokens that follow.
+#[cfg(feature = "cuda")]
+fn check_rounds(
+    e: &mut NativeEngine,
+    seq: &[i32],
+    (from, end): (usize, usize),
+    (kind, right): (RoundKind, bool),
+    k: usize,
+) {
+    let mut p = from;
+    while p < end {
+        let mut theirs = seq[p + 1..=p + k].to_vec();
+        if !right {
+            theirs[0] ^= 1;
+        }
+        let out = match kind {
+            RoundKind::Mtp => mtp_round(e, seq[p], k),
+            RoundKind::Lookup => round(e, seq[p], &theirs),
+            RoundKind::LookupGated => gated_round(e, seq[p], &theirs, k),
+        }
+        .expect("round");
+        let at = format!("{kind:?} with {k} drafts at {p}");
+        assert_eq!(out.k, k, "{at}");
+        let n = right_columns(&out);
+        assert_eq!(out.target[..n], seq[p + 1..=p + n], "{at}");
+        e.commit(n).expect("commit");
+        p += n;
+    }
+}
+
+/// With sampling, rounds of all kinds choose the tokens that one forward per token does for the same seed, also after a
+/// restore. Settings that leave one token to choose from are greedy.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
 fn qwen4exp_sampling_with_drafts_equals_plain_for_a_seed() {
-    use hyperburn_sys::engine::Sampling;
+    const N: usize = 48;
+    const MOST: usize = 7; // drafts of a round
     let _g = gpu();
     let desc = qwen4exp();
     let rf = load_reference_file();
     let prompt = &rf.tasks[0].prompt_tokens[..64];
-    let pl = planned_placement(&desc, 2048, &[], Some(4 << 30));
+    let pl = planned_placement(&desc, 2048, &[], None);
     let mut eng = create_with_placement(&desc, 2048, &[], &pl);
 
     let greedy_first = eng.prefill(prompt, 0, &[], false).unwrap().first;
+    let greedy_round = mtp_round(&mut eng, greedy_first, MOST).unwrap();
     let s = Sampling {
         temperature: 0.9,
         top_p: 0.9,
         top_k: 40,
         seed: 20261227,
     };
-
-    // Plain 1-column forward under the seed (20 tokens).
-    const N: usize = 20;
-    eng.set_sampling(Some(s)).unwrap();
-    let mut plain = Vec::with_capacity(N);
-    plain.push(eng.prefill(prompt, 0, &[], false).unwrap().first);
-    let mut pos = prompt.len();
-    while plain.len() < N {
-        let last = *plain.last().unwrap();
-        plain.push(eng.forward(&[last], pos).unwrap()[0]);
-        pos += 1;
-    }
-
-    // Speculative rounds with MTP drafts under the same seed must produce identical tokens.
-    let mut spec = Vec::with_capacity(N);
-    let mut g = eng.prefill(prompt, 0, &[], false).unwrap().first;
-    spec.push(g);
-    let mut total_drafted = 0usize;
-    while spec.len() < N {
-        let rem = N - spec.len();
-        let k_mtp = rem.min(3);
-        let out = eng
-            .round(&RoundIn {
-                g,
-                kind: RoundKind::Mtp,
-                k: 0,
-                k_mtp,
-                lookup: Vec::new(),
-            })
-            .unwrap();
-        total_drafted += out.k;
-        let mut n = 1;
-        while n <= out.k && out.draft[n] == out.target[n - 1] {
-            n += 1;
+    let kinds = [
+        (RoundKind::Mtp, true),
+        (RoundKind::Lookup, true),
+        (RoundKind::Lookup, false),
+        (RoundKind::LookupGated, true),
+        (RoundKind::LookupGated, false),
+    ];
+    let (rank, end) = (prompt.len(), prompt.len() + N);
+    for s in [
+        s,
+        file_sampling(1),
+        Sampling { top_k: 0, ..s },
+        Sampling { top_p: 1.0, ..s },
+    ] {
+        // A round's last drafts lie behind the last token compared.
+        let next = sampled(&mut eng, prompt, N + 2 * MOST, s);
+        let seq = [prompt, &next].concat();
+        for kind in kinds {
+            for k in [1, 3, MOST] {
+                eng.prefill(prompt, 0, &[], false).unwrap();
+                check_rounds(&mut eng, &seq, (rank, end), kind, k);
+            }
         }
-        eng.commit(n).unwrap();
-        let take = n.min(N - spec.len());
-        spec.extend_from_slice(&out.target[..take]);
-        g = out.target[n - 1];
+        // A gate goes by what the draft layer draws.
+        eng.prefill(prompt, 0, &[], false).unwrap();
+        let drawn: Vec<i32> = (rank..end)
+            .map(|p| {
+                let out = mtp_round(&mut eng, seq[p], 1).unwrap();
+                eng.commit(1).unwrap();
+                out.draft[1]
+            })
+            .collect();
+        eng.prefill(prompt, 0, &[], false).unwrap();
+        for (i, &draft) in drawn.iter().enumerate() {
+            let other = i % 2 == 1;
+            let out = gated_round(&mut eng, seq[rank + i], &[draft ^ i32::from(other)], 1).unwrap();
+            eng.commit(1).unwrap();
+            assert_eq!(
+                (out.gate_rejected, out.draft[1]),
+                (other, draft),
+                "gate {i}"
+            );
+        }
+        // A reply may end inside a round: only one of its columns counts then. What follows goes on from there, now and
+        // after a restore.
+        eng.prefill(prompt, 0, &[], false).unwrap();
+        mtp_round(&mut eng, seq[rank], 3).unwrap();
+        eng.commit(1).unwrap();
+        eng.snapshot(0).unwrap();
+        check_rounds(&mut eng, &seq, (rank + 1, end), kinds[0], 3);
+        eng.restore(0).unwrap();
+        let first = eng
+            .prefill(&seq[..rank + 2], rank + 1, &[], false)
+            .unwrap()
+            .first;
+        assert_eq!(first, seq[rank + 2], "after a restore");
+        check_rounds(&mut eng, &seq, (rank + 2, end), kinds[0], 3);
     }
-    assert_eq!(spec, plain, "speculative sampled tokens must match plain");
-    assert!(total_drafted > 0);
 
     // Edge cases: temperature 0, top_p 0, top_k 1 match greedy; huge temp produces valid token.
     for edge in [
@@ -4664,6 +4736,12 @@ fn qwen4exp_sampling_with_drafts_equals_plain_for_a_seed() {
             greedy_first,
             "edge={edge:?}"
         );
+        let out = mtp_round(&mut eng, greedy_first, MOST).unwrap();
+        assert_eq!(
+            (&out.draft, &out.target),
+            (&greedy_round.draft, &greedy_round.target),
+            "edge={edge:?}"
+        );
     }
     eng.set_sampling(Some(Sampling {
         temperature: 1e30,
@@ -4675,6 +4753,56 @@ fn qwen4exp_sampling_with_drafts_equals_plain_for_a_seed() {
     let huge_tok = eng.prefill(prompt, 0, &[], false).unwrap().first;
     assert!(huge_tok >= 0 && (huge_tok as usize) < eng.info().vocab);
     eng.set_sampling(None).unwrap();
+}
+
+/// With sampling, the draft layer draws with the noise of the token that its draft stands for. So its first draft is
+/// the token that the trunk draws more often than its most likely token is, on the same text. With the noise of any
+/// other position it would be so less often.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn qwen4exp_sampled_drafts_are_right_more_often_than_greedy_ones() {
+    const N: usize = 256;
+    const K: usize = 3;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], None);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let mut shares = Vec::new();
+    for (seed, task) in (1..=3).zip(load_reference()) {
+        let s = file_sampling(seed);
+        let prompt = &task.prompt_tokens;
+        let next = sampled(&mut eng, prompt, N + K, s);
+        let seq = [&prompt[..], &next].concat();
+        // How many first drafts are right, how many first two, and how many first three.
+        let [greedy, drawn] = [None, Some(s)].map(|sampling| {
+            eng.set_sampling(sampling).expect("set_sampling");
+            eng.prefill(prompt, 0, &[], false).expect("prefill");
+            let mut right = [0; K];
+            for p in prompt.len()..prompt.len() + N {
+                let out = mtp_round(&mut eng, seq[p], K).expect("round");
+                eng.commit(1).expect("commit");
+                if sampling.is_some() {
+                    assert_eq!(out.target[0], seq[p + 1], "{}: at {p}", task.name);
+                }
+                for (d, right) in right.iter_mut().enumerate() {
+                    *right += usize::from(out.draft[1..=d + 1] == seq[p + 1..=p + d + 1]);
+                }
+            }
+            right
+        });
+        println!(
+            "{}, seed {seed}: of {N} drafts right greedy {greedy:?}, drawn {drawn:?}",
+            task.name
+        );
+        shares.push((seed, greedy[0], drawn[0]));
+    }
+    for (seed, greedy, drawn) in shares {
+        assert!(
+            drawn > greedy,
+            "seed {seed}: {drawn} first drafts right, {greedy} greedy ones"
+        );
+    }
 }
 
 #[cfg(feature = "cuda")]

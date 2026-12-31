@@ -2459,7 +2459,53 @@ static void check_sampling(std::mt19937& rng) {
         CK(cudaFree(d_out));
     }
 
-    // 2. 20,000-draw chi-squared goodness-of-fit tests on the GPU for top-k, top-p, and both.
+    // 2. The drafts' sampler against the CPU's: with ties, with equal logits only, and with settings that allow more
+    // tokens than it takes.
+    {
+        const int V = 65536;
+        const int C = 4;
+        const int kPositions = 8;
+        std::vector<float> logits(static_cast<size_t>(C) * V);
+        std::normal_distribution<float> nd(0.0f, 2.0f);
+        for (float& v : logits) v = nd(rng);
+        for (int t = 100; t < 112; ++t) logits[V + 37 * t] = 9.5f;
+        for (int t = 0; t < V; ++t) logits[2 * V + t] = t % 3 == 0 ? -0.0f : t % 3 == 1 ? 0.0f : -1.0f;
+        std::fill(logits.begin() + 3 * V, logits.end(), 1.25f);
+        float* d_logits = to_dev(logits);
+        int32_t* d_out = dev_n<int32_t>(1);
+        const hyperburn_sampling cases[] = {
+            {1.0f, 0.95f, 20, 12345ull},     {0.8f, 1.0f, 40, 23456ull}, {0.8f, 0.9f, 0, 34567ull},
+            {1.5f, 1.0f, 0, 45678ull},       {1.0f, 0.95f, 2, 56789ull}, {1.0f, 0.95f, q4x::kDraftTopK, 67890ull},
+            {1.0f, 0.5f, 1000, 78901ull},    {INFINITY, 1.0f, 30, 89012ull},
+            {1e30f, 0.5f, 16, 90123ull},     {1e-40f, 0.9f, 10, 91234ull},
+        };
+        long mismatches = 0;
+        int n = 0;
+        for (const hyperburn_sampling& s : cases) {
+            hyperburn_sampling taken = s;
+            if (s.top_k == 0 || s.top_k > q4x::kDraftTopK) taken.top_k = q4x::kDraftTopK;
+            for (int c = 0; c < C; ++c) {
+                const size_t row = static_cast<size_t>(c) * V;
+                for (int i = 0; i < kPositions; ++i, ++n) {
+                    const int32_t pos = 1000 + 17 * n;
+                    CK(q4x::launch_draft_sample(d_logits + row, V, pos, s, d_out, nullptr));
+                    const int32_t gpu = to_host(d_out, 1)[0];
+                    const int32_t cpu = hyperburn::sample::sample_cpu(logits.data() + row, V, pos, taken);
+                    if (gpu != cpu && ++mismatches < 4) {
+                        std::printf("  draft sample top_k %d top_p %g col %d pos %d: gpu=%d cpu=%d\n", s.top_k, s.top_p,
+                                    c, pos, gpu, cpu);
+                    }
+                }
+            }
+        }
+        std::printf("%-52s %8d values, bitwise: %ld mismatches\n", "k_draft_sample vs sample_cpu (65536 vocab)", n,
+                    mismatches);
+        g_bad += mismatches;
+        CK(cudaFree(d_logits));
+        CK(cudaFree(d_out));
+    }
+
+    // 3. 20,000-draw chi-squared goodness-of-fit tests on the GPU for top-k, top-p, and both.
     {
         constexpr int V = 32;
         constexpr int N = 20000;

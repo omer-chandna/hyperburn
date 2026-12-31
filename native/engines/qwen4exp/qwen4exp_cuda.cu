@@ -1777,12 +1777,17 @@ ak_status layer_trunk(Q4Engine& e, int layer, int T, int pos, bool save, bool co
     return hc_mix(e, b.R, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, true, b.inj, T);
 }
 
-// The logits of the first `vocab` tokens for the n columns mixed by an output head, and their argmax.
-ak_status lm_head(const Q4Engine& e, int n, int vocab) {
-    const Bufs& b = e.b;
+// The logits of the first `vocab` tokens for the n columns mixed by an output head.
+ak_status head_logits(const Q4Engine& e, int n, int vocab) {
     Mat output = e.m.output;
     output.rows = vocab;
-    TRY(gemv(e, output, b.cq, b.cd, b.logits, vocab, n));
+    return gemv(e, output, e.b.cq, e.b.cd, e.b.logits, vocab, n);
+}
+
+// The same, and their argmax.
+ak_status lm_head(const Q4Engine& e, int n, int vocab) {
+    const Bufs& b = e.b;
+    TRY(head_logits(e, n, vocab));
     k_argmax<<<dim3((vocab + 4095) / 4096, n), 256, 0, e.stream>>>(b.logits, vocab, b.best);
     k_argmax_final<<<1, 32, 0, e.stream>>>(b.best, b.arg, n);
     return ck(cudaGetLastError());
@@ -1796,9 +1801,7 @@ ak_status output_head(const Q4Engine& e, int T, int pos0, int n_out) {
     if (!e.sampling_on) return lm_head(e, n_out, e.m.cfg.vocab);
     const Bufs& b = e.b;
     const int vocab = e.m.cfg.vocab;
-    Mat output = e.m.output;
-    output.rows = vocab;
-    TRY(gemv(e, output, b.cq, b.cd, b.logits, vocab, n_out));
+    TRY(head_logits(e, n_out, vocab));
     return ck(hyperburn::cuda::launch_sample_columns(b.logits, vocab, n_out, pos0 + (T - n_out), e.sampling, b.arg,
                                                    e.stream));
 }
@@ -2278,8 +2281,8 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
 // The rows of the output matrix that drafts are taken from.
 int draft_rows(const Q4Engine& e) { return std::min(e.draft_vocab, e.m.cfg.vocab); }
 
-// One column through the whole draft layer: `token` at position pos, with h. Its residual goes to b.R, its logits and
-// their argmax to b.logits and b.arg. may_wait: as for pass.
+// One column through the whole draft layer: `token` at position pos, with h. Its residual goes to b.R, its logits to
+// b.logits, and their argmax to b.arg, or with sampling what is drawn from them. may_wait: as for pass.
 ak_status draft_pass(Q4Engine& e, const float* h, int32_t token, int pos, bool may_wait) {
     const int layer = e.m.cfg.n_layers;
     const DraftMats& d = e.m.draft;
@@ -2304,7 +2307,14 @@ ak_status draft_pass(Q4Engine& e, const float* h, int32_t token, int pos, bool m
     {
         const Away away(e);
         TRY(hc_mix(e, e.b.R, d.head_norm, d.head_down, d.head_up, true, nullptr, 1));
-        TRY(lm_head(e, 1, draft_rows(e)));
+        const int rows = draft_rows(e);
+        if (e.sampling_on) {
+            // The position is that of the input, as in output_head: the noise is that of the trunk's column with it.
+            TRY(head_logits(e, 1, rows));
+            TRY(ck(launch_draft_sample(e.b.logits, rows, pos, e.sampling, e.b.arg, e.stream)));
+        } else {
+            TRY(lm_head(e, 1, rows));
+        }
     }
     return hybrid ? serve(e, hp, 0) : AK_OK;
 }
@@ -2361,6 +2371,7 @@ ak_status load_kernels(const Model& m, const std::set<std::pair<int, int>>& shap
         kernel_of(k_predict),
         // Output
         kernel_of(k_argmax), kernel_of(k_argmax_final), kernel_of(hyperburn::cuda::k_sample_columns),
+        kernel_of(k_draft_sample),
     };
     collect_tc_kernels(kernels);
     for (const auto& [code, K] : shapes) {
