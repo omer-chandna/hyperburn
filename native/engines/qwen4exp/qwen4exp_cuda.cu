@@ -2282,7 +2282,7 @@ ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, b
 int draft_rows(const Q4Engine& e) { return std::min(e.draft_vocab, e.m.cfg.vocab); }
 
 // One column through the whole draft layer: `token` at position pos, with h. Its residual goes to b.R, its logits to
-// b.logits, and their argmax to b.arg, or with sampling what is drawn from them. may_wait: as for pass.
+// b.logits, and their argmax to b.arg as a Draft, or with sampling what is drawn from them. may_wait: as for pass.
 ak_status draft_pass(Q4Engine& e, const float* h, int32_t token, int pos, bool may_wait) {
     const int layer = e.m.cfg.n_layers;
     const DraftMats& d = e.m.draft;
@@ -2308,12 +2308,15 @@ ak_status draft_pass(Q4Engine& e, const float* h, int32_t token, int pos, bool m
         const Away away(e);
         TRY(hc_mix(e, e.b.R, d.head_norm, d.head_down, d.head_up, true, nullptr, 1));
         const int rows = draft_rows(e);
+        Draft* draft = reinterpret_cast<Draft*>(e.b.arg);
         if (e.sampling_on) {
             // The position is that of the input, as in output_head: the noise is that of the trunk's column with it.
             TRY(head_logits(e, 1, rows));
-            TRY(ck(launch_draft_sample(e.b.logits, rows, pos, e.sampling, e.b.arg, e.stream)));
+            TRY(ck(launch_draft_sample(e.b.logits, rows, pos, e.sampling, draft, e.stream)));
         } else {
             TRY(lm_head(e, 1, rows));
+            k_draft_p<<<1, hyperburn::cuda::kSampleThreads, 0, e.stream>>>(e.b.logits, rows, draft);
+            TRY(ck(cudaGetLastError()));
         }
     }
     return hybrid ? serve(e, hp, 0) : AK_OK;
@@ -2371,7 +2374,7 @@ ak_status load_kernels(const Model& m, const std::set<std::pair<int, int>>& shap
         kernel_of(k_predict),
         // Output
         kernel_of(k_argmax), kernel_of(k_argmax_final), kernel_of(hyperburn::cuda::k_sample_columns),
-        kernel_of(k_draft_sample),
+        kernel_of(k_draft_p), kernel_of(k_draft_sample),
     };
     collect_tc_kernels(kernels);
     for (const auto& [code, K] : shapes) {
@@ -2508,29 +2511,51 @@ ak_status narrow_pass(Q4Engine& e, Call& call, const int32_t* tokens, int T, int
 // §3.10: what the draft layer takes for the token after `token`, which is at position pos. h: that of the position
 // before, b.mtp_h, or b.mtp_next if `token` is itself the draft made last. logits: of draft_rows tokens, may be null.
 // It can run a second time, since h stays as it is until the draft is there.
-ak_status mtp_draft(Q4Engine& e, Call& call, const float* h, int32_t token, int pos, int32_t* out, float* logits) {
+ak_status mtp_draft(Q4Engine& e, Call& call, const float* h, int32_t token, int pos, Draft* out, float* logits) {
     TRY(try_twice(e, call, "the draft at " + std::to_string(pos), [&]() -> ak_status {
         TRY(draft_pass(e, h, token, pos, call.may_wait));
-        return fetch(e, 1, out, logits, draft_rows(e));
+        if (logits) {
+            const size_t bytes = sizeof(float) * draft_rows(e);
+            TRY(ck(cudaMemcpyAsync(logits, e.b.logits, bytes, cudaMemcpyDeviceToHost, e.stream)));
+        }
+        static_assert(sizeof(Draft) == 2 * sizeof(int32_t) && kMaxCols >= 2, "a draft is two words of b.arg");
+        int32_t words[2];
+        TRY(fetch(e, 2, words, nullptr, 0));
+        std::memcpy(out, words, sizeof words);
+        return AK_OK;
     }));
     move_words(e.b.R, e.b.mtp_next, sizeof(float) * kDH, e.stream);
     return ck(cudaGetLastError());
 }
 
+// How many of a chain's first n drafts are worth their columns (keep_above in engine.h): those before the first at
+// which the product of the probabilities is below keep_above.
+int sure_drafts(const Draft* drafts, int n, float keep_above) {
+    if (!(keep_above > 0.f)) return n;
+    float all = 1.f;
+    for (int i = 0; i < n; ++i) {
+        all *= drafts[i].p;
+        if (!(all >= keep_above)) return i;
+    }
+    return n;
+}
+
 // Drafts [from, k) of a chain for what follows `token`, which itself follows the sequence; out has those before them.
-// logits: as many drafts' as fit into a vocabulary's, may be null. made: how many drafts the chain has, also if one
-// fails. The sequence stays as it is then too: what drafts write lies behind it.
-ak_status draft_chain(Q4Engine& e, int32_t token, int from, int k, int32_t* out, float* logits, int* made,
-                      bool park_pool = true) {
+// The chain ends with the first that is not worth its column. logits: as many drafts' as fit into a vocabulary's, may
+// be null. made: how many drafts the chain has, also if one fails. The sequence stays as it is then too: what drafts
+// write lies behind it.
+ak_status draft_chain(Q4Engine& e, int32_t token, int from, int k, float keep_above, Draft* out, float* logits,
+                      int* made, bool park_pool = true) {
     *made = from;
     if (!e.m.cfg.draft_layer) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "qwen4exp: this model has no draft layer");
     e.seq_tokens.resize(static_cast<size_t>(e.p));  // a restore leaves more, which the drafts overwrite
     Call call(e, park_pool);
     settle_h(e);
     const int rows = draft_rows(e);
-    for (int i = from; i < k; ++i) {
+    for (int i = from; i < k && sure_drafts(out, i, keep_above) == i; ++i) {
         float* to = logits && (i + 1) * rows <= e.m.cfg.vocab ? logits + static_cast<size_t>(i) * rows : nullptr;
-        TRY(mtp_draft(e, call, i == 0 ? e.b.mtp_h : e.b.mtp_next, i == 0 ? token : out[i - 1], e.p + i, &out[i], to));
+        const float* h = i == 0 ? e.b.mtp_h : e.b.mtp_next;
+        TRY(mtp_draft(e, call, h, i == 0 ? token : out[i - 1].token, e.p + i, &out[i], to));
         *made = i + 1;
     }
     call.ok = true;
@@ -3085,9 +3110,9 @@ hyperburn_status q_set_tunables(hyperburn_engine* eng, const int32_t* tunables) 
 
 // The drafts of a round that come from the draft layer: draft_chain, and how many there are. A round goes on without
 // those that fail, down to none.
-int make_drafts(Q4Engine& e, int32_t g, int from, int k, int32_t* out, bool park_pool = true) {
+int make_drafts(Q4Engine& e, int32_t g, int from, int k, float keep_above, Draft* out, bool park_pool = true) {
     int made = from;
-    if (draft_chain(e, g, from, k, out, nullptr, &made, park_pool) != AK_OK) {
+    if (draft_chain(e, g, from, k, keep_above, out, nullptr, &made, park_pool) != AK_OK) {
         std::fprintf(stderr, "%s; the round goes on with the %d drafts before that\n", hyperburn_last_error(), made);
     }
     return made;
@@ -3150,24 +3175,28 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
         double first_ms = 0.0;
         double chain_ms = 0.0;
         int k = n_lookup;
+        int made = 0;  // by the draft layer, with one that is dropped
         bool rejected = false;
+        std::array<float, kMaxCols> draft_p{};
         if (n_mtp > 0) {
-            std::array<int32_t, kMaxCols> drafts{};
-            const int one = make_drafts(e, in->g, 0, 1, drafts.data(), false);
+            std::array<Draft, kMaxCols> drafts{};
+            made = make_drafts(e, in->g, 0, 1, in->keep_above, drafts.data(), false);
             first_ms = now_ms() - began;
             // Previous q_commit's mtp_fill ran ahead of draft 0 on e.stream and is already included in first_ms.
             e.fill_recorded = false;
             // Without a first draft there is no gate, and the lookup's drafts stand.
-            rejected = gate && one == 1 && drafts[0] != in->lookup[0];
+            rejected = gate && made == 1 && drafts[0].token != in->lookup[0];
             if (!gate || rejected) {
-                if (one == 1 && n_mtp > 1) {
+                if (n_mtp > 1 && sure_drafts(drafts.data(), made, in->keep_above) == 1) {
                     const double chain_began = now_ms();
-                    k = make_drafts(e, in->g, 1, n_mtp, drafts.data(), false);
+                    made = make_drafts(e, in->g, 1, n_mtp, in->keep_above, drafts.data(), false);
                     chain_ms = now_ms() - chain_began;
-                } else {
-                    k = one;
                 }
-                std::copy_n(drafts.begin(), k, tokens.begin() + 1);
+                k = sure_drafts(drafts.data(), made, in->keep_above);
+                for (int i = 0; i < k; ++i) {
+                    tokens[i + 1] = drafts[i].token;
+                    draft_p[i + 1] = drafts[i].p;
+                }
             }
         }
         const double drafted = now_ms();
@@ -3187,12 +3216,13 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
         out->gate_rejected = rejected ? 1 : 0;
         std::copy_n(target.begin(), k + 1, out->target);
         std::copy_n(tokens.begin(), k + 1, out->draft);
+        std::copy_n(draft_p.begin(), k + 1, out->draft_p);
         out->first_ms = static_cast<float>(first_ms) + fill;
         out->chain_ms = static_cast<float>(chain_ms);
         out->verify_ms = std::max(0.f, static_cast<float>(verified - drafted) - fill);
         e.round = k + 1;
         const float ms[] = {out->first_ms, out->chain_ms, out->verify_ms};
-        const int count[] = {1, n_mtp > 0 && (!gate || rejected) && k > 1 ? k - 1 : 0, 1};
+        const int count[] = {1, std::max(made - 1, 0), 1};
         for (int i = 0; i < kProfileKinds; ++i) {
             e.prof_ms[i] += ms[i];
             e.prof_n[i] += count[i];

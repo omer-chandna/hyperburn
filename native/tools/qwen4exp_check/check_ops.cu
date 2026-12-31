@@ -2460,7 +2460,7 @@ static void check_sampling(std::mt19937& rng) {
     }
 
     // 2. The drafts' sampler against the CPU's: with ties, with equal logits only, and with settings that allow more
-    // tokens than it takes.
+    // tokens than it takes. The probability it gives a draft, and that of the most likely one, against sums in double.
     {
         const int V = 65536;
         const int C = 4;
@@ -2472,14 +2472,30 @@ static void check_sampling(std::mt19937& rng) {
         for (int t = 0; t < V; ++t) logits[2 * V + t] = t % 3 == 0 ? -0.0f : t % 3 == 1 ? 0.0f : -1.0f;
         std::fill(logits.begin() + 3 * V, logits.end(), 1.25f);
         float* d_logits = to_dev(logits);
-        int32_t* d_out = dev_n<int32_t>(1);
+        q4x::Draft* d_out = dev_n<q4x::Draft>(1);
+        const auto probability = [&](const float* row, int32_t token, const hyperburn_sampling& s) {
+            std::vector<int32_t> order(V);
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                return hyperburn::sample::rank_key(row[a], a) > hyperburn::sample::rank_key(row[b], b);
+            });
+            const auto mass = [&](int32_t t) {
+                return std::exp(static_cast<double>(
+                    hyperburn::sample::scaled_logit(row[t], row[order[0]], s.temperature)));
+            };
+            double all = 0.0, kept = 0.0;
+            for (int i = 0; i < s.top_k; ++i) all += mass(order[i]);
+            for (int i = 0; i < s.top_k && kept < static_cast<double>(s.top_p) * all; ++i) kept += mass(order[i]);
+            return mass(token) / kept;
+        };
+        const auto differ = [](float got, double want) { return !(std::abs(got - want) <= 1e-4 * want); };
         const hyperburn_sampling cases[] = {
             {1.0f, 0.95f, 20, 12345ull},     {0.8f, 1.0f, 40, 23456ull}, {0.8f, 0.9f, 0, 34567ull},
             {1.5f, 1.0f, 0, 45678ull},       {1.0f, 0.95f, 2, 56789ull}, {1.0f, 0.95f, q4x::kDraftTopK, 67890ull},
             {1.0f, 0.5f, 1000, 78901ull},    {INFINITY, 1.0f, 30, 89012ull},
             {1e30f, 0.5f, 16, 90123ull},     {1e-40f, 0.9f, 10, 91234ull},
         };
-        long mismatches = 0;
+        long mismatches = 0, wrong_p = 0;
         int n = 0;
         for (const hyperburn_sampling& s : cases) {
             hyperburn_sampling taken = s;
@@ -2489,18 +2505,37 @@ static void check_sampling(std::mt19937& rng) {
                 for (int i = 0; i < kPositions; ++i, ++n) {
                     const int32_t pos = 1000 + 17 * n;
                     CK(q4x::launch_draft_sample(d_logits + row, V, pos, s, d_out, nullptr));
-                    const int32_t gpu = to_host(d_out, 1)[0];
+                    const auto [gpu, p] = to_host(d_out, 1)[0];
                     const int32_t cpu = hyperburn::sample::sample_cpu(logits.data() + row, V, pos, taken);
                     if (gpu != cpu && ++mismatches < 4) {
                         std::printf("  draft sample top_k %d top_p %g col %d pos %d: gpu=%d cpu=%d\n", s.top_k, s.top_p,
                                     c, pos, gpu, cpu);
+                    }
+                    const double want = probability(logits.data() + row, gpu, taken);
+                    if (differ(p, want) && ++wrong_p < 4) {
+                        std::printf("  draft sample top_k %d top_p %g col %d pos %d: p gpu=%g cpu=%g\n", s.top_k,
+                                    s.top_p, c, pos, p, want);
                     }
                 }
             }
         }
         std::printf("%-52s %8d values, bitwise: %ld mismatches\n", "k_draft_sample vs sample_cpu (65536 vocab)", n,
                     mismatches);
-        g_bad += mismatches;
+        for (int c = 0; c < C; ++c, ++n) {
+            const float* row = logits.data() + static_cast<size_t>(c) * V;
+            const int32_t best = static_cast<int32_t>(std::max_element(row, row + V) - row);
+            const q4x::Draft draft{best, -1.f};
+            CK(cudaMemcpy(d_out, &draft, sizeof draft, cudaMemcpyHostToDevice));
+            q4x::k_draft_p<<<1, hyperburn::cuda::kSampleThreads>>>(d_logits + static_cast<size_t>(c) * V, V, d_out);
+            const auto [token, p] = to_host(d_out, 1)[0];
+            const double want = probability(row, best, {1.f, 1.f, V, 0});
+            if (token != best || differ(p, want)) {
+                ++wrong_p;
+                std::printf("  most likely draft col %d: p gpu=%g cpu=%g\n", c, p, want);
+            }
+        }
+        std::printf("%-52s %8d values, within 1e-4: %ld mismatches\n", "a draft's probability vs the CPU", n, wrong_p);
+        g_bad += mismatches + wrong_p;
         CK(cudaFree(d_logits));
         CK(cudaFree(d_out));
     }

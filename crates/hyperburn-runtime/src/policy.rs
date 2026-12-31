@@ -142,6 +142,7 @@ impl Plan {
                 k: 0,
                 k_mtp: self.k,
                 lookup: Vec::new(),
+                keep_above: 0.0,
             },
             RoundKind::Lookup => RoundIn {
                 g,
@@ -149,6 +150,7 @@ impl Plan {
                 k: self.k,
                 k_mtp: 0,
                 lookup: h[self.at..self.at + self.k].to_vec(),
+                keep_above: 0.0,
             },
             RoundKind::LookupGated => RoundIn {
                 g,
@@ -156,6 +158,7 @@ impl Plan {
                 k: self.k,
                 k_mtp: self.k_mtp,
                 lookup: h[self.at..self.at + self.k].to_vec(),
+                keep_above: 0.0,
             },
         }
     }
@@ -331,6 +334,7 @@ mod tests {
             gate_rejected: rejected,
             target: vec![0; k + 1],
             draft: vec![0; k + 1],
+            draft_p: vec![0.0; k + 1],
             first_ms: first,
             chain_ms: chain,
             verify_ms: verify,

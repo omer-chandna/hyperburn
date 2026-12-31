@@ -4,7 +4,8 @@
 //   vocab 64. The next token at position p is (31*t[p-1] + 7*t[p-2] + t[p-3] + p) % 64
 //   (tokens before position 0 count as 0).
 //   Its "MTP head" predicts that token, except when p % 5 == 4, where it predicts one more
-//   (mod 64): partial acceptance, deterministically.
+//   (mod 64): partial acceptance, deterministically. It gives a draft the probability 0.9, and 0.4
+//   where it is wrong.
 //   Fixed timings: first 3 ms (every round kind), chain step 2 ms, verify 20 + k ms.
 //   State is the token history, so a snapshot copies the history up to pos. Like a real engine's, a
 //   slot holds no KV cache: `kv` records the tokens whose KV entries the passes wrote, and restore
@@ -107,6 +108,9 @@ int32_t mtp_token(const std::vector<int32_t> &t) {
     const int32_t v = next_token(t);
     return t.size() % 5 == 4 ? (v + 1) % kVocab : v;
 }
+
+// The probability it gives that token.
+float mtp_p(const std::vector<int32_t> &t) { return t.size() % 5 == 4 ? 0.4f : 0.9f; }
 
 hyperburn_status submit_row(hyperburn_engine *e, int32_t token, unsigned char *dst) {
     return e->queue.submit(0, static_cast<uint64_t>(token) * 97 + 1, kRowBytes, dst, static_cast<uint64_t>(token));
@@ -336,6 +340,8 @@ hyperburn_status toy_round(hyperburn_engine *e, const hyperburn_round_in *in, hy
         int32_t k = 0;
         int32_t gate_rejected = 0;
         std::vector<int32_t> drafts;
+        std::vector<float> draft_p;
+        int32_t made = 0;  // by the MTP head, with one that is dropped
         bool from_lookup = in->kind == HYPERBURN_ROUND_LOOKUP;
         if (in->kind == HYPERBURN_ROUND_LOOKUP_GATED) {
             if (mtp_token(h) == in->lookup[0]) {
@@ -346,11 +352,18 @@ hyperburn_status toy_round(hyperburn_engine *e, const hyperburn_round_in *in, hy
         }
         if (from_lookup) {
             drafts.assign(in->lookup, in->lookup + in->k);
+            draft_p.assign(drafts.size(), 0.0f);
         } else {
             std::vector<int32_t> c = h;
-            for (int32_t i = 0; i < in->k_mtp; ++i) {
+            float sure = 1.0f;
+            while (made < in->k_mtp) {
                 const int32_t d = mtp_token(c);
+                const float p = mtp_p(c);
+                ++made;
+                sure *= p;
+                if (sure < in->keep_above) break;
                 drafts.push_back(d);
+                draft_p.push_back(p);
                 c.push_back(d);
             }
         }
@@ -363,14 +376,18 @@ hyperburn_status toy_round(hyperburn_engine *e, const hyperburn_round_in *in, hy
         std::memset(out->target, 0, sizeof out->target);
         std::memset(out->draft, 0, sizeof out->draft);
         out->draft[0] = in->g;
-        for (int32_t i = 0; i < k; ++i) out->draft[i + 1] = drafts[i];
+        std::memset(out->draft_p, 0, sizeof out->draft_p);
+        for (int32_t i = 0; i < k; ++i) {
+            out->draft[i + 1] = drafts[i];
+            out->draft_p[i + 1] = draft_p[i];
+        }
         // Verify: column i holds draft[i]; target[i] is the chosen token after it.
         for (int32_t i = 0; i <= k; ++i) {
             if (i > 0) h.push_back(out->draft[i]);
             out->target[i] = pick_token(e, h);
         }
         out->first_ms = 3.0f;  // the MTP fill pass runs on every round
-        const int32_t chain = (!from_lookup && in->k_mtp > 1) ? in->k_mtp - 1 : 0;
+        const int32_t chain = made > 1 ? made - 1 : 0;
         out->chain_ms = 2.0f * static_cast<float>(chain);
         out->verify_ms = 20.0f + static_cast<float>(k);
 

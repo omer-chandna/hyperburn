@@ -715,6 +715,27 @@ fn rounds_with_fewer_drafts_go_on() {
     assert!(matches!(err, Err(RuntimeError::Contract(_))), "{err:?}");
 }
 
+/// A draft head that is unsure of every draft makes one a round at most, and the round is a plain step.
+#[test]
+fn rounds_with_every_draft_unsure() {
+    for (i, p) in mixed_prompts().iter().enumerate() {
+        for mut e in [Recorder::new(toy()), Recorder::with_experts()] {
+            e.round = |e, r| {
+                e.round(&RoundIn {
+                    keep_above: 0.95,
+                    ..r.clone()
+                })
+            };
+            let out = run(&mut e, &request(p, 300));
+            assert_eq!(out.tokens, greedy(p, 300), "prompt {i}");
+            check_rounds(&e.calls, 300);
+            let s = out.stats;
+            assert_eq!(s.drafted, s.lookup_drafted, "{s:?}");
+            assert!(s.plain_rounds > 0, "{s:?}");
+        }
+    }
+}
+
 /// What a request has learned about the engine's times is there for the next one, also after the prefixes are forgotten.
 #[test]
 fn the_cache_keeps_what_rounds_cost() {

@@ -592,6 +592,7 @@ fn round_targets_match_forward() {
             k: 0,
             k_mtp: 3,
             lookup: Vec::new(),
+            keep_above: 0.0,
         })
         .expect("round");
     assert_eq!(out.k, 3);
@@ -641,6 +642,7 @@ fn rounds_and_commits_reproduce_greedy() {
                 k: 0,
                 k_mtp: 3,
                 lookup: Vec::new(),
+                keep_above: 0.0,
             },
             // lookup drafts that are right: all accepted
             1 => RoundIn {
@@ -649,6 +651,7 @@ fn rounds_and_commits_reproduce_greedy() {
                 k: 5,
                 k_mtp: 0,
                 lookup: next[..5].to_vec(),
+                keep_above: 0.0,
             },
             // lookup drafts that are wrong from the second on: one accepted
             2 => RoundIn {
@@ -657,6 +660,7 @@ fn rounds_and_commits_reproduce_greedy() {
                 k: 3,
                 k_mtp: 0,
                 lookup: vec![next[0], (next[1] + 1) % vocab, (next[2] + 1) % vocab],
+                keep_above: 0.0,
             },
             3 => RoundIn {
                 g,
@@ -664,6 +668,7 @@ fn rounds_and_commits_reproduce_greedy() {
                 k: 4,
                 k_mtp: 2,
                 lookup: next[..4].to_vec(),
+                keep_above: 0.0,
             },
             // a gate the MTP head cannot pass: a wrong first lookup draft
             _ => RoundIn {
@@ -672,6 +677,7 @@ fn rounds_and_commits_reproduce_greedy() {
                 k: 2,
                 k_mtp: 2,
                 lookup: vec![(next[0] + 1) % vocab, next[1]],
+                keep_above: 0.0,
             },
         };
         let out = e.round(&input).expect("round");
@@ -719,6 +725,7 @@ fn rounds_and_commits_reproduce_greedy() {
                 k: 0,
                 k_mtp: 0,
                 lookup: Vec::new(),
+                keep_above: 0.0,
             };
             let err = e.round(&early).unwrap_err();
             assert_eq!(err.status, Status::Invalid, "{err}");

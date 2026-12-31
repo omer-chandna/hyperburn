@@ -178,6 +178,7 @@ fn check_round(plan: &Plan, out: &RoundOut) -> Result<(), RuntimeError> {
         || (out.k < want && !from_head)
         || out.target.len() != columns
         || out.draft.len() != columns
+        || out.draft_p.len() != columns
     {
         return Err(RuntimeError::Contract(format!(
             "a {:?} round of {want} drafts came back with k = {} and {} / {} columns",
@@ -252,6 +253,7 @@ fn step<E: Engine>(e: &mut E, g: i32, pos: usize) -> Result<RoundOut, RuntimeErr
         gate_rejected: false,
         target,
         draft: vec![g],
+        draft_p: vec![0.0],
         first_ms: 0.0,
         chain_ms: 0.0,
         verify_ms: ms_since(t) as f32,

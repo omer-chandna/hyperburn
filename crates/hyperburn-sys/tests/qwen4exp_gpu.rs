@@ -740,6 +740,7 @@ fn qwen4exp_loads_and_reports_info() {
             k,
             k_mtp,
             lookup,
+            keep_above: 0.0,
         });
         assert_eq!(
             r.unwrap_err().status,
@@ -792,6 +793,7 @@ fn round(e: &mut NativeEngine, g: i32, drafts: &[i32]) -> Result<RoundOut, Engin
         k: drafts.len(),
         k_mtp: 0,
         lookup: drafts.to_vec(),
+        keep_above: 0.0,
     })
 }
 
@@ -804,6 +806,7 @@ fn mtp_round(e: &mut NativeEngine, g: i32, k: usize) -> Result<RoundOut, EngineE
         k: 0,
         k_mtp: k,
         lookup: Vec::new(),
+        keep_above: 0.0,
     })
 }
 
@@ -821,6 +824,7 @@ fn gated_round(
         k: drafts.len(),
         k_mtp,
         lookup: drafts.to_vec(),
+        keep_above: 0.0,
     })
 }
 
@@ -4755,6 +4759,99 @@ fn qwen4exp_sampling_with_drafts_equals_plain_for_a_seed() {
     eng.set_sampling(None).unwrap();
 }
 
+/// A chain of drafts ends where the product of their probabilities falls below `keep_above`, which leaves the drafts
+/// before that and every token as they are, greedy and sampled. Rounds without any draft left are plain steps.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn qwen4exp_unsure_drafts_are_dropped() {
+    const N: usize = 64;
+    const K: usize = 5;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], None);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let prompt = &load_reference()[0].prompt_tokens;
+    let (rank, end) = (prompt.len(), prompt.len() + N);
+    for sampling in [None, Some(file_sampling(1))] {
+        eng.set_sampling(sampling).expect("set_sampling");
+        let next = greedy(&mut eng, prompt, N + K + 1);
+        let seq = [&prompt[..], &next].concat();
+        let ask = |g: i32, keep_above: f32| RoundIn {
+            g,
+            kind: RoundKind::Mtp,
+            k: 0,
+            k_mtp: K,
+            lookup: Vec::new(),
+            keep_above,
+        };
+        // The whole chain at every position.
+        eng.prefill(prompt, 0, &[], false).expect("prefill");
+        let chains: Vec<RoundOut> = (rank..end)
+            .map(|p| {
+                let out = eng.round(&ask(seq[p], 0.0)).expect("round");
+                eng.commit(1).expect("commit");
+                assert_eq!((out.k, out.draft_p.len()), (K, K + 1));
+                assert!(out.draft_p[1..].iter().all(|p| *p > 0.0 && *p <= 1.0));
+                out
+            })
+            .collect();
+        for keep_above in [0.0, 0.3, 0.9, 1.0, 1.5] {
+            let kept = |p: usize| {
+                let mut all = 1.0;
+                chains[p - rank].draft_p[1..]
+                    .iter()
+                    .take_while(|p| {
+                        all *= **p;
+                        all >= keep_above
+                    })
+                    .count()
+            };
+            eng.prefill(prompt, 0, &[], false).expect("prefill");
+            let (mut p, mut widths) = (rank, [0; K + 1]);
+            while p < end {
+                let out = eng.round(&ask(seq[p], keep_above)).expect("round");
+                let at = format!("{sampling:?}, {keep_above} at {p}");
+                assert_eq!(out.k, kept(p), "{at}");
+                let whole = &chains[p - rank];
+                assert_eq!(out.draft, whole.draft[..=out.k], "{at}");
+                assert_eq!(out.draft_p, whole.draft_p[..=out.k], "{at}");
+                let n = right_columns(&out);
+                assert_eq!(out.target[..n], seq[p + 1..=p + n], "{at}");
+                eng.commit(n).expect("commit");
+                widths[out.k] += 1;
+                p += n;
+            }
+            println!("{sampling:?}, {keep_above}: rounds by drafts {widths:?}");
+            let rounds: usize = widths.iter().sum();
+            assert!(keep_above > 0.0 || widths[K] == rounds);
+            // Of a draft that is certain, 1 is not above its probability.
+            assert!(keep_above < 1.0 || widths[0] > 0);
+            assert!(keep_above <= 1.0 || widths[0] == rounds);
+        }
+        // The gate asks however unsure the draft layer is. The lookup's drafts have no probability.
+        let theirs = chains[0].draft[1];
+        for (token, rejected) in [(theirs, false), (theirs ^ 1, true)] {
+            eng.prefill(prompt, 0, &[], false).expect("prefill");
+            let out = eng
+                .round(&RoundIn {
+                    kind: RoundKind::LookupGated,
+                    k: 1,
+                    lookup: vec![token],
+                    ..ask(seq[rank], 1.5)
+                })
+                .expect("round");
+            assert_eq!(
+                (out.gate_rejected, out.k),
+                (rejected, 1 - usize::from(rejected))
+            );
+            assert!(out.draft_p.iter().all(|p| *p == 0.0));
+            assert_eq!(out.target[0], seq[rank + 1]);
+            eng.commit(1).expect("commit");
+        }
+    }
+}
+
 /// With sampling, the draft layer draws with the noise of the token that its draft stands for. So its first draft is
 /// the token that the trunk draws more often than its most likely token is, on the same text. With the noise of any
 /// other position it would be so less often.
@@ -4871,6 +4968,7 @@ fn qwen4exp_kv_modes_are_chunk_round_and_restore_invariant() {
                         k: 0,
                         k_mtp: rem.min(3),
                         lookup: Vec::new(),
+                        keep_above: 0.0,
                     })
                     .unwrap();
                 let mut n = 1;
@@ -4975,6 +5073,7 @@ fn qwen4exp_kv_modes_are_chunk_round_and_restore_invariant() {
                     k: 0,
                     k_mtp: rem.min(3),
                     lookup: Vec::new(),
+                    keep_above: 0.0,
                 })
                 .unwrap();
             let mut n = 1;
@@ -5087,6 +5186,7 @@ fn qwen4exp_kv_tiered_equals_untiered_bitwise_at_8k_and_30k() {
                     k: 0,
                     k_mtp: rem.min(3),
                     lookup: Vec::new(),
+                    keep_above: 0.0,
                 })
                 .expect("round");
             let mut n = 1;
@@ -5265,6 +5365,7 @@ fn qwen4exp_kv_tiered_32k_vs_256k_speed() {
                     k: 0,
                     k_mtp: (64 - got).min(3),
                     lookup: Vec::new(),
+                    keep_above: 0.0,
                 })
                 .expect("round");
             let mut n = 1;

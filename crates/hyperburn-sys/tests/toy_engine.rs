@@ -38,6 +38,7 @@ fn mtp_round(g: i32, k: usize) -> RoundIn {
         k: 0,
         k_mtp: k,
         lookup: Vec::new(),
+        keep_above: 0.0,
     }
 }
 
@@ -243,6 +244,7 @@ fn gated(g: i32, k: usize, k_mtp: usize, lookup: Vec<i32>) -> RoundIn {
         k,
         k_mtp,
         lookup,
+        keep_above: 0.0,
     }
 }
 
@@ -292,6 +294,7 @@ fn lookup_round_reports_first_ms() {
             k: 2,
             k_mtp: 0,
             lookup: vec![1, 2],
+            keep_above: 0.0,
         })
         .unwrap();
     assert_eq!(out.k, 2);
@@ -325,6 +328,50 @@ fn partial_acceptance_then_commit_continues() {
     cols.push(g2);
     let fwd = other.forward(&cols, p.len()).unwrap();
     assert_eq!(fwd[accepted + 1], next.target[0]);
+}
+
+/// The head's drafts end where the product of their probabilities falls below `keep_above`: 0.9 for each, and 0.4 for
+/// the fourth. What was made and dropped has taken its time.
+#[test]
+fn unsure_drafts_are_dropped() {
+    let p = prompt();
+    let round = |r: &dyn Fn(i32) -> RoundIn| {
+        let mut e = toy();
+        let g = e.prefill(&p, 0, &[], false).unwrap().first;
+        let out = e.round(&r(g)).unwrap();
+        assert_eq!(e.commit(out.k + 2).unwrap_err().status, Status::Invalid);
+        e.commit(out.k + 1).unwrap();
+        out
+    };
+    let all = round(&|g| mtp_round(g, 5));
+    assert_eq!(all.draft_p, [0.0, 0.9, 0.9, 0.9, 0.4, 0.9]);
+    for (keep_above, k, steps) in [
+        (0.2, 5, 4),
+        (0.27, 4, 4),
+        (0.5, 3, 3),
+        (0.75, 2, 2),
+        (0.85, 1, 1),
+        (0.95, 0, 0),
+    ] {
+        let of = |r: RoundIn| RoundIn { keep_above, ..r };
+        let out = round(&|g| of(mtp_round(g, 5)));
+        assert_eq!(out.k, k, "{keep_above}");
+        assert_eq!(out.draft, all.draft[..=k]);
+        assert_eq!(out.draft_p, all.draft_p[..=k]);
+        assert_eq!(out.target[0], all.target[0]);
+        assert_eq!(out.chain_ms, 2.0 * steps as f32, "{keep_above}");
+
+        // The gate asks the head however unsure it is, and the lookup's drafts are all used.
+        let lookup = vec![all.draft[1], 40];
+        let out = round(&|g| of(gated(g, 2, 5, lookup.clone())));
+        assert!(!out.gate_rejected);
+        assert_eq!(out.draft[1..], lookup);
+        assert_eq!(out.draft_p, [0.0; 3]);
+        let other = vec![all.draft[1] ^ 1, 40];
+        let out = round(&|g| of(gated(g, 2, 5, other.clone())));
+        assert!(out.gate_rejected);
+        assert_eq!(out.draft, all.draft[..=k]);
+    }
 }
 
 #[test]

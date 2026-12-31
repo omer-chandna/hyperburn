@@ -16,6 +16,9 @@
 // With sampling, a draft is drawn as the trunk draws the token it stands for: with the same settings and the noise of
 // the same position and token ids (k_draft_sample). The two agree more often then than with the most likely draft.
 //
+// Each draft comes with its probability, which tells the caller which drafts are not worth a column (keep_above in
+// engine.h): of all the rows drafts are taken from (k_draft_p), or of the tokens it was drawn from.
+//
 // The state this needs besides the caches is h at the last position that counts (settle_h in qwen4exp_state.cuh).
 
 #include <algorithm>
@@ -69,17 +72,37 @@ __global__ void __launch_bounds__(256) k_mtp_in(const uint8_t* rows, size_t row_
     }
 }
 
+// A draft on the GPU. The host takes both with one copy.
+struct Draft {
+    int32_t token;
+    float p;
+};
+
+// The probability of draft->token by the logits of `vocab` tokens. grid 1, kSampleThreads threads.
+__global__ void __launch_bounds__(hyperburn::cuda::kSampleThreads) k_draft_p(const float* logits, int32_t vocab,
+                                                                           Draft* draft) {
+    using hyperburn::cuda::kSampleThreads;
+    using hyperburn::cuda::kSampleWarps;
+    __shared__ float sm[kSampleWarps];
+    const float best = logits[draft->token];
+    float mass = 0.f;
+    for (int t = threadIdx.x; t < vocab; t += kSampleThreads) mass += expf(logits[t] - best);
+    mass = block_sum<kSampleWarps>(mass, sm);
+    if (threadIdx.x == 0) draft->p = mass >= 1.f ? 1.f / mass : 0.f;  // not if it is NaN
+}
+
 // The most tokens that a draft is drawn from. Drafts take the best this many if the settings allow more: a token
 // further down is hardly ever drawn, and a wrong draft costs time only.
 constexpr int kDraftTopK = 256;
 
 // What follows the token at position pos, drawn from the logits of the first `vocab` tokens as k_sample_columns does
 // for one column, with 0 < top_k <= kDraftTopK < vocab. That kernel reads all logits again at each of its steps
-// (0.19 ms for 65,536 tokens and top_k 20); this one goes on with the top_k best, one per thread (0.03 ms).
+// (0.19 ms for 65,536 tokens and top_k 20); this one goes on with the top_k best, one per thread (0.03 ms). The
+// probability is that among the tokens left by top_k and top_p.
 // grid 1, kSampleThreads threads.
 __global__ void __launch_bounds__(hyperburn::cuda::kSampleThreads)
 k_draft_sample(const float* logits, int32_t vocab, int32_t pos, float temperature, float top_p, int32_t top_k,
-               uint64_t seed, int32_t* out) {
+               uint64_t seed, Draft* out) {
     using namespace hyperburn::sample;
     using hyperburn::cuda::kSampleThreads;
     __shared__ int s_count[256];
@@ -133,7 +156,7 @@ k_draft_sample(const float* logits, int32_t vocab, int32_t pos, float temperatur
     int best_token = 0;
     hyperburn::cuda::block_max_pair(logit, token, s_val, s_idx, &best, &best_token);
     if (!isfinite(best)) {
-        if (tid == 0) *out = best_token < vocab ? best_token : 0;
+        if (tid == 0) *out = {best_token < vocab ? best_token : 0, 0.f};
         return;
     }
 
@@ -156,11 +179,17 @@ k_draft_sample(const float* logits, int32_t vocab, int32_t pos, float temperatur
     float drawn = 0.f;
     int drawn_token = 0;
     hyperburn::cuda::block_max_pair(score, token, s_val, s_idx, &drawn, &drawn_token);
-    if (tid == 0) *out = drawn_token;
+    if (mine && !stays) s_mass[tid] = 0.0;
+    __syncthreads();
+    if (mine && token == drawn_token) {
+        double all = 0.0;
+        for (int i = 0; i < top_k; ++i) all += s_mass[i];
+        *out = {token, static_cast<float>(s_mass[tid] / all)};
+    }
 }
 
 cudaError_t launch_draft_sample(const float* logits, int32_t vocab, int32_t pos, const hyperburn_sampling& s,
-                                int32_t* out, cudaStream_t stream) {
+                                Draft* out, cudaStream_t stream) {
     const int32_t top_k = s.top_k > 0 ? std::min<int32_t>(s.top_k, kDraftTopK) : kDraftTopK;
     k_draft_sample<<<1, hyperburn::cuda::kSampleThreads, 0, stream>>>(logits, vocab, pos, s.temperature, s.top_p, top_k,
                                                                      s.seed, out);

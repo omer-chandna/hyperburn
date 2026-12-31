@@ -71,6 +71,7 @@ struct RawRoundIn {
     k: i32,
     k_mtp: i32,
     lookup: *const i32,
+    keep_above: f32,
 }
 
 #[repr(C)]
@@ -79,6 +80,7 @@ struct RawRoundOut {
     gate_rejected: i32,
     target: [i32; MAX_ROUND_COLS],
     draft: [i32; MAX_ROUND_COLS],
+    draft_p: [f32; MAX_ROUND_COLS],
     first_ms: f32,
     chain_ms: f32,
     verify_ms: f32,
@@ -320,7 +322,7 @@ impl RoundKind {
 }
 
 /// One speculative round (`hyperburn_round_in`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RoundIn {
     /// The last chosen token, not yet fed to the engine.
     pub g: i32,
@@ -330,9 +332,12 @@ pub struct RoundIn {
     /// MTP drafts to make.
     pub k_mtp: usize,
     pub lookup: Vec<i32>,
+    /// The MTP head stops, and its last draft is dropped, once the product of its drafts'
+    /// probabilities is below this. 0: never.
+    pub keep_above: f32,
 }
 
-/// Outcome of a round (`hyperburn_round_out`); `target` and `draft` hold `k + 1` entries.
+/// Outcome of a round (`hyperburn_round_out`); `target`, `draft` and `draft_p` hold `k + 1` entries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoundOut {
     pub k: usize,
@@ -341,6 +346,8 @@ pub struct RoundOut {
     pub target: Vec<i32>,
     /// `draft[i]`: token fed at column `i` (`draft[0]` is `g`).
     pub draft: Vec<i32>,
+    /// `draft_p[i]`: the probability the MTP head gave `draft[i]`, 0 for `g` and lookup drafts.
+    pub draft_p: Vec<f32>,
     pub first_ms: f32,
     pub chain_ms: f32,
     pub verify_ms: f32,
@@ -1156,12 +1163,14 @@ impl Engine for NativeEngine {
             k,
             k_mtp,
             lookup: slice_ptr(&r.lookup),
+            keep_above: r.keep_above,
         };
         let mut out = RawRoundOut {
             k: 0,
             gate_rejected: 0,
             target: [0; MAX_ROUND_COLS],
             draft: [0; MAX_ROUND_COLS],
+            draft_p: [0.0; MAX_ROUND_COLS],
             first_ms: 0.0,
             chain_ms: 0.0,
             verify_ms: 0.0,
@@ -1180,6 +1189,7 @@ impl Engine for NativeEngine {
             gate_rejected: out.gate_rejected != 0,
             target: out.target[..=k].to_vec(),
             draft: out.draft[..=k].to_vec(),
+            draft_p: out.draft_p[..=k].to_vec(),
             first_ms: out.first_ms,
             chain_ms: out.chain_ms,
             verify_ms: out.verify_ms,

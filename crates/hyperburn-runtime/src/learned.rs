@@ -635,6 +635,7 @@ mod tests {
                     gate_rejected: gated && !from_lookup,
                     target: vec![0; k + 1],
                     draft: vec![0; k + 1],
+                    draft_p: vec![0.0; k + 1],
                     first_ms: if head { FIRST_MS } else { FILL_MS },
                     chain_ms: if from_lookup {
                         0.0
@@ -832,6 +833,7 @@ mod tests {
                 gate_rejected: false,
                 target: vec![0; slow],
                 draft: vec![0; slow],
+                draft_p: vec![0.0; slow],
                 first_ms: FIRST_MS,
                 chain_ms: 0.0,
                 verify_ms: 10.0 * dear(slow),
@@ -947,6 +949,7 @@ mod tests {
             gate_rejected: false,
             target: vec![0; k + 1],
             draft: vec![0; k + 1],
+            draft_p: vec![0.0; k + 1],
             first_ms,
             chain_ms,
             verify_ms,

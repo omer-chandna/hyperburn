@@ -266,7 +266,8 @@ int main(int argc, char** argv) {
             const std::vector<float> R = from_gpu(e.b.R, static_cast<size_t>(columns) * kDH);
             h.insert(h.end(), R.begin(), R.end());
         };
-        std::array<int32_t, kMaxCols> next{}, drafts{};
+        std::array<int32_t, kMaxCols> next{};
+        std::array<Draft, kMaxCols> drafts{};
         need(desc.prefill(eng, text.data(), 1, 0, nullptr, 0, next.data(), nullptr) == HYPERBURN_OK, "prefill");
         keep_h(1);
         need(desc.forward(eng, text.data() + 1, kFirst - 1, 1, next.data()) == HYPERBURN_OK, "forward");
@@ -274,15 +275,15 @@ int main(int argc, char** argv) {
         need(desc.forward(eng, text.data() + kFirst, n - kFirst, kFirst, next.data()) == HYPERBURN_OK, "forward");
         keep_h(n - kFirst);
         // Chains of one, two and three drafts, for what each draft leaves behind.
-        struct Draft {
+        struct Left {
             std::vector<float> logits, h_next;
         };
-        std::array<Draft, kDrafts> made;
+        std::array<Left, kDrafts> made;
         const int32_t first = next[n - kFirst - 1];
         for (int i = 0; i < kDrafts; ++i) {
             std::vector<float> logits(e.m.cfg.vocab);
             int count = 0;
-            need(draft_chain(e, first, 0, i + 1, drafts.data(), logits.data(), &count) == AK_OK, "draft_chain");
+            need(draft_chain(e, first, 0, i + 1, 0.f, drafts.data(), logits.data(), &count) == AK_OK, "draft_chain");
             const auto of_last = logits.begin() + static_cast<std::ptrdiff_t>(i) * rows;
             made[i] = {{of_last, of_last + rows}, from_gpu(e.b.mtp_next, kDH)};
         }
@@ -336,7 +337,8 @@ int main(int argc, char** argv) {
                 w.flipped.clear();
                 w.flip1 = f1;
                 w.flip2 = f2;
-                step(i == 0 ? first : drafts[i - 1], i == 0 ? &h[(pos - 1) * kDH] : made[i - 1].h_next.data(), true);
+                step(i == 0 ? first : drafts[i - 1].token, i == 0 ? &h[(pos - 1) * kDH] : made[i - 1].h_next.data(),
+                     true);
                 return error_of(made[i].h_next.data(), after.data(), kDH) <= kDraftTolerance &&
                        error_of(made[i].logits.data(), want.data(), rows) <= kDraftTolerance;
             };
@@ -364,8 +366,8 @@ int main(int argc, char** argv) {
                         kDraftTolerance);
             }
             const int32_t token = static_cast<int32_t>(std::max_element(want.begin(), want.end()) - want.begin());
-            std::printf("%stoken %d, by the reference %d\n", name.c_str(), drafts[i], token);
-            if (drafts[i] != token) ++g_bad;
+            std::printf("%stoken %d, by the reference %d\n", name.c_str(), drafts[i].token, token);
+            if (drafts[i].token != token) ++g_bad;
         }
         const bool right = same[true] && !same[false];
         std::printf("output mixer: %s\n", right ? "fused" : "not the fused kind  FAILED");
