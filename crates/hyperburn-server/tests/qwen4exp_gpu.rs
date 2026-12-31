@@ -523,7 +523,7 @@ async fn replies_come_back_as_the_same_tokens() {
         assert!(!reply["content"].as_str().unwrap().is_empty());
     }
 
-    // Arguments of three kinds: text, text of several lines, and JSON.
+    // Arguments of four kinds: text, text of several lines, a number, and JSON.
     let function = |name: &str, properties: Value| {
         json!({"type": "function", "function": {"name": name, "description": name,
             "parameters": {"type": "object", "properties": properties}}})
@@ -534,7 +534,10 @@ async fn replies_come_back_as_the_same_tokens() {
             json!({"items": {"type": "array", "items": {"type": "object", "properties": {
                 "text": {"type": "string"}, "done": {"type": "boolean"}}}}})
         ),
-        function("read", json!({"path": {"type": "string"}})),
+        function(
+            "read",
+            json!({"path": {"type": "string"}, "limit": {"type": "number"}})
+        ),
         function(
             "write",
             json!({"path": {"type": "string"}, "text": {"type": "string"}})
@@ -543,7 +546,7 @@ async fn replies_come_back_as_the_same_tokens() {
     let main = "def total(xs):\n    s = 0\n    for x in xs:\n        s = x\n    return s\n";
     let mut work = vec![
         json!({"role": "system", "content": "You are a coding agent. Call one tool at a time: todo with a list of two \
-            open tasks, then read, then write with the whole new file."}),
+            open tasks, then read with a limit of 200, then write with the whole new file."}),
         json!({"role": "user", "content": "main.py adds numbers but returns the wrong total. Fix it."}),
     ];
     let mut added = None;
@@ -552,6 +555,10 @@ async fn replies_come_back_as_the_same_tokens() {
         let calls = reply["tool_calls"].as_array().expect("a tool call");
         assert_eq!(calls.len(), 1, "step {step}: {reply:#}");
         assert_eq!(calls[0]["function"]["name"], name, "step {step}: {reply:#}");
+        if name == "read" {
+            let args = calls[0]["function"]["arguments"].as_str().unwrap();
+            assert!(args.contains(r#""limit":200"#), "{args}");
+        }
         let result = if name == "read" { main } else { "ok" };
         work.push(json!({"role": "tool", "tool_call_id": calls[0]["id"], "content": result}));
         added = Some(format!("<|im_end|>\n<|im_start|>tool\n{result}\n{NEXT}"));
