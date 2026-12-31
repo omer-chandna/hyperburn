@@ -12,6 +12,9 @@
 //!   counts for at most half more than usual. What was not measured for long goes back to what the other widths
 //!   suggest.
 //! - **Acceptance** belongs to the text and starts anew with each request, from the same values as for `qwen35`.
+//!   Every round also shows how many drafts of a lookup would have been right, if there was one, used or not. Without
+//!   that, a lookup that began badly would never be used again in a text whose drafts of the draft head do well,
+//!   although it may do better: copying takes no time.
 //! - **Doubt** ([`Trust`]). The draft head says how sure it is of each draft. A column pays if its draft counts, which
 //!   means that it and all before it are right, with a greater probability than the tokens per ms of the plan times the
 //!   ms of a column. The engine drops the drafts below that ([`Plan::keep_above`]), so a plan's drafts are the most
@@ -275,6 +278,8 @@ pub(crate) struct Learned {
     /// Likewise, that it was kept, if the one before it was. So a column was made for it.
     kept: [Evidence; K_MAX_COLS],
     la: [Evidence; LA_BUCKETS],
+    /// The lookup of the round planned last: its bucket and its drafts.
+    found: Option<(usize, Vec<i32>)>,
     /// Milliseconds that trying again may still cost.
     budget: f32,
     /// Milliseconds that drafts have saved against plain steps, with what they may still cost. `None` before the first
@@ -306,6 +311,7 @@ impl Learned {
             acc: [Evidence::default(); K_MAX_COLS],
             kept: [Evidence::default(); K_MAX_COLS],
             la: [Evidence::default(); LA_BUCKETS],
+            found: None,
             budget: 0.0,
             lead: None,
         }
@@ -445,14 +451,15 @@ impl Learned {
             bucket: 0,
             keep_above: 0.0,
         };
+        let found = lookup(h, NGRAM_MIN, NGRAM_MAX)
+            .map(|(at, n_match)| (at, la_bucket(n_match), h.len() - at));
+        self.found = found.map(|(at, bucket, n)| (bucket, h[at..at + n.min(max_k)].to_vec()));
         let Some(e) = self.costs.estimate() else {
             return plain;
         };
         if self.lead.is_some_and(|l| l < 0.0) {
             return plain;
         }
-        let found = lookup(h, NGRAM_MIN, NGRAM_MAX)
-            .map(|(at, n_match)| (at, la_bucket(n_match), h.len() - at));
         let best = self.best(&e, found, max_k, Reading::Given);
         // Saved up for a try or two, not for a row of them.
         let limit = 2.0 * e.verify[1];
@@ -536,6 +543,7 @@ impl Learned {
         }
 
         let got = n - 1;
+        let found = self.found.take();
         let of_drafts = self.acc.iter_mut().chain(&mut self.kept);
         for e in of_drafts.chain(&mut self.la) {
             e.idle = e.idle.saturating_add(1);
@@ -554,6 +562,15 @@ impl Learned {
             }
             for (i, e) in self.kept[1..=(out.k + 1).min(asked)].iter_mut().enumerate() {
                 e.add(i < out.k);
+            }
+            // What a lookup would have given, also one that the gate rejected: it may be used without a gate next time.
+            if let Some((bucket, drafts)) = found {
+                for (draft, token) in drafts.iter().zip(&out.target[..n]) {
+                    self.la[bucket].add(draft == token);
+                    if draft != token {
+                        break;
+                    }
+                }
             }
             if asked > 0 {
                 self.costs.trust[usize::from(self.sampled)].add(&out.draft_p[1..], got);
@@ -715,13 +732,19 @@ mod tests {
                 let mut from_lookup = plan.kind != RoundKind::Mtp;
                 let mut k = plan.k;
                 let mut got = 0;
+                // How many of a lookup's drafts are right. The draft head agrees with it where it is right, and
+                // mostly not where it is wrong.
+                let mut found = 0;
+                while let Some(q) = self.lookup
+                    && found < MAX_K
+                    && self.random() < q
+                {
+                    found += 1;
+                }
+                let agrees = self.lookup.is_some() && (found > 0 || self.random() < 0.2);
                 if from_lookup {
-                    let q = self.lookup.expect("no lookup finds anything");
-                    while got < k && self.random() < q {
-                        got += 1;
-                    }
-                    // The draft head agrees where the lookup is right, and mostly not where it is wrong.
-                    if gated && got == 0 && self.random() < 0.8 {
+                    got = found.min(k);
+                    if gated && !agrees {
                         from_lookup = false;
                         k = plan.k_mtp;
                     }
@@ -740,11 +763,20 @@ mod tests {
                 }
                 assert!(k <= MAX_K && (self.has_mtp || from_lookup || k == 0));
                 let head = gated || made > 0;
+                // The next token of the text is what a lookup finds, or another one where it is wrong.
+                let next = |i: usize| ((self.tokens + 1 + i) % 50) as i32;
+                let target: Vec<i32> = (0..=k)
+                    .map(|i| if i < found { next(i) } else { -1 })
+                    .collect();
+                let mut draft = vec![-2; k + 1];
+                if k > 0 && agrees {
+                    draft[1] = next(0);
+                }
                 let out = RoundOut {
                     k,
                     gate_rejected: gated && !from_lookup,
-                    target: vec![0; k + 1],
-                    draft: vec![0; k + 1],
+                    target,
+                    draft,
                     draft_p,
                     first_ms: if head { FIRST_MS } else { FILL_MS },
                     chain_ms: STEP_MS * made.saturating_sub(1) as f32,
@@ -794,14 +826,19 @@ mod tests {
             ] {
                 for lookup in [None, Some(0.0), Some(0.2)] {
                     let (mut spent, mut plain, mut late) = (0.0, 0.0, 0.0);
-                    for seed in 1..=8 {
+                    // With the most noise, eight short requests may be 2 % off their mean.
+                    let requests = if noise > 0.5 { 32 } else { 8 };
+                    for seed in 1..=requests {
                         let mut s = Sim::new(seed, right);
                         (s.noise, s.stalls, s.lookup) = (noise, stalls, lookup);
-                        plain += s.plain();
+                        plain = s.plain();
                         let mut p = s.policy();
-                        spent += s.run(&mut p, 1024);
+                        spent += s.run(&mut p, 1024) / requests as f64;
+                        if seed > 8 {
+                            continue;
+                        }
                         s.usual_k();
-                        late += s.run(&mut p, 4096);
+                        late += s.run(&mut p, 4096) / 8.0;
                         assert_eq!(s.usual_k(), 0, "{noise} {stalls} {lookup:?}");
                     }
                     let what = format!(
@@ -1045,6 +1082,25 @@ mod tests {
                 assert!(s.lookups * 20 < rounds || used, "{has_mtp} {share}");
                 assert!(ms < s.plain() * if used { 0.7 } else { 1.03 });
             }
+        }
+    }
+
+    /// A lookup that began badly is used again once the text shows that it would be right, also while the head's drafts
+    /// do well: every round shows it, whatever its drafts were.
+    #[test]
+    fn a_lookup_that_began_badly_is_used_again() {
+        for seed in 1..=8 {
+            let mut s = Sim::new(seed, |_| 0.95);
+            s.lookup = Some(0.3);
+            let mut p = s.policy();
+            s.run(&mut p, 100);
+            s.lookup = Some(0.99);
+            s.run(&mut p, 200);
+            (s.lookups, s.widths) = (0, [0; K_MAX_COLS + 1]);
+            s.run(&mut p, 1000);
+            let rounds: usize = s.widths.iter().sum();
+            println!("seed {seed}: {} lookups in {rounds} rounds", s.lookups);
+            assert!(s.lookups * 2 > rounds, "seed {seed}");
         }
     }
 
