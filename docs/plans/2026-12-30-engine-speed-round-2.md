@@ -1,7 +1,8 @@
 # Engine speed, round 2 — Plan
 
-> **Status:** approved on 2026-12-30 and being built. A1 to A4 are in `main`. Each task gets its detailed steps in a plan of
-> its phase and is built with one implementer and one independent reviewer.
+> **Status:** approved on 2026-12-30 and being built. Phase A is done: A1 to A5 are built, A6 is rejected, of A7 only the
+> longer matches are built. Results, rejected ideas included: `docs/perf/2026-12-30-engine-speed-round-2.md`. Each task gets
+> its detailed steps in a plan of its phase and is built with one implementer and one independent reviewer.
 
 **Goal:** make Qwen4 35B-A3B faster in real use and close the open v1.0 speed goals, without changing a token of the
 output. Then clean up.
