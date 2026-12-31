@@ -318,6 +318,9 @@ ak_status finish_promotions(Q4Engine& e, bool wait) {
 // so however long this takes, no wait is given up. An expert that loses its slot needs no copy back, since the files
 // have it, and often RAM.
 
+// The limit that leaves the KV cache at least n positions.
+int kv_limit_for(const Q4Engine& e, int n) { return std::min(e.max_seq, (n + kKvStep - 1) / kKvStep * kKvStep); }
+
 // Makes positions [0, n) of the KV cache writable, whatever lies there. The only way to do so: every pass and draft
 // asks first, for all of its columns, also those that will be rejected. A kernel launched earlier may still read an
 // expert there. It is on the compute stream, before those that will write. Copies are on another one, so they have to
@@ -325,7 +328,7 @@ ak_status finish_promotions(Q4Engine& e, bool wait) {
 ak_status reserve_kv(Q4Engine& e, int n) {
     ExpertManager& ex = e.ex;
     if (n <= ex.kv_limit) return AK_OK;
-    const int limit = std::min(e.max_seq, (n + kKvStep - 1) / kKvStep * kKvStep);
+    const int limit = kv_limit_for(e, n);
     const auto reached = [&](int sl) { return ex.slot_from[sl] < limit && ex.slot_usable(sl); };
     for (int sl = 0; sl < ex.n_slots; ++sl) {
         if (!reached(sl)) continue;
@@ -339,10 +342,11 @@ ak_status reserve_kv(Q4Engine& e, int n) {
 }
 
 // Leaves the KV cache the first n positions, if it has more: the sequence does not go further, and what was behind it
-// is given up. Experts may be copied there next, on a stream of their own, so nothing may still use the old entries.
+// is given up. Experts may be copied there next, on a stream of their own. The fill of the draft layer that q_commit
+// has queued may still write there, so the compute stream has to run empty first.
 ak_status release_kv(Q4Engine& e, int n) {
     ExpertManager& ex = e.ex;
-    const int limit = std::min(e.max_seq, (n + kKvStep - 1) / kKvStep * kKvStep);
+    const int limit = kv_limit_for(e, n);
     if (limit >= ex.kv_limit) return AK_OK;
     if (e.seq_tokens.size() > static_cast<size_t>(limit)) e.seq_tokens.resize(static_cast<size_t>(limit));
     TRY(ck(cudaStreamSynchronize(e.stream)));
