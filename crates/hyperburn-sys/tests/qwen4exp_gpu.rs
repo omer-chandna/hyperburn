@@ -5235,34 +5235,6 @@ fn kv_memory_lent_to_experts_changes_no_bit() {
     }
 }
 
-/// With a long context most slots lie in the KV cache, and the engine's own pool is too small to have slots of both
-/// sizes for its own sake. They are cut to size all the same: as many experts of every layer as only that gives room
-/// for are found in VRAM. Slots of one size would be used up before the last layers.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
-fn slots_of_a_long_context_have_the_sizes_of_the_experts() {
-    let _g = gpu();
-    let desc = qwen4exp();
-    const LONG: usize = 262_144;
-    const EACH: usize = 47;
-    // Nothing is copied, so what is found in VRAM has been there from the start.
-    let set = [("promote_max", 0)];
-    let planned = planned_placement(&desc, LONG, &set, None);
-    let mut pl = with_vram_experts(&planned, TRUNK, EACH);
-    pl.vram_expert_bytes = planned.vram_expert_bytes;
-    let mut eng = create_with_placement(&desc, LONG, &set, &pl);
-    for tokens in all_prompts()[TAIL_FROM..TAIL_FROM + 64].chunks(16) {
-        eng.prefill(tokens, 0, &[], false).expect("prefill");
-    }
-    let hits = eng.expert_stats().expect("stats").layer_hits;
-    let without: Vec<usize> = (0..TRUNK).filter(|&l| hits[l][0] == 0).collect();
-    assert!(
-        without.is_empty(),
-        "no expert in VRAM of layers {without:?}"
-    );
-}
-
 /// A snapshot is restored as long as the KV cache holds its prefix, and refused once a shorter text has let experts
 /// into that memory. What is read again there then equals a fresh prefill.
 #[cfg(feature = "cuda")]

@@ -606,9 +606,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
         ex.size_classes.clear();
         // Partition VRAM into per-layer-size classes when mixed quant sizes exist and every class gets at least
         // kNUsed slots, merging classes within 5% of each other (e.g. IQ4_XS 1.750 MiB + Q4_K 1.812 MiB on UD-Q4_K_M)
-        // to avoid over-fragmenting wide-pass loan pools while eliminating ~14% padding waste. The KV cache's memory
-        // counts for the question whether every class gets enough: lend_kv_memory cuts it by the same classes, and with
-        // a long context it holds most of the slots.
+        // to avoid over-fragmenting wide-pass loan pools while eliminating ~14% padding waste.
         std::vector<std::pair<uint64_t, uint64_t>> classes;  // (aligned cap, trunk layer count)
         for (int l = 0; l < m.cfg.n_layers; ++l) {
             const uint64_t cap = align256(layer_expert_bytes(m.layers[l]));
@@ -634,9 +632,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
         uint64_t one_per_layer = 0;
         for (const auto& [cap, cnt] : classes) one_per_layer += cap * cnt;
         const uint64_t per_layer = one_per_layer > 0 ? budget / one_per_layer : 0;
-        uint64_t lent = 0;
-        for (const KvArray& a : kv) lent += a.stride * static_cast<uint64_t>(max_seq);
-        bool use_classes = classes.size() > 1 && budget + lent >= kNUsed * one_per_layer;
+        bool use_classes = classes.size() > 1 && per_layer >= kNUsed;
         if (use_classes) {
             uint64_t min_bytes = 0;
             for (const auto& [cap, cnt] : classes) min_bytes += cap * std::max<uint64_t>(kNUsed, per_layer * cnt);
