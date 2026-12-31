@@ -32,10 +32,8 @@ use std::collections::VecDeque;
 
 use hyperburn_sys::engine::{RoundKind, RoundOut};
 
-use crate::lookup::lookup;
-use crate::policy::{
-    K_GATE_SKIP, K_LA_PRIOR, K_MAX_COLS, LA_BUCKETS, NGRAM_MAX, NGRAM_MIN, Plan, la_bucket,
-};
+use crate::lookup::lookup_long;
+use crate::policy::{K_GATE_SKIP, K_LA_PRIOR, K_MAX_COLS, LA_BUCKETS, NGRAM_MIN, Plan, la_bucket};
 use crate::trust::Trust;
 
 /// What a further column is taken to cost before any was measured, as a share of a pass of one column.
@@ -58,6 +56,9 @@ const PRIOR_WEIGHT: f32 = 2.0;
 const EVIDENCE: f32 = 9.0;
 /// What is left of the weight of such evidence after a round that adds none.
 const EVIDENCE_AGING: f32 = 0.97;
+/// The longest match a lookup looks for. The further it goes back, the surer the place is the one that is being copied,
+/// and not another one that ends with the same few tokens.
+const MATCH_MOST: usize = 32;
 /// The share of the time that may be lost by trying again.
 const TRY_SHARE: f32 = 0.0125;
 /// The share of the time that drafts may cost altogether, against plain steps.
@@ -457,7 +458,7 @@ impl Learned {
             bucket: 0,
             keep_above: 0.0,
         };
-        let found = lookup(h, NGRAM_MIN, NGRAM_MAX)
+        let found = lookup_long(h, NGRAM_MIN, MATCH_MOST)
             .map(|(at, n_match)| (at, la_bucket(n_match), h.len() - at));
         self.found = found.map(|(at, bucket, n)| (bucket, h[at..at + n.min(max_k)].to_vec()));
         let Some(e) = self.costs.estimate() else {
@@ -1139,6 +1140,31 @@ mod tests {
                 assert!(ms < s.plain() * if used { 0.7 } else { 1.03 });
             }
         }
+    }
+
+    /// The drafts of a lookup come from the place that matches the end of the history furthest, not from the latest of
+    /// those that match a few tokens of it.
+    #[test]
+    fn a_copy_goes_on_where_it_matches_furthest() {
+        let s = Sim::new(1, |_| 0.0);
+        let mut p = s.policy();
+        let plan = p.plan(&[0], 64, MAX_K);
+        let plain = RoundOut {
+            k: 0,
+            gate_rejected: false,
+            target: vec![0],
+            draft: vec![0],
+            draft_p: vec![0.0],
+            first_ms: FILL_MS,
+            chain_ms: 0.0,
+            verify_ms: dear(1),
+        };
+        p.learn(&plan, &plain, 1);
+        let long: Vec<i32> = (1..=12).collect();
+        let copied = [&long[..], &[50; 12], &long[5..], &[60; 12], &long[..]].concat();
+        let plan = p.plan(&copied, 64, MAX_K);
+        assert_ne!(plan.kind, RoundKind::Mtp);
+        assert_eq!(copied[plan.at], 50);
     }
 
     /// A lookup that began badly is used again once the text shows that it would be right, also while the head's drafts
