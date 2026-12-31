@@ -44,7 +44,8 @@ What the numbers say:
   reference data stay as they are.
 - A change is kept if it gains at least 2 % on its target, in runs that alternate old and new, and costs no other
   measurement more than 1 %. Rejected ideas are written down with their numbers.
-- `qwen35` keeps its bits and speed. Nothing is written to disk during inference.
+- `qwen35` keeps its bits and speed. Nothing is written to disk during inference, with one exception that the user has to
+  turn on: saved conversations (B4), and those never while a reply is made.
 - One GPU job at a time, at least 1.5 GB of RAM left free, every allocation counted by the planner.
 - One branch and one pull request per phase, conventional commits, CI green. Merging needs the author's OK.
 - All gains below are estimates until measured.
@@ -116,10 +117,35 @@ serve 8 or 16 columns, as in the matrix kernels.
 *Files:* `qwen4exp_ops.cuh` (`k_idx_score`), `native/tools/qwen4exp_check/check_ops.cu`.
 
 **B4. Switch between conversations.** There is one KV cache, so two agents in turn read everything but the shared start
-again. Keep the KV entries of the last conversations in RAM and copy them back.
-*Expected:* a switch of 10K tokens from about 10 s to about 0.1 s, for about 0.2 GB of RAM each.
-*Condition:* the RAM is missing for experts. It gets a fixed small budget, and none when experts would move to the SSD.
-*Files:* `qwen4exp_state.cuh`, `engine.h`, `crates/hyperburn-runtime/src/prefix.rs`, the planner.
+again. Keep the KV entries of the last conversations and copy them back, exactly as they were. Two places for them:
+- **RAM,** always on. The RAM is missing for experts, so it gets a fixed small budget, and none when experts would move to
+  the SSD.
+- **SSD, as a setting that is off by default** (decided by the author on 2026-12-31). It helps when the RAM is short, and a
+  conversation can go on after a restart.
+
+Rules for the SSD part:
+- Off means that no file is ever made. The help text says that conversations are then stored on the drive, unencrypted, in
+  a folder that other users of the PC cannot open.
+- It writes when the engine changes to another conversation or unloads, never while a reply is made, and only what is new
+  since the last time. About 180 MB for 10K tokens: 12 KB per token and 63 MiB of recurrent state.
+- It has a size limit, drops the conversation used longest ago first, and leaves room on the drive. One command deletes all.
+- A file is used only if model file, KV format, engine version, tokens and checksum all fit. Anything else, a cut-off file
+  included, is ignored and the prompt is read as today. A full drive or a failed write never fails a request.
+
+*Expected:* a switch of 10K tokens from about 7 to 10 s to about 0.1 s from RAM and 0.1 to 0.3 s from the SSD.
+*Files:* `qwen4exp_state.cuh`, `engine.h`, `crates/hyperburn-runtime/src/prefix.rs`, the planner, the server's settings.
+The design counts "no KV cache on disk" among its anti-goals (`docs/specs/2026-12-12-hyperburn-design.md`). That line and
+the user documentation change in the same pull request, not before.
+*Tests:* restored equals fresh from both places, after a restart, for all KV formats; off writes nothing; damaged, foreign
+and cut-off files; full drive; the limit; two agents in turn.
+
+**B5. Experts instead of KV entries at 256K.** The KV cache can already lie partly in RAM without changing the output, but
+that was measured with the fp16 format only. Measure it with the default 8-bit format at `--ctx 262144`: by estimate it
+frees 2 GB of VRAM for experts and takes 2.8 GB of pinned RAM. If it pays, load the blocks that the last selection used
+early and check them against the real one, so that the output stays exact.
+*Expected:* open. Measured first, built only if it reaches the 2 %. It comes from a look at HorizonKV, whose own way (blocks
+chosen for several tokens at once) changes the output and is not taken over.
+*Files:* the planner, `qwen4exp_cuda.cu`.
 
 ### Phase C: only if goals are still missed, and only with a separate OK
 
@@ -139,7 +165,7 @@ behavior changes; every pinned hash and benchmark is checked before and after.
 
 ## 5. Order
 
-A1, A2, A3, A4, A5, A6, A7, B1, B2, B3, B4, D1, (C1), D2. Tasks run one after the other: they share files and the GPU.
+A1, A2, A3, A4, A5, A6, A7, B1, B2, B3, B4, B5, D1, (C1), D2. Tasks run one after the other: they share files and the GPU.
 
 ## 6. Can the goals be reached?
 
