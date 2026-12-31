@@ -23,6 +23,8 @@ pub struct Reuse {
     pub start: usize,
     /// Snapshots the prefill takes, strictly inside `(start, prompt.len())`, increasing.
     pub snaps: Vec<Snap>,
+    /// Slot for the state at the end of the generation (see [`GenOutput::kept`]).
+    pub end: Option<usize>,
 }
 
 /// One generation.
@@ -87,9 +89,13 @@ pub struct GenOutput {
     pub finish: Finish,
     /// Restore plus prefill, up to the first token.
     pub prompt_ms: f64,
-    /// From the first token to the end, `on_tokens` included.
+    /// From the first token to the last, `on_tokens` included, the snapshot of [`Reuse::end`] not.
     pub decode_ms: f64,
     pub stats: SpecStats,
+    /// How many tokens of prompt + output the slot [`Reuse::end`] now holds: all of them after [`Finish::Stop`] (the
+    /// stop token is not among them), one less otherwise, as the engine has not read the last one. `None` if no
+    /// snapshot was taken: none was asked for, nothing was generated, or it failed.
+    pub kept: Option<usize>,
 }
 
 fn ms_since(t: Instant) -> f64 {
@@ -194,6 +200,9 @@ fn check_round(plan: &Plan, out: &RoundOut) -> Result<(), RuntimeError> {
 /// `on_tokens` gets the tokens as they are accepted: first the token after the prompt, then each
 /// round's. Returning `Break` stops the generation after that call; the round it reported is
 /// already committed, so the engine is ready for the next request.
+///
+/// Of the last round only the columns up to the last token of the output are committed, so that the engine's sequence
+/// then is the start of a prompt that repeats prompt and output. [`Reuse::end`] saves its state for such a prompt.
 pub fn generate<E: Engine>(
     e: &mut E,
     req: &GenRequest,
@@ -214,6 +223,18 @@ pub fn generate_with<E: Engine>(
     let out = decode(e, req, &mut policy, on_tokens);
     *costs = policy.into_costs();
     out
+}
+
+/// Takes the snapshot of [`Reuse::end`], of a sequence of `len` tokens. The reply is complete without it, so a failure
+/// is only reported.
+fn keep_end<E: Engine>(e: &mut E, slot: usize, len: usize) -> Option<usize> {
+    match e.snapshot(slot) {
+        Ok(()) => Some(len),
+        Err(err) => {
+            eprintln!("cannot keep the state at the end of the reply: {err}");
+            None
+        }
+    }
 }
 
 /// A plan without drafts for an engine that has no MTP head: a `forward`, reported as a round.
@@ -247,9 +268,9 @@ fn decode<E: Engine>(
     e.set_sampling(req.sampling)?;
     let has_mtp = e.info().has_mtp;
     let max_k = K_MAX_COLS.min(e.info().max_cols).max(1) - 1;
-    let (restore, start, snaps) = match &req.reuse {
-        Some(r) => (r.restore, r.start, r.snaps.as_slice()),
-        None => (None, 0, &[][..]),
+    let (restore, start, snaps, end) = match &req.reuse {
+        Some(r) => (r.restore, r.start, r.snaps.as_slice(), r.end),
+        None => (None, 0, &[][..], None),
     };
 
     let t0 = Instant::now();
@@ -310,8 +331,13 @@ fn decode<E: Engine>(
             while n <= k && out.draft[n] == out.target[n - 1] {
                 n += 1;
             }
+            // The rounds never draft past max_new; the bound only guards a broken invariant.
+            let take = n.min(req.max_new - tokens.len());
+            let new = &out.target[..n];
+            let stop_at = new[..take].iter().position(|t| req.stop.contains(t));
             if is_round {
-                e.commit(n)?;
+                // Column t chose the stop token, and column t + 1 would feed it.
+                e.commit(stop_at.map_or(take, |t| t + 1))?;
             }
             policy.learn(&plan, &out, n);
 
@@ -337,11 +363,7 @@ fn decode<E: Engine>(
                 generated += n;
             }
 
-            let new = &out.target[..n];
             h.extend_from_slice(new);
-            // The rounds never draft past max_new; the bound only guards a broken invariant.
-            let take = n.min(req.max_new - tokens.len());
-            let stop_at = new[..take].iter().position(|t| req.stop.contains(t));
             let emit = &new[..stop_at.unwrap_or(take)];
             tokens.extend_from_slice(emit);
             let flow = if emit.is_empty() {
@@ -359,6 +381,14 @@ fn decode<E: Engine>(
         Finish::Length
     };
     let decode_ms = ms_since(t1);
+    let kept = match end {
+        Some(slot) if !tokens.is_empty() => {
+            // After a stop token the engine has read the whole output, else all but its last token.
+            let unread = usize::from(finish != Finish::Stop);
+            keep_end(e, slot, req.prompt.len() + tokens.len() - unread)
+        }
+        _ => None,
+    };
 
     if stats.drafted > 0 {
         stats.acceptance = stats.accepted as f32 / stats.drafted as f32;
@@ -373,6 +403,7 @@ fn decode<E: Engine>(
         prompt_ms,
         decode_ms,
         stats,
+        kept,
     })
 }
 

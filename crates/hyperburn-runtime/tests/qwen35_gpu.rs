@@ -312,7 +312,6 @@ fn prefill_cached(
     let p = e
         .prefill(ids, reuse.start, &reuse.snaps, true)
         .expect("prefill");
-    cache.committed(ids, &reuse);
     (reuse.start, p)
 }
 
@@ -545,6 +544,29 @@ fn restore_of_a_resent_prompt_equals_fresh() {
         "the resent prompt left {rest} ids to prefill"
     );
     assert_restore_equals_fresh("resent prompt", &reused, &fresh, ids.len());
+}
+
+/// A client sends a reply back as the same ids. The state that the rounds left is not the one a prefill leaves (its
+/// logits differ by up to 0.5), so the request goes on from the last point of the prompt and reads the reply.
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN35_GGUF"]
+fn restore_after_an_unchanged_reply_equals_fresh() {
+    let _gpu = gpu();
+    let model = ModelText::load();
+    let turn1 = model.render(&task_messages("refactor"), None);
+    let tasks = tasks();
+    let task = tasks.iter().find(|t| t.name == "refactor").expect("task");
+    // `through_cache` generates 8 tokens after each earlier prompt.
+    let reply = &task.greedy[..8];
+    let new = model
+        .tok
+        .encode("<|im_end|>\n<|im_start|>user\nThanks, now add a test.<|im_end|>\n");
+    for new in [&new[..1], &new[..]] {
+        let ids = [&turn1[..], reply, new].concat();
+        let (reused, fresh) = restored_and_fresh(&model, &[&turn1], &ids, 64);
+        assert_eq!(Some(&reused.start), model.points(&turn1).last());
+        assert_restore_equals_fresh("unchanged reply", &reused, &fresh, ids.len());
+    }
 }
 
 /// An agent step that adds a few dozen ids: a short reply and a short follow-up after a long

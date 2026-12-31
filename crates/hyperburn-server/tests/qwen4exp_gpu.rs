@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -108,12 +109,21 @@ async fn sessions_through_the_cache_equal_fresh_ones() {
     let b1 = cat(&[system, &text[2000..2090]]);
     let b2 = cat(&[&b1, &text[2090..2097]]);
     let other = &text[3000..3500];
+    // A reply sent back as it was, by itself and with a new message after it.
+    let reply = generate(&mut e, &req(&a1, NEW), &mut |_| ControlFlow::Continue(()));
+    let reply = reply.expect("a reply").tokens;
+    let c1 = cat(&[&a1, &reply]);
+    let c2 = cat(&[&c1, &text[1300..1450]]);
+    let kept = a1.len() + NEW - 1;
 
     // Prompt, snapshot points, whether it is cancelled after 5 tokens, and the prefix it finds.
     type Request<'a> = (&'a str, &'a [i32], Vec<usize>, bool, usize);
     let requests: Vec<Request> = vec![
         ("a session", &a1, vec![400, 697], false, 0),
         ("the same prompt", &a1, vec![400, 697], false, 697),
+        ("its reply", &c1, vec![400, 697], false, kept),
+        ("the first prompt again", &a1, vec![400, 697], false, 697),
+        ("its reply and more", &c2, vec![400, 871], false, kept),
         ("new messages", &a2, vec![400, 700, 847], false, 697),
         // With a point where the last prompt ended: one token is left to read, and then none beyond the snapshot.
         ("one more token", &a3, vec![400, 850], false, 847),
@@ -204,6 +214,32 @@ impl ModelSource for Qwen4 {
     }
 }
 
+/// A running server: its address, what stops it, and its task.
+async fn start(
+    cfg: &ServerConfig,
+    state: AppState,
+) -> (
+    SocketAddr,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<Result<(), ServeError>>,
+) {
+    let listener = hyperburn_server::bind(cfg).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stopped = stop.clone();
+    let server = tokio::spawn(serve_until(
+        listener,
+        state,
+        move || {
+            let stopped = stopped.clone();
+            async move { stopped.notified().await }
+        },
+        Duration::from_secs(60),
+        || (),
+    ));
+    (addr, stop, server)
+}
+
 /// A client that leaves in the middle of a speculative answer changes nothing for its next request, which finds the
 /// prefix the two share.
 #[tokio::test(flavor = "multi_thread")]
@@ -248,20 +284,7 @@ async fn a_request_after_a_disconnect_equals_a_fresh_one() {
         }),
     )
     .unwrap();
-    let listener = hyperburn_server::bind(&cfg).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let stopped = stop.clone();
-    let server = tokio::spawn(serve_until(
-        listener,
-        state,
-        move || {
-            let stopped = stopped.clone();
-            async move { stopped.notified().await }
-        },
-        Duration::from_secs(60),
-        || (),
-    ));
+    let (addr, stop, server) = start(&cfg, state).await;
 
     let r = request(addr, "GET", "/hyperburn/stats", None).await;
     assert_eq!(r.status, 200);
@@ -440,4 +463,102 @@ async fn speculative_generate_equals_greedy_reference_and_fills_max_seq() {
             max_seq,
         }
     );
+}
+
+/// What a client sends back is the text of a reply, split into reasoning, content and tool calls. Rendered into the
+/// next prompt it must be the tokens the model made, or the state at the end of the reply serves nothing: of each
+/// request only the new message and the template's tokens around it are read.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+async fn replies_come_back_as_the_same_tokens() {
+    let _gpu = GPU.lock().await;
+    let cfg = ServerConfig {
+        port: 0,
+        ctx: 8192,
+        ..ServerConfig::default()
+    };
+    let state = AppState::new(&cfg, Arc::new(Qwen4)).unwrap();
+    let (addr, stop, server) = start(&cfg, state).await;
+    let file = hyperburn_gguf::GgufFile::open(&gguf()).expect("open GGUF");
+    let tok = hyperburn_tokenizer::Tokenizer::from_gguf(&file).expect("tokenizer");
+
+    // Asks for the next reply and appends it to `messages` as it came. `added`: the text of the new prompt after the
+    // last reply. None for a first request.
+    let ask = async |messages: &mut Vec<Value>, tools: &Value, added: Option<String>| {
+        let mut body =
+            json!({"model": "qwen4", "temperature": 0, "max_tokens": 1500, "messages": messages});
+        if !tools.is_null() {
+            body["tools"] = tools.clone();
+        }
+        let (status, v) = post_json(addr, "/v1/chat/completions", &body).await;
+        assert_eq!(status, 200, "{v}");
+        let usage = &v["usage"];
+        let prompt = usage["prompt_tokens"].as_u64().unwrap() as usize;
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap() as usize;
+        println!(
+            "prompt {prompt}, cached {cached}, reply {}, {}",
+            usage["completion_tokens"], v["choices"][0]["finish_reason"]
+        );
+        let new = added.map_or(prompt, |text| tok.encode(&text).len());
+        assert_eq!(prompt - cached, new, "after {messages:#?}");
+        let message = v["choices"][0]["message"].clone();
+        messages.push(message.clone());
+        message
+    };
+    const NEXT: &str = "<|im_end|>\n<|im_start|>assistant\n<think>";
+
+    let mut chat = vec![json!({"role": "system", "content": "You are a terse coding assistant."})];
+    let questions = [
+        "Write a Python one-liner that reverses a string.",
+        "Now make it a function with a docstring.",
+        "Add two asserts that test it.",
+    ];
+    for (i, q) in questions.into_iter().enumerate() {
+        chat.push(json!({"role": "user", "content": q}));
+        let added = format!("<|im_end|>\n<|im_start|>user\n{q}{NEXT}");
+        let reply = ask(&mut chat, &Value::Null, (i > 0).then_some(added)).await;
+        assert!(!reply["reasoning_content"].as_str().unwrap().is_empty());
+        assert!(!reply["content"].as_str().unwrap().is_empty());
+    }
+
+    // Arguments of three kinds: text, text of several lines, and JSON.
+    let function = |name: &str, properties: Value| {
+        json!({"type": "function", "function": {"name": name, "description": name,
+            "parameters": {"type": "object", "properties": properties}}})
+    };
+    let tools = json!([
+        function(
+            "todo",
+            json!({"items": {"type": "array", "items": {"type": "object", "properties": {
+                "text": {"type": "string"}, "done": {"type": "boolean"}}}}})
+        ),
+        function("read", json!({"path": {"type": "string"}})),
+        function(
+            "write",
+            json!({"path": {"type": "string"}, "text": {"type": "string"}})
+        ),
+    ]);
+    let main = "def total(xs):\n    s = 0\n    for x in xs:\n        s = x\n    return s\n";
+    let mut work = vec![
+        json!({"role": "system", "content": "You are a coding agent. Call one tool at a time: todo with a list of two \
+            open tasks, then read, then write with the whole new file."}),
+        json!({"role": "user", "content": "main.py adds numbers but returns the wrong total. Fix it."}),
+    ];
+    let mut added = None;
+    for (step, name) in ["todo", "read", "write"].into_iter().enumerate() {
+        let reply = ask(&mut work, &tools, added).await;
+        let calls = reply["tool_calls"].as_array().expect("a tool call");
+        assert_eq!(calls.len(), 1, "step {step}: {reply:#}");
+        assert_eq!(calls[0]["function"]["name"], name, "step {step}: {reply:#}");
+        let result = if name == "read" { main } else { "ok" };
+        work.push(json!({"role": "tool", "tool_call_id": calls[0]["id"], "content": result}));
+        added = Some(format!("<|im_end|>\n<|im_start|>tool\n{result}\n{NEXT}"));
+    }
+    ask(&mut work, &tools, added).await;
+
+    // The engine is gone before the next test makes one.
+    stop.notify_one();
+    server.await.unwrap().unwrap();
 }

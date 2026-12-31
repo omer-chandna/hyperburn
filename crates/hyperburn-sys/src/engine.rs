@@ -270,6 +270,9 @@ pub struct ModelInfo {
     /// fetched when a column needs them, so that every column makes a pass much slower. From the placement, not from
     /// the engine.
     pub routed_experts: bool,
+    /// Rounds and `forward` leave, bit for bit, the state that a prefill of the same tokens leaves. qwen35 decodes with
+    /// other arithmetic than it reads prompts with, so there it is false.
+    pub decodes_as_prefill: bool,
 }
 
 /// Sampling settings (`hyperburn_sampling`). `temperature == 0.0`, `top_p == 0.0`, or `top_k == 1`
@@ -456,7 +459,7 @@ pub trait Engine {
     /// the committed end; going back means `restore`.
     fn forward(&mut self, tokens: &[i32], pos: usize) -> Result<Vec<i32>, EngineError>;
     fn round(&mut self, r: &RoundIn) -> Result<RoundOut, EngineError>;
-    /// `n` = accepted drafts + 1; required after every `round`.
+    /// `n` = accepted drafts + 1, or less if the sequence is to end earlier; required after every `round`.
     fn commit(&mut self, n: usize) -> Result<(), EngineError>;
     fn snapshot(&mut self, slot: usize) -> Result<(), EngineError>;
     /// The next pass must be `prefill` (start = the slot's position) or `forward`; a `round`
@@ -731,6 +734,7 @@ impl EngineDesc {
             n_snapshot_slots: info.n_snapshot_slots.max(0) as usize,
             vram_bytes: info.vram_bytes,
             routed_experts: placement.is_some_and(|p| p.n_moe_layers > 0),
+            decodes_as_prefill: self.name() != "qwen35",
         };
         Ok(NativeEngine {
             desc: self.clone(),

@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn session_suite_counts_the_reply_as_new_prompt_today() {
+    fn session_suite_counts_only_what_follows_the_reply_as_new() {
         let mut eng = toy_engine(512);
         let toks = |start: i32, n: i32| (0..n).map(|i| (i * 3 + start) % 29).collect::<Vec<_>>();
         let first = toks(1, 64);
@@ -376,15 +376,15 @@ mod tests {
                 "turn_1", "turn_2", "turn_3", "turn_4", "a_1", "b_1", "a_2", "b_2"
             ]
         );
-        // Each follow-up restores the end of the last prompt, so it reads the reply again. A conversation that
-        // another one has overwritten starts from nothing.
+        // Each follow-up restores the state at the end of the last reply, which lacks the reply's last token. A
+        // conversation that another one has overwritten starts from nothing.
         let grown = 64 + reply + delta;
         assert_eq!(field("prompt_tokens"), [64, 87, 110, 133, 64, 64, 87, 87]);
-        assert_eq!(field("cached_tokens"), [0, 60, 83, 106, 0, 0, 0, 0]);
-        let again = reply + delta + 4;
+        assert_eq!(field("cached_tokens"), [0, 71, 94, 117, 0, 0, 0, 0]);
+        let new = 1 + delta;
         assert_eq!(
             field("new_prompt_tokens"),
-            [64, again, again, again, 64, 64, grown, grown]
+            [64, new, new, new, 64, 64, grown, grown]
         );
         let ms: Vec<f64> = field("prompt_ms")
             .iter()

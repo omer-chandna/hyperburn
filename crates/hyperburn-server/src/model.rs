@@ -960,6 +960,7 @@ mod tests {
             n_snapshot_slots: 8,
             vram_bytes: 0,
             routed_experts: false,
+            decodes_as_prefill: true,
         }
     }
 

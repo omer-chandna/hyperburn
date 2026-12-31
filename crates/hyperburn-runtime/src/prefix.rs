@@ -6,7 +6,9 @@
 //! KV cache still holds the prefix's tokens (`restore` checks this and fails otherwise). This module
 //! is the index over the slots: it records the prefix each slot holds and the tokens the engine's KV
 //! cache holds, picks the longest slot that starts a new prompt, and chooses where the new prefill
-//! takes snapshots and which slots they overwrite (least recently used first).
+//! takes snapshots and which slots they overwrite (least recently used first). One more is taken at
+//! the end of the reply, for a next prompt that repeats it, unless the engine's decoding leaves other
+//! bits than a prefill: what a prompt generates would then depend on what ran before it.
 //!
 //! Ported from `Qwen35Model.generate_cached` and `ChatFormat.snap_points` in qwen-coder-kernel
 //! (`adakernel/qwen35.py`, `adakernel/serve.py`).
@@ -80,6 +82,8 @@ pub fn snap_points(ids: &[i32], im_start: i32, user: &[i32], tool_user: &[i32]) 
 pub struct PrefixCache {
     /// The prefix each slot holds, `None` when it holds nothing (or must not be trusted).
     slots: Vec<Option<Vec<i32>>>,
+    /// Whether each slot was filled at the end of a reply, and not at a point inside a prompt.
+    at_end: Vec<bool>,
     /// When each slot was last restored or filled (a tick of `clock`); the least is evicted first.
     used: Vec<u64>,
     clock: u64,
@@ -102,6 +106,7 @@ impl PrefixCache {
     pub fn new(n_slots: usize) -> Self {
         Self {
             slots: vec![None; n_slots],
+            at_end: vec![false; n_slots],
             used: vec![0; n_slots],
             clock: 0,
             kv: Vec::new(),
@@ -134,6 +139,10 @@ impl PrefixCache {
     /// `snap_points` (positions inside the prompt, from [`snap_points`]) that no slot holds yet get
     /// a slot each: a free one, else the least recently used. At most one per point; a point at or
     /// before the restored position, or outside `(0, ids.len())`, is skipped.
+    ///
+    /// The state at the end of the generation gets one of the slots that are left: a free one, else
+    /// the restored one if it holds the end of an earlier reply (this one goes on from there), else
+    /// the least recently used. None if the points and the restored point need them all.
     ///
     /// Call [`committed`](Self::committed) once the generation succeeded, or [`clear`](Self::clear)
     /// if it failed in the engine. Until then the cache trusts nothing past the restored position:
@@ -177,21 +186,27 @@ impl PrefixCache {
         for &at in &points {
             taken.extend((0..self.slots.len()).filter(|&i| holds_at(i, at)));
         }
+        let free =
+            |taken: &[usize]| (0..self.slots.len()).find(|i| !taken.contains(i) && !survives(*i));
+        let oldest = |taken: &[usize]| {
+            (0..self.slots.len())
+                .filter(|i| !taken.contains(i))
+                .min_by_key(|&i| self.used[i])
+        };
         let mut snaps = Vec::new();
         for &at in &points {
             if at <= start || holds(at) {
                 continue;
             }
-            let free = (0..self.slots.len()).find(|i| !taken.contains(i) && !survives(*i));
-            let target = free.or_else(|| {
-                (0..self.slots.len())
-                    .filter(|i| !taken.contains(i))
-                    .min_by_key(|&i| self.used[i])
-            });
-            let Some(slot) = target else { break };
+            let Some(slot) = free(&taken).or_else(|| oldest(&taken)) else {
+                break;
+            };
             snaps.push(Snap { pos: at, slot });
             taken.push(slot);
         }
+        let end = free(&taken)
+            .or(best.filter(|&i| self.at_end[i]))
+            .or_else(|| oldest(&taken));
         // From here on, positions >= start are being rewritten.
         self.kv.truncate(start);
         for s in &snaps {
@@ -201,19 +216,36 @@ impl PrefixCache {
             restore: best,
             start,
             snaps,
+            end,
         }
     }
 
-    /// The generation planned as `reuse` for `ids` succeeded: the engine's KV cache holds `ids`
-    /// and each snapshot's slot holds its prefix. Do not call it for a failed generation.
-    pub fn committed(&mut self, ids: &[i32], reuse: &Reuse) {
+    /// The generation planned as `reuse` for `ids` succeeded with `out`: the engine's KV cache holds
+    /// `ids`, and what `out` kept of the reply after it, and each snapshot's slot holds its prefix.
+    /// Do not call it for a failed generation.
+    pub fn committed(&mut self, ids: &[i32], reuse: &Reuse, out: &GenOutput) {
+        if reuse.end.is_some() && out.kept.is_none() && !out.tokens.is_empty() {
+            // The snapshot at the end failed, and an engine may lose its sequence with it (qwen35
+            // does): a restore would then fail the next request.
+            self.clear();
+            return;
+        }
         self.kv.clear();
         self.kv.extend_from_slice(ids);
         for s in &reuse.snaps {
-            self.clock += 1;
-            self.slots[s.slot] = Some(ids[..s.pos].to_vec());
-            self.used[s.slot] = self.clock;
+            self.fill(s.slot, ids[..s.pos].to_vec(), false);
         }
+        if let (Some(slot), Some(kept)) = (reuse.end, out.kept) {
+            self.kv.extend_from_slice(&out.tokens[..kept - ids.len()]);
+            self.fill(slot, self.kv.clone(), true);
+        }
+    }
+
+    fn fill(&mut self, slot: usize, prefix: Vec<i32>, at_end: bool) {
+        self.clock += 1;
+        self.slots[slot] = Some(prefix);
+        self.at_end[slot] = at_end;
+        self.used[slot] = self.clock;
     }
 
     /// Runs `req` (whose `reuse` must be `None`) with the cache: plans, generates, and records the
@@ -242,7 +274,10 @@ impl PrefixCache {
             });
         }
         let before = self.clone();
-        let reuse = self.plan(req.prompt, snap_points);
+        let mut reuse = self.plan(req.prompt, snap_points);
+        if !e.info().decodes_as_prefill {
+            reuse.end = None;
+        }
         let cached_tokens = reuse.start;
         let planned = GenRequest {
             reuse: Some(reuse.clone()),
@@ -250,7 +285,7 @@ impl PrefixCache {
         };
         match generate_with(e, &planned, &mut self.costs, on_tokens) {
             Ok(out) => {
-                self.committed(req.prompt, &reuse);
+                self.committed(req.prompt, &reuse, &out);
                 Ok(CachedGen { out, cached_tokens })
             }
             Err(err) => {

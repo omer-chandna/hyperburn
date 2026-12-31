@@ -61,7 +61,7 @@ A mixture-of-experts model such as Qwen4 35B-A3B keeps its experts in three tier
 
 `GET /v1/models` lists the complete models that an engine in this build runs. A request for a model that cannot run here gets a 400 whose `code` says why (`unsupported_architecture`, `engine_unavailable`, `incomplete_model`, `invalid_gguf` or `unsupported_model`), so clients do not retry it; running out of GPU memory and other engine failures are 500s.
 
-The server reuses cached prompt prefixes via recurrent-state snapshots (up to 4 slots on `qwen4exp`): when a conversation grows by a turn or returns to an earlier cached prefix, only the new tokens are prefilled. Text in messages that spells a special token, such as `<|im_start|>`, is read as that token, as llama.cpp reads it.
+The server reuses cached prompt prefixes via recurrent-state snapshots (up to 4 slots on `qwen4exp`): when a conversation grows by a turn or returns to an earlier cached prefix, only the new tokens are prefilled. `qwen4exp` also keeps the state at the end of a reply: a client that sends a reply back unchanged, reasoning included, does not have it read again. Text in messages that spells a special token, such as `<|im_start|>`, is read as that token, as llama.cpp reads it.
 
 The API has no authentication. It reads a POST body only when it is sent as `Content-Type: application/json` (else 415), and on a loopback address (the default is 127.0.0.1) it answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]` (else 403), so web pages open in your browser cannot use it. A `--host` that is not a loopback address lets every machine that can reach it use the API; `hyperburn serve` warns when it starts that way.
 

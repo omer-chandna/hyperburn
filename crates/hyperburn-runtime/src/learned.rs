@@ -581,6 +581,7 @@ mod tests {
                 n_snapshot_slots: 0,
                 vram_bytes: 0,
                 routed_experts: true,
+                decodes_as_prefill: true,
             })
         }
 
@@ -804,6 +805,7 @@ mod tests {
             n_snapshot_slots: 0,
             vram_bytes: 0,
             routed_experts,
+            decodes_as_prefill: true,
         };
         let mut next = Policy::with_costs(&info(true), costs);
         assert!(next.plan(&s.h, 100, MAX_K).k > 0);
