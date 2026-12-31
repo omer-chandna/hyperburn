@@ -5589,6 +5589,78 @@ fn qwen4exp_kv_tiered_equals_untiered_bitwise_at_8k_and_30k() {
     }
 }
 
+/// The snapshot at the end of a reply, taken after a round of which only some columns count, holds the recurrent states
+/// alone. Its KV entries stay in the tiered cache, the last ones in a block that is not full. Once other tokens have
+/// pushed that block out of VRAM, the prefix goes on from the copy in RAM as if it had just been read, and as without
+/// tiers.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn an_end_snapshot_survives_the_eviction_of_its_block() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    // Of each layer's blocks of 4 tokens, the first ones always stay in VRAM. The others share the slots left.
+    const FIXED: usize = 513;
+    const MAX_SEQ: usize = 4608;
+    // The prompt, a round that counts whole, and one of which 3 of 8 columns count. The snapshot's last block then has
+    // two tokens of the prefix and two rejected ones, and the next token's attention always reads it.
+    const PROMPT: usize = 2095;
+    const Q: usize = PROMPT + 4 + 3;
+    const _: () = assert!(Q % 4 == 2 && Q / 4 > FIXED);
+    // Where the other tokens come from, and how far they go. A prompt writes the draft layer's blocks and reads none,
+    // so there the oldest go first, and these are enough to take every slot (checked below). The trunk's layers also
+    // keep what their attention selects, which depends on the text. With this one all of them have let go of the
+    // snapshot's block by then (seen by printing KvTierCache::blk_slot in q_restore), and with many others not.
+    const OTHER: usize = 3000;
+    const END: usize = 4600;
+
+    // kv_mode, the least kv_vram_mib that the engine takes, the bytes of a block, and how many tokens are read after
+    // the restore: a step's worth, or more than a narrow pass takes.
+    for (mode, mib, block, t) in [(0, 89, 8192, 40), (1, 45, 4128, 1), (2, 36, 3344, 40)] {
+        let slots = (mib << 20) / (11 * block) - FIXED;
+        assert!(END / 4 - (Q / 4 + 1) >= slots, "{slots} slots");
+
+        let seq = branch(&text, Q, TAIL_FROM, t);
+        // The logits after `seq`, the token chosen, and what a round then drafts and chooses.
+        let read = |eng: &mut NativeEngine, start: usize| {
+            let pf = eng.prefill(&seq, start, &[], true).expect("prefill");
+            let out = mtp_round(eng, pf.first, 3).expect("round");
+            let p: Vec<u32> = out.draft_p.iter().map(|p| p.to_bits()).collect();
+            let sha = sha_logits(&pf.logits.expect("logits"));
+            (sha, pf.first, out.draft, p, out.target)
+        };
+        let engine = |kv_vram_mib: i32| {
+            let set = [("kv_mode", mode), ("kv_vram_mib", kv_vram_mib)];
+            let pl = planned_placement(&desc, MAX_SEQ, &set, Some(4 << 30));
+            create_with_placement(&desc, MAX_SEQ, &set, &pl)
+        };
+        let after_a_restore = |eng: &mut NativeEngine| {
+            eng.prefill(&text[..PROMPT], 0, &[], false)
+                .expect("prefill");
+            round(eng, text[PROMPT], &text[PROMPT + 1..PROMPT + 4]).expect("round");
+            eng.commit(4).expect("commit");
+            let drafts = [&text[Q - 2..Q], &text[OTHER_FROM..OTHER_FROM + 5]].concat();
+            round(eng, text[Q - 3], &drafts).expect("round");
+            eng.commit(3).expect("commit");
+            eng.snapshot(0).expect("snapshot");
+            let other = branch(&text, Q, OTHER, END - Q);
+            eng.prefill(&other, Q, &[], false).expect("prefill");
+            eng.restore(0).expect("restore");
+            read(eng, Q)
+        };
+        let tiered = after_a_restore(&mut engine(mib as i32));
+        let mut eng = engine(0);
+        let untiered = after_a_restore(&mut eng);
+        let fresh = read(&mut eng, 0);
+        assert_eq!(
+            untiered, fresh,
+            "kv_mode {mode}, no tiers: not as freshly read"
+        );
+        assert_eq!(tiered, untiered, "kv_mode {mode}: not as without tiers");
+    }
+}
+
 /// Task 12: measure decode speed at 32K vs 256K with RAM-tiered fp16 KV cache.
 #[cfg(feature = "cuda")]
 #[test]
