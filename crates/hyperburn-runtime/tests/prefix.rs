@@ -311,10 +311,11 @@ fn a_refused_request_leaves_the_cache_alone() {
 #[test]
 fn four_slots_serve_an_agent() {
     const STEPS: usize = 6;
+    type Same = fn(usize) -> bool;
     // The prefix that each request finds and the request's length, for three user messages with a tool loop after each.
     // same: whether the client sends the reply of a step back as it was, and not without its reasoning.
     // same_past: the template renders what came before a new user message as before (Qwen4), and not anew (Qwen3.8).
-    let found = |slots: usize, same: fn(usize) -> bool, same_past: bool| {
+    let found = |slots: usize, same: Same, same_past: bool| {
         let mut cache = PrefixCache::new(slots);
         let system = 40;
         let mut ids = toks(1, system);
@@ -340,7 +341,7 @@ fn four_slots_serve_an_agent() {
         }
         found
     };
-    let replies: [(&str, fn(usize) -> bool); 3] = [
+    let replies: [(&str, Same); 3] = [
         ("all the same", |_| true),
         ("all changed", |_| false),
         ("one changed", |step| step != 1),
