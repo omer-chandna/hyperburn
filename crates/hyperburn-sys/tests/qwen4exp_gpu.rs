@@ -4116,11 +4116,14 @@ fn qwen4exp_prompt_passes_make_do_with_few_slots() {
     let _g = gpu();
     let desc = qwen4exp();
     let tokens = all_prompts();
-    let mut pl = planned_placement(&desc, 8192, &[("kv_mode", 0)], None);
+    // No slots besides these.
+    let set = [("kv_mode", 0), ("lend_kv", 0)];
+    let mut pl = planned_placement(&desc, 8192, &set, None);
     pl.vram_expert_bytes = 48 * LARGEST_EXPERT;
-    let mut eng = create_with_placement(&desc, 8192, &[("kv_mode", 0)], &pl);
+    let mut eng = create_with_placement(&desc, 8192, &set, &pl);
     for pf_split in [1, 0] {
-        eng.set_tunables(&tunables(&desc, &[("kv_mode", 0), ("pf_split", pf_split)]))
+        let split = [&set[..], &[("pf_split", pf_split)]].concat();
+        eng.set_tunables(&tunables(&desc, &split))
             .expect("pf_split");
         for (n, want) in PROMPT_SHAS {
             assert_eq!(
@@ -5108,6 +5111,218 @@ fn qwen4exp_kv_modes_are_chunk_round_and_restore_invariant() {
             "kv_mode={name} sparse: pf_cols=513 logits"
         );
         println!("kv_mode={name} sparse (2100 tok) OK (sha={wide_sha})");
+    }
+}
+
+/// Positions of a KV array of 512 bytes each (the keys of `kv8`) that one expert slot covers in the tests below, whose
+/// VRAM cache is so small that all slots have the size of the largest expert. An array of `fp16` has two slots there.
+#[cfg(feature = "cuda")]
+const LENT_POSITIONS: usize = LARGEST_EXPERT as usize / 512;
+
+/// An engine with `slots` slots of its own for experts, and those that `lend_kv` 1 adds in the KV cache.
+#[cfg(feature = "cuda")]
+fn create_lending(
+    desc: &EngineDesc,
+    max_seq: usize,
+    slots: u64,
+    overrides: &[(&str, i32)],
+) -> NativeEngine {
+    let mut pl = planned_placement(desc, max_seq, overrides, None);
+    pl.vram_expert_bytes = slots * LARGEST_EXPERT;
+    create_with_placement(desc, max_seq, overrides, &pl)
+}
+
+/// Goes on until `end` tokens are committed, by steps, rounds of the draft layer and rounds whose drafts are mostly
+/// wrong, in turn. The last token of `seq` is the one chosen last, not yet fed.
+#[cfg(feature = "cuda")]
+fn decode_by_turns(e: &mut NativeEngine, seq: &mut Vec<i32>, end: usize) {
+    let other = all_prompts();
+    for turn in 0.. {
+        let p = seq.len() - 1;
+        if p == end {
+            return;
+        }
+        let k = |most: usize| most.min(end - p - 1);
+        let out = match turn % 3 {
+            0 => {
+                seq.push(e.forward(&seq[p..], p).expect("forward")[0]);
+                continue;
+            }
+            1 => mtp_round(e, seq[p], k(4)),
+            _ => round(e, seq[p], &other[turn..turn + k(15)]),
+        }
+        .expect("round");
+        let n = right_columns(&out);
+        e.commit(n).expect("commit");
+        seq.extend_from_slice(&out.target[..n]);
+    }
+}
+
+/// Experts in KV memory that no sequence needs yet change no bit, neither of a prompt that takes most of that memory
+/// back nor of the tokens after it, which take back more.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn kv_memory_lent_to_experts_changes_no_bit() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    const PROMPT: usize = 6000;
+    const N: usize = 512;
+    // The last slots given back begin at position 6288, amid the tokens decoded.
+    let max_seq = 6288 + LENT_POSITIONS;
+    for mode in 0..3 {
+        let run = |lend: i32| {
+            let set = [("kv_mode", mode), ("lend_kv", lend)];
+            let mut eng = create_lending(&desc, max_seq, 64, &set);
+            // Nearly all of the KV cache is free here.
+            let short = greedy(&mut eng, &text[TAIL_FROM..TAIL_FROM + 200], 48);
+            let in_vram = eng.expert_stats().expect("stats").hits[0];
+            let pf = eng.prefill(&text[..PROMPT], 0, &[], true).expect("prefill");
+            let prompt_sha = sha_logits(&pf.logits.expect("logits"));
+            let mut seq = [&text[..PROMPT], &[pf.first]].concat();
+            decode_by_turns(&mut eng, &mut seq, PROMPT + N);
+            let after = logits_from(&mut eng, &seq, PROMPT + N);
+            let vram = eng.info().vram_bytes;
+            ((short, prompt_sha, seq, after), in_vram, vram)
+        };
+        let (want, few, vram) = run(0);
+        let (got, more, vram_lending) = run(1);
+        println!("kv_mode {mode}: {few} uses found in VRAM, {more} with the KV cache's memory");
+        assert!(more > few + few / 20, "kv_mode {mode}: no more slots");
+        assert_eq!(vram, vram_lending, "kv_mode {mode}: no new memory");
+        assert_eq!(got.0, want.0, "kv_mode {mode}: a short text");
+        assert_eq!(got.1, want.1, "kv_mode {mode}: the prompt's logits");
+        assert_eq!(got.2, want.2, "kv_mode {mode}: the tokens");
+        assert!(got.3 == want.3, "kv_mode {mode}: the last logits");
+    }
+}
+
+/// A snapshot is restored as long as the KV cache holds its prefix, and refused once a shorter text has let experts
+/// into that memory. What is read again there then equals a fresh prefill.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn a_restore_after_lending_equals_a_fresh_prefill() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    let max_seq = 6288 + LENT_POSITIONS;
+    let long = &text[..6200];
+    for mode in 0..3 {
+        let mut eng = create_lending(&desc, max_seq, 64, &[("kv_mode", mode)]);
+        let snaps = [Snap { pos: 401, slot: 0 }, Snap { pos: 5502, slot: 1 }];
+        let pf = eng.prefill(long, 0, &snaps, true).expect("prefill");
+        let want: Vec<u32> = pf.logits.unwrap().iter().map(|v| v.to_bits()).collect();
+        // The end of a reply, which goes on past slots that held experts until then.
+        let mut seq = [long, &[pf.first]].concat();
+        decode_by_turns(&mut eng, &mut seq, 6400);
+        eng.snapshot(2).expect("snapshot");
+        for slot in [0, 1, 2] {
+            eng.restore(slot).expect("nothing was given up");
+        }
+        let next = [&seq[..6400], &text[TAIL_FROM..TAIL_FROM + 40]].concat();
+        let after_reply = logits_from(&mut eng, &next, 6400);
+        eng.restore(1).expect("restore");
+        assert!(logits_from(&mut eng, long, 5502) == want, "mode {mode}");
+
+        // A short text after the first snapshot. The memory behind it fills with experts.
+        eng.restore(0).expect("restore");
+        let short = branch(&text, 401, TAIL_FROM, 60);
+        let mut seq = short.clone();
+        seq.push(eng.prefill(&short, 401, &[], false).expect("prefill").first);
+        decode_by_turns(&mut eng, &mut seq, 500);
+        for slot in [1, 2] {
+            let e = eng.restore(slot).expect_err("experts lie there");
+            assert_eq!(e.status, Status::Invalid, "mode {mode}: {e}");
+        }
+        let kept = eng.forward(&seq[500..], 500).expect("the sequence stays");
+        assert_eq!(eng.prefill(&seq, 0, &[], false).unwrap().first, kept[0]);
+        // That prompt began at 0 with the snapshot's tokens, so it can still be restored.
+        eng.restore(0).expect("restore");
+        assert!(
+            logits_from(&mut eng, long, 401) == want,
+            "mode {mode}: from the first snapshot"
+        );
+        assert!(
+            logits_from(&mut eng, &next, 0) == after_reply,
+            "mode {mode}: a reply read afresh"
+        );
+    }
+}
+
+/// Decoding reaches a slot in the KV cache while the background copy that fills it is still under way: the copy must
+/// not end up over the keys and values written there.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn a_copy_under_way_never_lands_in_the_kv_cache() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    // The first slots begin at position 256, the first that a prompt of 250 tokens leaves free.
+    let max_seq = 256 + LENT_POSITIONS;
+    for mode in 0..3 {
+        // The CPU computes the prompt's experts, so all slots are empty after it. The step then has them all filled,
+        // those in the KV cache last: 118 copies take 80 ms, and a step less than half of that.
+        let run = |lend: i32| {
+            let set = [
+                ("kv_mode", mode),
+                ("lend_kv", lend),
+                ("promote_max", 256),
+                ("pf_split", 2),
+            ];
+            let mut eng = create_lending(&desc, max_seq, 96, &set);
+            let mut all = Vec::new();
+            for from in [0, 1000, 2000] {
+                eng.set_tunables(&tunables(&desc, &set))
+                    .expect("empty slots");
+                let seq = &text[from..from + 300];
+                eng.prefill(&seq[..250], 0, &[], false).expect("prefill");
+                let before = eng.expert_stats().expect("stats").promoted;
+                eng.forward(&seq[250..251], 250).expect("a step");
+                let promoted = eng.expert_stats().expect("stats").promoted - before;
+                assert!(promoted > 118, "{promoted} copies");
+                // Writes position 256 and no other one that the experts had.
+                eng.forward(&seq[251..257], 251).expect("6 columns");
+                eng.forward(&seq[257..267], 257).expect("10 columns");
+                all.push(logits_from(&mut eng, seq, 267));
+            }
+            all
+        };
+        assert!(run(1) == run(0), "kv_mode {mode}");
+    }
+}
+
+/// A sequence that fills the context to the last position takes back all that was lent.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn kv_memory_lent_to_experts_is_there_for_the_last_token() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    let max_seq = 260 + LENT_POSITIONS;
+    assert_ne!(max_seq % 256, 0);
+    for mode in 0..3 {
+        let run = |lend: i32| {
+            let set = [("kv_mode", mode), ("lend_kv", lend)];
+            let mut eng = create_lending(&desc, max_seq, 64, &set);
+            greedy(&mut eng, &text[..100], 48);
+            let n = max_seq - 100;
+            let first = eng
+                .prefill(&text[..n], 0, &[], false)
+                .expect("prefill")
+                .first;
+            let mut seq = [&text[..n], &[first]].concat();
+            decode_by_turns(&mut eng, &mut seq, max_seq);
+            let e = eng.forward(&seq[max_seq..], max_seq).expect_err("full");
+            assert_eq!(e.status, Status::Invalid, "{e}");
+            // And a short one after it lends it again.
+            let again = greedy(&mut eng, &text[..100], 48);
+            (seq, again)
+        };
+        assert_eq!(run(1), run(0), "kv_mode {mode}");
     }
 }
 

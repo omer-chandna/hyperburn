@@ -312,6 +312,49 @@ ak_status finish_promotions(Q4Engine& e, bool wait) {
     return AK_OK;
 }
 
+// ---- The KV cache's memory, which holds experts where no sequence needs it (lend_kv_memory)
+//
+// Only the caller's thread moves the limit, and only between passes: no kernel that waits for the host is queued then,
+// so however long this takes, no wait is given up. An expert that loses its slot needs no copy back, since the files
+// have it, and often RAM.
+
+// Makes positions [0, n) of the KV cache writable, whatever lies there. The only way to do so: every pass and draft
+// asks first. A kernel launched earlier may still read an expert there. It is on the compute stream, before those that
+// will write. Copies are on another one, so they have to end now.
+ak_status reserve_kv(Q4Engine& e, int n) {
+    ExpertManager& ex = e.ex;
+    if (n <= ex.kv_limit) return AK_OK;
+    const int limit = std::min(e.max_seq, (n + kKvStep - 1) / kKvStep * kKvStep);
+    const auto reached = [&](int sl) { return ex.slot_from[sl] < limit && ex.slot_usable(sl); };
+    for (int sl = 0; sl < ex.n_slots; ++sl) {
+        if (!reached(sl)) continue;
+        if (ex.slot_copying[sl]) TRY(finish_promotions(e, true));
+        TRY(ck(cudaEventSynchronize(ex.ev_slot_ready[sl])));  // a copy of another kind of pass
+        ex.empty_slot(sl);
+        e.wide.on_loan[sl] = 0;
+    }
+    ex.kv_limit = limit;
+    return AK_OK;
+}
+
+// Leaves the KV cache the first n positions, if it has more: the sequence does not go further, and what was behind it
+// is given up. Experts may be copied there next, on a stream of their own, so nothing may still use the old entries.
+ak_status release_kv(Q4Engine& e, int n) {
+    ExpertManager& ex = e.ex;
+    const int limit = std::min(e.max_seq, (n + kKvStep - 1) / kKvStep * kKvStep);
+    if (limit >= ex.kv_limit) return AK_OK;
+    if (e.seq_tokens.size() > static_cast<size_t>(limit)) e.seq_tokens.resize(static_cast<size_t>(limit));
+    TRY(ck(cudaStreamSynchronize(e.stream)));
+    ex.kv_limit = limit;
+    return AK_OK;
+}
+
+// For what is about to write keys and values of positions [0, end): that a pass has reserved them.
+ak_status check_reserved(const Q4Engine& e, int end) {
+    if (end <= e.ex.kv_limit) return AK_OK;
+    return hyperburn_fail(HYPERBURN_ERR_DEVICE, "qwen4exp: position %d of the KV cache is not reserved", end - 1);
+}
+
 // An expert of the layer being served that is not in VRAM, and the staging slot holding its weights (-1: none).
 struct Missed {
     int x;

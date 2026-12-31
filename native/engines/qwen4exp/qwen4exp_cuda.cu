@@ -114,7 +114,7 @@ constexpr size_t kLoadChunk = 32ull << 20;    // pinned staging for loading dens
 
 enum { kTPfCols, kTGemvCols, kTLfuAge, kTPinLimit, kTExpertCompute, kTCpuThreads, kTPromoteMax, kTRamMargin,
        kTRamAvailable, kTRefuseVram, kTLookahead, kTLookaheadExtra, kTPfBlock, kTPfSplit, kTSnapshotSlots,
-       kTDraftVocab, kTKvMode, kTKvVramMib, kTCount };
+       kTDraftVocab, kTKvMode, kTKvVramMib, kTLendKv, kTCount };
 
 const char* const kKvModeNames[] = {"fp16", "kv8", "k8v4"};
 
@@ -148,6 +148,9 @@ const char* const kKvModeNames[] = {"fp16", "kv8", "k8v4"};
 // kv_vram_mib (create-only int): VRAM budget in MiB for the KV cache blocks across all attention layers (0 = keep the
 // entire KV cache in VRAM). When > 0 and smaller than the full KV cache, blocks beyond the 2,052-token dense prefix
 // live in pinned RAM and VRAM caches the hottest 4-token blocks (design §4.8). Bit-equal to untiered.
+// lend_kv (create-only) is a test hook: 0 leaves the KV cache's memory unused behind the end of the sequence, where 1
+// keeps experts until the sequence needs it. It does nothing with a KV cache in RAM or with all experts in VRAM, and
+// changes no bit of the output.
 //
 // With expert_compute 1 or 2 the GPU waits at most 1 s (kHandWaitNs) for a layer's missing experts, file reads
 // included: up to 128 of them at 16 columns. On a drive too slow for that a prefill from position 0 runs again as with
@@ -171,6 +174,7 @@ const hyperburn_tunable kTunables[kTCount] = {
     {"draft_vocab", 0, 1024, 1 << 20, kDraftVocabDefault, nullptr},
     {"kv_mode", 2, 0, 2, kKv8, kKvModeNames},
     {"kv_vram_mib", 0, 0, 1 << 20, 0, nullptr},
+    {"lend_kv", 0, 0, 1, 1, nullptr},
 };
 
 hyperburn_status read_tunables(const int32_t* in, std::array<int32_t, kTCount>* out) {
@@ -1165,6 +1169,7 @@ ak_status attn_block(Q4Engine& e, const Layer& L, int layer, int T, int pos0, co
     float* qf = b.o;
     float* ya = b.conv;
 
+    TRY(check_reserved(e, pos0 + T));
     TRY(indexer_keys(e, L, layer, T, pos0, idx_kraw, snaps));
     TRY(gemv(e, L.q, b.cq, b.cd, qg, kHq * 2 * kHd, T));
     TRY(gemv(e, L.k, b.cq, b.cd, kin, kHkv * kHd, T));
@@ -1831,6 +1836,7 @@ ak_status draft_input(const Q4Engine& e, const float* h0, const float* h, int n,
 // are in b.R, their token_embd rows in h_rows and, of a narrow pass, in b.rows. b.mtp_h is that of position pos0 - 1.
 ak_status mtp_fill(Q4Engine& e, int T, int pos0, const Snaps& snaps = {}, int chunk_bc = 0) {
     if (!e.m.cfg.draft_layer) return AK_OK;
+    TRY(check_reserved(e, pos0 + T));
     const int layer = e.m.cfg.n_layers;
     const Layer& L = *e.m.draft_layer();
     const Bufs& b = e.b;
@@ -2225,6 +2231,7 @@ ak_status narrow_moe(Q4Engine& e, HybridPass& hp, bool hybrid, int layer, int T)
 // waits for the host have a limit.
 ak_status pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_out, bool may_wait,
                const Snaps& snaps = {}, bool fill_mtp = true) {
+    TRY(reserve_kv(e, pos0 + T));
     const bool hybrid = may_wait && e.hy.on && T <= kMaxCols;
     if (hybrid) {
         if (e.hy.wide_pool) e.hy.wide_pool->end();
@@ -2284,6 +2291,7 @@ int draft_rows(const Q4Engine& e) { return std::min(e.draft_vocab, e.m.cfg.vocab
 // One column through the whole draft layer: `token` at position pos, with h. Its residual goes to b.R, its logits to
 // b.logits, and their argmax to b.arg as a Draft, or with sampling what is drawn from them. may_wait: as for pass.
 ak_status draft_pass(Q4Engine& e, const float* h, int32_t token, int pos, bool may_wait) {
+    TRY(reserve_kv(e, pos + 1));
     const int layer = e.m.cfg.n_layers;
     const DraftMats& d = e.m.draft;
     const bool hybrid = may_wait && e.hy.on;
@@ -2811,8 +2819,19 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
     e->h_ids = static_cast<int*>(q);
     TRY(pin(sizeof(const uint8_t*) * kMaxGroups * kMaxPairs, "expert pair tables", &q));
     e->h_pair_ptrs = static_cast<const uint8_t**>(q);
+    std::vector<KvArray> lent;
+    for (const Layer& L : e->m.layers) {
+        const auto lend = [&](auto* at, uint64_t values) {
+            if (at && t[kTLendKv] != 0) lent.push_back({reinterpret_cast<uint8_t*>(at), kHkv * values * sizeof(*at)});
+        };
+        lend(L.kc, kHd);  // null: another format, or no attention layer
+        lend(L.vc, kHd);
+        lend(L.kq, kHd);
+        lend(L.vq, kHd);
+        lend(L.vq4, kV4WordsPerHead);
+    }
     TRY(init_experts(e->ex, e->m, e->io, placement, e->copy_stream, free_b, total_b, t[kTRefuseVram] == 3,
-                     overlap_wide ? ws_bytes : 0));
+                     overlap_wide ? ws_bytes : 0, lent, max_seq));
     if (overlap_wide) {
         Arena wa{reinterpret_cast<char*>(e->ex.vram_blob + e->ex.wide_scratch_off), 0};
         carve_scratch(wa, e->m, e->tc, e->bc, max_seq, false, &e->b_wide);
@@ -3012,6 +3031,7 @@ hyperburn_status q_prefill(hyperburn_engine* eng, const int32_t* tokens, int32_t
         e.fill_recorded = false;
         // From here on the attention caches hold no more than the passes that ended have written.
         e.seq_tokens.resize(static_cast<size_t>(start));
+        TRY(release_kv(e, n));
         const hyperburn_snap* next = snaps;
         Snaps here;
         for (int c0 = start; c0 < n; c0 += e.pf_cols) {
@@ -3102,6 +3122,7 @@ hyperburn_status q_set_tunables(hyperburn_engine* eng, const int32_t* tunables) 
         TRY(ck(cudaStreamSynchronize(e.stream)));
         e.fill_recorded = false;
         TRY(finish_promotions(e, true));
+        TRY(release_kv(e, 0));
         TRY(reset_experts(e));
         apply_tunables(e, t);
         return HYPERBURN_OK;
@@ -3171,6 +3192,7 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
             }
         } pool_park{e};
 
+        TRY(reserve_kv(e, e.p + widest));  // also for drafts that will be rejected
         const double began = now_ms();
         double first_ms = 0.0;
         double chain_ms = 0.0;

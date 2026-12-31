@@ -24,7 +24,7 @@ use hyperburn_server::placement::{PlaceRequest, place};
 use hyperburn_server::{
     AppState, Event, ModelSource, ModelSpec, ServeError, ServerConfig, serve_until,
 };
-use hyperburn_sys::engine::{Engine, EngineDesc, NativeEngine};
+use hyperburn_sys::engine::{Engine, EngineDesc, NativeEngine, Status};
 use hyperburn_sys::plugin::CudaPlugin;
 use serde_json::{Value, json};
 
@@ -193,6 +193,53 @@ async fn sessions_through_the_cache_equal_fresh_ones() {
         }
     }
     assert!(total_drafted > 0, "sessions must draft speculatively");
+}
+
+/// Experts move into the KV cache's memory behind a short prompt. The prefixes that lay there are gone: the cache does
+/// not ask for them. If the short prompt went past the cache, the engine refuses them, and the request after that error
+/// starts afresh.
+#[tokio::test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+async fn prefixes_under_experts_are_read_again() {
+    let _gpu = GPU.lock().await;
+    let mut e = create(8192);
+    let text = text();
+    let long = &text[..5000];
+    let short = &text[5000..5300];
+    let points = [400, 4900];
+    const NEW: usize = 48;
+    let go_on = &mut |_: &[i32]| ControlFlow::Continue(());
+    let want = generate(&mut e, &req(long, NEW), go_on)
+        .expect("fresh")
+        .tokens;
+    let want_short = generate(&mut e, &req(short, NEW), go_on)
+        .expect("fresh")
+        .tokens;
+
+    let mut cache = PrefixCache::new(e.info().n_snapshot_slots);
+    let ask = |cache: &mut PrefixCache, e: &mut NativeEngine, prompt: &[i32]| {
+        cache.generate(e, &req(prompt, NEW), &points, &mut |_| {
+            ControlFlow::Continue(())
+        })
+    };
+    for (prompt, finds, want) in [
+        (long, 0, &want),
+        (long, 4900, &want),
+        (short, 0, &want_short),
+        (long, 0, &want),
+    ] {
+        let got = ask(&mut cache, &mut e, prompt).expect("a reply");
+        assert_eq!(got.cached_tokens, finds, "{} tokens", prompt.len());
+        assert_eq!(got.out.tokens, *want, "{} tokens", prompt.len());
+    }
+
+    generate(&mut e, &req(short, NEW), go_on).expect("past the cache");
+    match ask(&mut cache, &mut e, long) {
+        Err(RuntimeError::Engine(err)) => assert_eq!(err.status, Status::Invalid, "{err}"),
+        other => panic!("the engine restored what experts lie over: {other:?}"),
+    }
+    let got = ask(&mut cache, &mut e, long).expect("the cache was cleared");
+    assert_eq!((got.cached_tokens, got.out.tokens), (0, want));
 }
 
 struct Qwen4;

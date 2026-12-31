@@ -8,6 +8,7 @@
 #include "ram_cache.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +23,7 @@ namespace {
 constexpr int kExpGroup = 16;           // fallback VRAM slots when placement->vram_expert_bytes == 0
 constexpr int kFileStage = 16;          // pinned staging slots (ring)
 constexpr uint64_t kRamChunkMax = 256ull << 20;  // the RAM tier is allocated in chunks of at most this size
+constexpr int kKvStep = 256;            // positions the KV cache takes back at a time from the experts
 
 // Host memory the process must still be able to get after each large allocation. The CUDA driver allocates in most
 // calls and does not survive a refusal: cuEventCreate, for one, then writes to a null pointer. The first passes of an
@@ -101,6 +103,10 @@ struct ExpertManager {
     std::vector<uint8_t*> slot_at;            // [n_slots], where the slot begins
     std::vector<uint64_t> slot_cap;           // [n_slots], slot capacity in bytes (aligned)
     std::vector<uint8_t> slot_borrowable;     // [n_slots], 1 if slot overlaps the wide-pass scratch tail
+    // [n_slots], of a slot in the KV cache (lend_kv_memory) the first position whose keys or values lie in it, else
+    // INT_MAX. The KV cache has positions [0, kv_limit) to itself: only reserve_kv and release_kv change that.
+    std::vector<int> slot_from;
+    int kv_limit = 0;
     std::vector<uint64_t> size_classes;       // sorted ascending distinct capacities in the pool
     uint64_t wide_scratch_off = 0;            // byte offset in vram_blob of overlapped wide scratch (0 = none)
     uint64_t wide_scratch_bytes = 0;          // size of overlapped wide scratch in vram_blob (0 = none)
@@ -155,8 +161,10 @@ struct ExpertManager {
         return 0;
     }
     // Whether slot `sl` can currently hold an expert (borrowable tail slots that begin before wide_borrowed_end are
-    // unavailable during wide_pass; non-overlapping borrowable slots remain warm and active).
+    // unavailable during wide_pass; non-overlapping borrowable slots remain warm and active). Nor can one in memory
+    // that the KV cache needs.
     bool slot_usable(int sl) const {
+        if (slot_from[sl] < kv_limit) return false;
         return !wide_borrowed_end || !slot_borrowable[sl] || slot_at[sl] >= wide_borrowed_end;
     }
     // Number of currently usable VRAM slots in the size class that fits `bytes`.
@@ -389,6 +397,69 @@ void stage_ram(ExpertManager& ex, size_t key, uint64_t bytes, int fi) {
     std::memcpy(ex.h_fstage[fi], ex.ram.find(key), bytes);
 }
 
+// An array of the KV cache: `stride` bytes for each position, from 0 on.
+struct KvArray {
+    uint8_t* at;
+    uint64_t stride;
+};
+
+// Adds slots for experts in the KV cache's arrays of max_seq positions, of which a sequence uses the first ones. Each
+// array has as many as fit, packed from its far end, which a sequence reaches last. The size classes share them by
+// their layers in the trunk, and at every distance from the end, so that a growing sequence takes from all classes
+// alike. They come after the other slots, and those that last longest first: empty slots are filled in this order, by
+// a pass's most used experts first.
+void lend_kv_memory(ExpertManager& ex, const Model& m, const std::vector<KvArray>& arrays, int max_seq) {
+    struct Class {
+        uint64_t cap;
+        int layers = 0, room = 0, lent = 0;  // room: experts that have no slot yet
+    };
+    std::vector<Class> classes;
+    for (const uint64_t cap : ex.size_classes) classes.push_back({cap});
+    for (int l = 0; l < m.expert_layers(); ++l) {
+        const uint64_t cap = ex.slot_class(layer_expert_bytes(m.layers[l]));
+        for (Class& c : classes) {
+            if (c.cap != cap) continue;
+            if (l < m.cfg.n_layers) ++c.layers;
+            c.room += kNExp;
+        }
+    }
+    for (const uint64_t cap : ex.slot_cap) {
+        for (Class& c : classes) c.room -= c.cap == cap ? 1 : 0;
+    }
+    struct Slot {
+        uint8_t* at;
+        uint64_t cap;
+        int from;
+    };
+    std::vector<Slot> slots;
+    std::vector<uint64_t> left;  // of each array, the bytes before its slots
+    for (const KvArray& a : arrays) left.push_back(a.stride * static_cast<uint64_t>(max_seq));
+    for (bool added = true; added;) {
+        added = false;
+        for (size_t i = 0; i < arrays.size(); ++i) {
+            Class* next = nullptr;  // of those that fit, the one with the fewest for its layers
+            for (Class& c : classes) {
+                if (c.cap > left[i] || c.room <= 0 || c.layers == 0) continue;
+                if (!next || (c.lent + 1) * next->layers < (next->lent + 1) * c.layers) next = &c;
+            }
+            if (!next) continue;
+            left[i] = (left[i] - next->cap) / 256 * 256;
+            slots.push_back({arrays[i].at + left[i], next->cap, static_cast<int>(left[i] / arrays[i].stride)});
+            ++next->lent;
+            --next->room;
+            added = true;
+        }
+    }
+    std::stable_sort(slots.begin(), slots.end(), [](const Slot& a, const Slot& b) { return a.from > b.from; });
+    for (const Slot& s : slots) {
+        ex.slot_at.push_back(s.at);
+        ex.slot_cap.push_back(s.cap);
+        ex.slot_borrowable.push_back(0);
+        ex.slot_from.push_back(s.from);
+    }
+    ex.n_slots = static_cast<int>(ex.slot_at.size());
+}
+
 // Fills the first empty slots of each size class with the experts whose tier is VRAM, as far as they fit. If it fails,
 // the slots filled so far hold what they say: their copies have ended.
 ak_status preload_slots(ExpertManager& ex, const Model& m, const hyperburn_host_io& io, cudaStream_t copy_stream) {
@@ -429,10 +500,11 @@ ak_status preload_slots(ExpertManager& ex, const Model& m, const hyperburn_host_
 }
 
 // Initializes the VRAM slot cache (or full VRAM preload) and the staging ring. The RAM tier is left to load_ram_tier:
-// until then its experts read as misses of the file tier.
+// until then its experts read as misses of the file tier. kv: the arrays of the KV cache whose free memory may hold
+// experts, none if it has to stay as it is.
 ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_io& io, const hyperburn_placement* pl,
                        cudaStream_t copy_stream, size_t free_b, size_t total_b, bool refuse_vram,
-                       uint64_t wide_scratch_bytes = 0) {
+                       uint64_t wide_scratch_bytes, const std::vector<KvArray>& kv, int max_seq) {
     const int NL = m.expert_layers();
     const size_t total_ex = static_cast<size_t>(NL) * kNExp;
     ex.home_tier.assign(total_ex, HYPERBURN_TIER_FILE);
@@ -674,6 +746,8 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
     }
     TRY(alloc_vram(ex.vram_bytes, &ex.vram_blob, refuse_vram));
     for (const uint64_t off : slot_off) ex.slot_at.push_back(ex.vram_blob + off);
+    ex.slot_from.assign(ex.slot_at.size(), INT_MAX);
+    if (!ex.full_preload) lend_kv_memory(ex, m, kv, max_seq);
 
     // 3. Allocate the pinned staging ring + timing events.
     void* q = nullptr;
