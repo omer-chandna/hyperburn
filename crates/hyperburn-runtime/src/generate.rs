@@ -220,7 +220,8 @@ pub fn generate_with<E: Engine>(
     costs: &mut Costs,
     on_tokens: &mut dyn FnMut(&[i32]) -> ControlFlow<()>,
 ) -> Result<GenOutput, RuntimeError> {
-    let mut policy = Policy::with_costs(e.info(), std::mem::take(costs));
+    let sampled = req.sampling.is_some_and(|s| !s.is_greedy());
+    let mut policy = Policy::with_costs(e.info(), std::mem::take(costs), sampled);
     let out = decode(e, req, &mut policy, on_tokens);
     *costs = policy.into_costs();
     out

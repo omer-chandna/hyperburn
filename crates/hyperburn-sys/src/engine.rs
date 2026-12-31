@@ -287,6 +287,13 @@ pub struct Sampling {
     pub seed: u64,
 }
 
+impl Sampling {
+    /// Whether these settings select greedy decoding.
+    pub fn is_greedy(&self) -> bool {
+        self.temperature == 0.0 || self.top_p == 0.0 || self.top_k == 1
+    }
+}
+
 /// A snapshot taken during prefill: the prefix `[0, pos)` goes into `slot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Snap {

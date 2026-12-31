@@ -118,7 +118,7 @@ pub fn expect_geo(a: f32, k: usize) -> f32 {
 }
 
 /// One round's plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub kind: RoundKind,
     /// Drafts: MTP drafts for [`RoundKind::Mtp`], lookup drafts otherwise.
@@ -129,6 +129,8 @@ pub struct Plan {
     pub at: usize,
     /// Match-length bucket of the lookup (lookup kinds only).
     pub bucket: usize,
+    /// Where the draft head stops ([`RoundIn::keep_above`]).
+    pub keep_above: f32,
 }
 
 impl Plan {
@@ -142,7 +144,7 @@ impl Plan {
                 k: 0,
                 k_mtp: self.k,
                 lookup: Vec::new(),
-                keep_above: 0.0,
+                keep_above: self.keep_above,
             },
             RoundKind::Lookup => RoundIn {
                 g,
@@ -150,7 +152,7 @@ impl Plan {
                 k: self.k,
                 k_mtp: 0,
                 lookup: h[self.at..self.at + self.k].to_vec(),
-                keep_above: 0.0,
+                keep_above: self.keep_above,
             },
             RoundKind::LookupGated => RoundIn {
                 g,
@@ -158,7 +160,7 @@ impl Plan {
                 k: self.k,
                 k_mtp: self.k_mtp,
                 lookup: h[self.at..self.at + self.k].to_vec(),
-                keep_above: 0.0,
+                keep_above: self.keep_above,
             },
         }
     }
@@ -180,14 +182,15 @@ impl Policy {
     /// The policy for an engine: the one that learns what a column costs if the engine has routed experts or no draft
     /// head, and [`Policy::new`] otherwise.
     pub fn new_for(info: &ModelInfo) -> Self {
-        Self::with_costs(info, Costs::default())
+        Self::with_costs(info, Costs::default(), false)
     }
 
     /// [`Policy::new_for`] with what earlier requests on the same engine have learned ([`Policy::into_costs`]).
-    pub fn with_costs(info: &ModelInfo, costs: Costs) -> Self {
+    /// `sampled`: the request samples, so how sure the draft head is means something else.
+    pub fn with_costs(info: &ModelInfo, costs: Costs, sampled: bool) -> Self {
         let learned = info.routed_experts || !info.has_mtp;
         Self {
-            learned: learned.then(|| Box::new(Learned::new(info.has_mtp, costs))),
+            learned: learned.then(|| Box::new(Learned::new(info.has_mtp, costs, sampled))),
             ..Self::new()
         }
     }
@@ -286,6 +289,7 @@ impl Policy {
             k_mtp,
             at,
             bucket: lb,
+            keep_above: 0.0,
         }
     }
 
@@ -405,7 +409,8 @@ mod tests {
                 k: 7,
                 k_mtp: 0,
                 at: 0,
-                bucket: 0
+                bucket: 0,
+                keep_above: 0.0,
             }
         );
         assert_eq!(plan.round_in(&h).k_mtp, 7);
@@ -467,6 +472,7 @@ mod tests {
             k_mtp: 0,
             at: 0,
             bucket: 0,
+            keep_above: 0.0,
         };
         // Two of three drafts accepted (n = 3).
         p.learn(&plan, &out(3, false, 4.0, 6.0, 30.0), 3);
@@ -496,6 +502,7 @@ mod tests {
             k_mtp: 5,
             at: 0,
             bucket: 1,
+            keep_above: 0.0,
         };
         // One of four drafts accepted: one up step, one down step.
         p.learn(&plan, &out(4, false, 1.0, 0.0, 26.0), 2);

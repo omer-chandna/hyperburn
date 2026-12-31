@@ -11,6 +11,11 @@
 //!   depends on the text, and a request need not start by measuring. The newest samples count most. One slow pass counts
 //!   for at most half more than usual. What was not measured for long goes back to what the other widths suggest.
 //! - **Acceptance** belongs to the text and starts anew with each request, from the same values as for `qwen35`.
+//! - **Doubt** ([`Trust`]). The draft head says how sure it is of each draft. A column pays if its draft counts, which
+//!   means that it and all before it are right, with a greater probability than the tokens per ms of the plan times the
+//!   ms of a column. The engine drops the drafts below that ([`Plan::keep_above`]), so a plan's drafts are the most
+//!   there may be. How often drafts counted for how sure the head was belongs to the engine, as the times do, but is
+//!   not the same for greedy and for sampled drafts. A head that proves to know nothing is not stopped.
 //! - **Trying again.** The plan is the one with the most expected tokens per ms by the evidence so far. Evidence gets old
 //!   while its drafts are not made. If a plan were better with the old evidence set aside, it is tried, and what that
 //!   may cost is paid from a budget of [`TRY_SHARE`] of the time spent.
@@ -48,6 +53,13 @@ const PRIOR_WEIGHT: f32 = 2.0;
 const EVIDENCE: f32 = 9.0;
 /// What is left of the weight of such evidence after a round that adds none.
 const EVIDENCE_AGING: f32 = 0.97;
+/// Classes of drafts by how sure the head is of them.
+const CLASSES: usize = 8;
+/// The weight of the head's own word about a class, in drafts.
+const WORD_WEIGHT: f32 = 8.0;
+/// What is left of the weight of drafts seen after a round with drafts of the head. So what a class was once found to be
+/// is forgotten if its drafts are not made any more.
+const TRUST_AGING: f32 = 0.998;
 /// The share of the time that may be lost by trying again.
 const TRY_SHARE: f32 = 0.0125;
 /// The share of the time that drafts may cost altogether, against plain steps.
@@ -113,7 +125,105 @@ impl Times {
     }
 }
 
-/// What the rounds of an engine have cost, by the times it reported. One value belongs to one engine.
+/// How often drafts of one kind counted: that they and all before them were right.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Seen {
+    share: f32,
+    /// The drafts it is the share of, the older the less they weigh.
+    drafts: f32,
+}
+
+impl Seen {
+    fn add(&mut self, counted: f32) {
+        self.drafts += 1.0;
+        self.share += (counted - self.share) / self.drafts;
+    }
+
+    /// The share together with what is assumed without drafts, and the weight of both.
+    fn with(&self, word: f32) -> (f32, f32) {
+        let weight = self.drafts + WORD_WEIGHT;
+        let share = (self.share * self.drafts + word * WORD_WEIGHT) / weight;
+        (share, weight)
+    }
+}
+
+/// What the draft head's own probabilities are worth.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Trust {
+    /// The drafts by how sure the head was that they count: the product of the probabilities it gave them and those
+    /// before. The classes are equal parts of 0 to 1.
+    classes: [Seen; CLASSES],
+    /// The same drafts by their places in the chain, from 1 on.
+    places: [Seen; K_MAX_COLS],
+    /// By how much the classes tell better than the places which drafts count, in squares of what each was wrong by.
+    /// Below 0, the head knows nothing that its drafts' places do not tell.
+    gain: f32,
+}
+
+impl Trust {
+    /// The middle of a class, which is what the head says of its drafts.
+    fn middle(class: usize) -> f32 {
+        (class as f32 + 0.5) / CLASSES as f32
+    }
+
+    /// The drafts of a round: the probabilities the head gave them, how many of them were right.
+    fn add(&mut self, given: &[f32], right: usize) {
+        for seen in self.classes.iter_mut().chain(&mut self.places) {
+            seen.drafts *= TRUST_AGING;
+        }
+        self.gain *= TRUST_AGING;
+        let mut sure = 1.0;
+        for (place, p) in (1..).zip(given) {
+            sure *= p;
+            let counted = f32::from(u8::from(place <= right));
+            // What is no number is in class 0.
+            let c = ((sure * CLASSES as f32) as usize).min(CLASSES - 1);
+            let by_class = self.classes[c].with(Self::middle(c)).0;
+            let by_place = self.places[place].with(DRAFT_PRIOR.powi(place as i32)).0;
+            self.gain += (by_place - counted).powi(2) - (by_class - counted).powi(2);
+            self.classes[c].add(counted);
+            self.places[place].add(counted);
+        }
+    }
+
+    /// How sure the head must be of a draft for it to count with probability `p`: on the line from (0, 0) through the
+    /// middles of the classes to (1, 1). 0 if the head knows nothing.
+    fn least(&self, p: f32) -> f32 {
+        if self.gain < 0.0 {
+            return 0.0;
+        }
+        // Classes that seem worse than those below them are made one with them: share, weight, number of classes.
+        let mut runs: Vec<(f32, f32, usize)> = Vec::with_capacity(CLASSES);
+        for (c, seen) in self.classes.iter().enumerate() {
+            let (share, weight) = seen.with(Self::middle(c));
+            let mut run = (share, weight, 1);
+            while let Some(&(share, weight, n)) = runs.last()
+                && share >= run.0
+            {
+                let both = weight + run.1;
+                run = ((share * weight + run.0 * run.1) / both, both, n + run.2);
+                runs.pop();
+            }
+            runs.push(run);
+        }
+        let shares = runs.iter().flat_map(|r| std::iter::repeat_n(r.0, r.2));
+        let points = shares
+            .enumerate()
+            .map(|(c, share)| (Self::middle(c), share));
+        let mut before = (0.0, 0.0);
+        for at in points.chain([(1.0, 1.0)]) {
+            if p <= at.1 {
+                return before.0 + (at.0 - before.0) * (p - before.1) / (at.1 - before.1);
+            }
+            before = at;
+        }
+        // More than certain: no draft pays.
+        p
+    }
+}
+
+/// What the rounds of an engine have cost, by the times it reported, and how far its draft head can be trusted. One
+/// value belongs to one engine.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Costs {
     /// Rounds learned from.
@@ -124,6 +234,8 @@ pub struct Costs {
     first: Times,
     step: Times,
     fill: Times,
+    /// For greedy drafts and for sampled ones.
+    trust: [Trust; 2],
 }
 
 /// The times that plans are made with, in ms.
@@ -133,6 +245,8 @@ struct Estimate {
     first: f32,
     step: f32,
     fill: f32,
+    /// A further column of the verify pass.
+    column: f32,
 }
 
 impl Costs {
@@ -177,6 +291,7 @@ impl Costs {
             first,
             step: of(&self.step).unwrap_or(first),
             fill: of(&self.fill).unwrap_or(0.0),
+            column: b,
         })
     }
 
@@ -255,8 +370,12 @@ pub(crate) struct Learned {
     /// The engine has a draft head, or it verifies the caller's drafts.
     drafts: bool,
     pub(crate) rounds: bool,
-    /// By the draft's place in the chain, from 1 on.
+    /// Which of [`Costs::trust`] applies.
+    sampled: bool,
+    /// By the draft's place in the chain, from 1 on: that it was kept and right, if the one before it was.
     acc: [Evidence; K_MAX_COLS],
+    /// Likewise, that it was kept, if the one before it was. So a column was made for it.
+    kept: [Evidence; K_MAX_COLS],
     la: [Evidence; LA_BUCKETS],
     /// Milliseconds that trying again may still cost.
     budget: f32,
@@ -280,12 +399,14 @@ impl Choice {
 }
 
 impl Learned {
-    pub(crate) fn new(has_mtp: bool, costs: Costs) -> Self {
+    pub(crate) fn new(has_mtp: bool, costs: Costs, sampled: bool) -> Self {
         Self {
             costs,
             drafts: has_mtp,
             rounds: true,
+            sampled,
             acc: [Evidence::default(); K_MAX_COLS],
+            kept: [Evidence::default(); K_MAX_COLS],
             la: [Evidence::default(); LA_BUCKETS],
             budget: 0.0,
             lead: None,
@@ -305,6 +426,21 @@ impl Learned {
             tokens += run;
         }
         tokens
+    }
+
+    /// The time of a round of up to `k` drafts of the draft head, of which some are not kept.
+    fn mtp_ms(&self, e: &Estimate, k: usize) -> f32 {
+        if k == 0 {
+            return e.verify[1] + e.fill;
+        }
+        // reach: the probability that the drafts before this one were kept, so that it is made.
+        let (mut ms, mut reach) = (e.first - e.step, 1.0);
+        for i in 1..=k {
+            let kept = reach * self.kept[i].given(1.0);
+            ms += reach * e.step + (reach - kept) * e.verify[i];
+            reach = kept;
+        }
+        ms + reach * e.verify[k + 1]
     }
 
     fn lookup_share(&self, bucket: usize, how: Reading) -> f32 {
@@ -342,12 +478,9 @@ impl Learned {
                 k_mtp: 0,
                 at: 0,
                 bucket: 0,
+                keep_above: 0.0,
             },
-            ms: e.verify[k + 1]
-                + match k {
-                    0 => e.fill,
-                    _ => e.first + (k - 1) as f32 * e.step,
-                },
+            ms: self.mtp_ms(e, k),
             tokens: self.expect_mtp(k, how),
         };
         let mut best = mtp(0);
@@ -379,6 +512,7 @@ impl Learned {
                     k_mtp,
                     at,
                     bucket,
+                    keep_above: 0.0,
                 },
                 ms: e.verify[l + 1] + if gated { e.first } else { e.fill },
                 tokens: Self::expect_lookup(p, l),
@@ -390,6 +524,18 @@ impl Learned {
         best
     }
 
+    /// The plan with the doubt at which the draft head is to stop, if a round gives `rate` tokens per ms.
+    fn stopping(&self, plan: Plan, e: &Estimate, rate: f32) -> Plan {
+        if plan.k == 0 || plan.kind == RoundKind::Lookup {
+            return plan;
+        }
+        let trust = &self.costs.trust[usize::from(self.sampled)];
+        Plan {
+            keep_above: trust.least(rate * e.column),
+            ..plan
+        }
+    }
+
     /// Plans as [`crate::policy::Policy::plan`] does.
     pub(crate) fn plan(&mut self, h: &[i32], room: usize, max_k: usize) -> Plan {
         let max_k = max_k.min(room);
@@ -399,6 +545,7 @@ impl Learned {
             k_mtp: 0,
             at: 0,
             bucket: 0,
+            keep_above: 0.0,
         };
         let Some(e) = self.costs.estimate() else {
             return plain;
@@ -439,10 +586,11 @@ impl Learned {
             };
             let loss = (other.ms - proven / best.rate()).max(0.0);
             if self.pay(loss, limit) {
-                return other.plan;
+                return self.stopping(other.plan, &e, best.rate());
             }
         }
-        best.plan
+        let rate = best.rate();
+        self.stopping(best.plan, &e, rate)
     }
 
     /// Takes a loss from the budget if it is there. One that is more than can be saved up needs a full budget, and is
@@ -464,10 +612,11 @@ impl Learned {
             _ if out.gate_rejected => plan.k_mtp,
             _ => 0,
         };
-        let chained = if asked > 0 {
-            out.k.saturating_sub(1)
-        } else {
-            0
+        // One more was made if the head stopped.
+        let chained = match asked {
+            0 => 0,
+            _ if plan.keep_above > 0.0 && out.k < asked => out.k,
+            _ => out.k.saturating_sub(1),
         };
         self.costs.learn(out, asked > 0 || gate, chained);
 
@@ -489,7 +638,8 @@ impl Learned {
         }
 
         let got = n - 1;
-        for e in self.acc.iter_mut().chain(&mut self.la) {
+        let of_drafts = self.acc.iter_mut().chain(&mut self.kept);
+        for e in of_drafts.chain(&mut self.la) {
             e.idle = e.idle.saturating_add(1);
         }
         if from_lookup {
@@ -500,9 +650,15 @@ impl Learned {
                 self.acc[1].add(got > 0);
             }
         } else {
-            // A draft that was asked for and could not be made is as good as a wrong one.
+            // A draft that was asked for and was not kept or could not be made is as good as a wrong one.
             for (i, e) in self.acc[1..=(got + 1).min(asked)].iter_mut().enumerate() {
                 e.add(i < got);
+            }
+            for (i, e) in self.kept[1..=(out.k + 1).min(asked)].iter_mut().enumerate() {
+                e.add(i < out.k);
+            }
+            if asked > 0 {
+                self.costs.trust[usize::from(self.sampled)].add(&out.draft_p[1..], got);
             }
         }
     }
@@ -523,6 +679,21 @@ mod tests {
     const FILL_MS: f32 = 0.2;
     const MAX_K: usize = K_MAX_COLS - 1;
 
+    /// What the draft head says about its drafts.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Says {
+        /// Nothing, and it never stops. A draft is right as often as its place says.
+        Nothing,
+        /// How likely the draft is right, which differs from one to the next ([`Sim::likely`]).
+        Truth,
+        /// Numbers that have nothing to do with it.
+        Noise,
+        /// Far too much: a third of the doubt there is.
+        TooMuch,
+        /// What is true, to a policy that does not listen.
+        Unheard,
+    }
+
     /// An engine whose passes take what `pass_ms` says, on a text whose drafts are right as often as given.
     struct Sim {
         rng: u64,
@@ -534,6 +705,7 @@ mod tests {
         stalls: f32,
         /// P(an MTP draft is right | those before it are), by its place from 0 on.
         right: fn(usize) -> f32,
+        says: Says,
         /// P(a lookup's draft is right | those before it are), or no lookup ever finds anything.
         lookup: Option<f32>,
         has_mtp: bool,
@@ -560,6 +732,7 @@ mod tests {
                 noise: 0.0,
                 stalls: 0.0,
                 right,
+                says: Says::Nothing,
                 lookup: None,
                 has_mtp: true,
                 h: vec![0],
@@ -593,6 +766,38 @@ mod tests {
             (self.rng >> 40) as f32 / (1u64 << 24) as f32
         }
 
+        /// P(the next draft is right | those before it are), where that differs from draft to draft: most are nearly
+        /// certain, and the others are anything.
+        fn likely(&mut self) -> f32 {
+            if self.random() < 0.65 {
+                0.96
+            } else {
+                0.8 * self.random()
+            }
+        }
+
+        /// A chain of up to `k` drafts: the probabilities the head gives those it keeps, how many of them are right, and
+        /// how many it made.
+        fn chain(&mut self, k: usize, keep_above: f32) -> (Vec<f32>, usize, usize) {
+            let (mut told, mut got, mut all) = (Vec::new(), 0, 1.0);
+            for made in 1..=k {
+                let likely = self.likely();
+                let p = match self.says {
+                    Says::Noise => self.random(),
+                    Says::TooMuch => 1.0 - (1.0 - likely) / 3.0,
+                    _ => likely,
+                };
+                let right = self.random() < likely;
+                all *= p;
+                if all < keep_above && self.says != Says::Unheard {
+                    return (told, got, made);
+                }
+                got += usize::from(right && got == told.len());
+                told.push(p);
+            }
+            (told, got, k)
+        }
+
         fn pass(&mut self, t: usize) -> f32 {
             let noise = 1.0 + self.noise * (2.0 * self.random() - 1.0);
             let stall = if self.random() < self.stalls {
@@ -623,25 +828,28 @@ mod tests {
                         k = plan.k_mtp;
                     }
                 }
-                if !from_lookup {
+                let mut draft_p = vec![0.0; k + 1];
+                let mut made = if from_lookup { 0 } else { k };
+                if !from_lookup && self.says != Says::Nothing {
+                    let told;
+                    (told, got, made) = self.chain(k, plan.keep_above);
+                    k = told.len();
+                    draft_p = [vec![0.0], told].concat();
+                } else if !from_lookup {
                     while got < k && self.random() < (self.right)(got) {
                         got += 1;
                     }
                 }
                 assert!(k <= MAX_K && (self.has_mtp || from_lookup || k == 0));
-                let head = gated || (!from_lookup && k > 0);
+                let head = gated || made > 0;
                 let out = RoundOut {
                     k,
                     gate_rejected: gated && !from_lookup,
                     target: vec![0; k + 1],
                     draft: vec![0; k + 1],
-                    draft_p: vec![0.0; k + 1],
+                    draft_p,
                     first_ms: if head { FIRST_MS } else { FILL_MS },
-                    chain_ms: if from_lookup {
-                        0.0
-                    } else {
-                        STEP_MS * k.saturating_sub(1) as f32
-                    },
+                    chain_ms: STEP_MS * made.saturating_sub(1) as f32,
                     verify_ms: self.pass(k + 1),
                 };
                 p.learn(&plan, &out, got + 1);
@@ -775,6 +983,71 @@ mod tests {
         }
     }
 
+    /// ms per token of eight texts whose drafts differ in how likely they are, in the first 512 tokens (some 200 rounds)
+    /// and in 4096 after them.
+    fn told(says: Says) -> (f64, f64) {
+        let (mut first, mut late) = (0.0, 0.0);
+        for seed in 1..=8 {
+            let mut s = Sim::new(seed, |_| 0.0);
+            (s.says, s.noise) = (says, 0.1);
+            let mut p = s.policy();
+            first += s.run(&mut p, 512) / 8.0;
+            late += s.run(&mut p, 4096) / 8.0;
+        }
+        println!("{says:?}: {first:.3}, then {late:.3} ms a token");
+        (first, late)
+    }
+
+    /// A head that tells which drafts are likely gains over the best fixed number of drafts, from the start.
+    #[test]
+    fn a_head_that_knows_its_doubts_is_faster() {
+        // The mean of Sim::likely, and each draft's is drawn anew.
+        let (best, k) = best_fixed(dear, |_| 0.65 * 0.96 + 0.35 * 0.4);
+        let (first, late) = told(Says::Truth);
+        println!("{k} drafts: {best:.3}");
+        assert!(first < 0.96 * best && late < 0.93 * best);
+    }
+
+    /// One that says anything costs next to nothing against one that is not listened to.
+    #[test]
+    fn a_head_that_says_anything_costs_little() {
+        let (_, unheard) = told(Says::Unheard);
+        let (_, late) = told(Says::Noise);
+        assert!(late < 1.01 * unheard);
+    }
+
+    /// One that is too sure throughout is as good as one that is right, once some 200 rounds have shown it.
+    #[test]
+    fn a_head_that_is_too_sure_is_corrected() {
+        let (_, truth) = told(Says::Truth);
+        let (_, late) = told(Says::TooMuch);
+        assert!(late < 1.02 * truth);
+    }
+
+    /// Before any draft, the head is taken at its word. Afterwards its word is what was seen of it, a likelier draft never
+    /// has to be less sure, and probabilities of 0 or 1 or that are no number leave a number.
+    #[test]
+    fn trust_begins_with_the_heads_word() {
+        let mut t = Trust::default();
+        for p in [0.0, 0.03, 0.3, 0.5, 0.9, 1.0, 1.5] {
+            assert!((t.least(p) - p).abs() < 1e-6, "{p}: {}", t.least(p));
+        }
+        // Drafts of which the head is sure to 0.7 count in one case of four; those from 0.875 on always do.
+        for i in 0..400 {
+            t.add(&[0.7], usize::from(i % 4 == 0));
+            t.add(&[0.99], 1);
+        }
+        assert!(t.least(0.2) < 0.7 && t.least(0.4) > 0.7 && t.least(0.9) < 1.0);
+        for given in [f32::NAN, 0.0, 1.0, f32::INFINITY, -1.0] {
+            t.add(&[given; MAX_K], 3);
+        }
+        let least: Vec<f32> = (0..=20).map(|i| t.least(i as f32 / 20.0)).collect();
+        assert!(
+            least.is_sorted() && least[0] >= 0.0 && least[20] <= 1.0,
+            "{least:?}"
+        );
+    }
+
     /// The first round is a plain step, whose time is all that the second one needs. A request on an engine that has
     /// run before starts with drafts.
     #[test]
@@ -808,7 +1081,7 @@ mod tests {
             routed_experts,
             decodes_as_prefill: true,
         };
-        let mut next = Policy::with_costs(&info(true), costs);
+        let mut next = Policy::with_costs(&info(true), costs, false);
         assert!(next.plan(&s.h, 100, MAX_K).k > 0);
         // Without routed experts it is the policy of qwen35.
         assert_eq!(Policy::new_for(&info(false)), Policy::new());
@@ -942,7 +1215,7 @@ mod tests {
     /// zero.
     #[test]
     fn zero_and_non_finite_timings_do_not_produce_nan() {
-        let mut l = Learned::new(true, Costs::default());
+        let mut l = Learned::new(true, Costs::default(), false);
         let plain = l.plan(&[1, 2, 3], 64, MAX_K);
         let mk = |verify_ms: f32, first_ms: f32, chain_ms: f32, k: usize| RoundOut {
             k,
