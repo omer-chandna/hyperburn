@@ -2133,7 +2133,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
                 }
             }
             e.b = e.b_narrow;
-            e.ex.wide_borrowed_end = 0;
+            e.ex.wide_borrowed_end = nullptr;
         }
     } guard{e};
     int max_bn = kMaxCols;
@@ -2149,10 +2149,10 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
                                 static_cast<unsigned long long>(needed),
                                 static_cast<unsigned long long>(ex.wide_scratch_bytes));
         }
-        const uint64_t borrow_end = ex.wide_scratch_off + needed;
+        const uint8_t* borrow_end = ex.vram_blob + ex.wide_scratch_off + needed;
         TRY(ck(cudaStreamSynchronize(e.stream)));
         for (int sl = 0; sl < ex.n_slots; ++sl) {
-            if (ex.slot_borrowable[sl] && ex.slot_off[sl] < borrow_end) {
+            if (ex.slot_borrowable[sl] && ex.slot_at[sl] < borrow_end) {
                 ex.empty_slot(sl);
                 w.on_loan[sl] = 0;
             }

@@ -98,13 +98,13 @@ struct ExpertManager {
     bool full_preload = false;
     uint64_t slot_stride = 0;  // largest trunk slot size (bytes) in dynamic mode
     int n_slots = 0;
-    std::vector<uint64_t> slot_off;           // [n_slots], byte offset in vram_blob
+    std::vector<uint8_t*> slot_at;            // [n_slots], where the slot begins
     std::vector<uint64_t> slot_cap;           // [n_slots], slot capacity in bytes (aligned)
     std::vector<uint8_t> slot_borrowable;     // [n_slots], 1 if slot overlaps the wide-pass scratch tail
     std::vector<uint64_t> size_classes;       // sorted ascending distinct capacities in the pool
     uint64_t wide_scratch_off = 0;            // byte offset in vram_blob of overlapped wide scratch (0 = none)
     uint64_t wide_scratch_bytes = 0;          // size of overlapped wide scratch in vram_blob (0 = none)
-    uint64_t wide_borrowed_end = 0;           // exclusive byte offset in vram_blob currently borrowed by wide_pass (0 = none)
+    const uint8_t* wide_borrowed_end = nullptr;  // where the part that wide_pass has borrowed ends (null = none)
     std::vector<const uint8_t*> preload_ptr;  // [n_layers * kNExp] when full_preload
     std::vector<int> slot_of;                 // [n_layers * kNExp]: current slot index or -1
     std::vector<int> owner_layer;             // [n_slots]
@@ -154,10 +154,10 @@ struct ExpertManager {
         }
         return 0;
     }
-    // Whether slot `sl` can currently hold an expert (borrowable tail slots overlapping [wide_scratch_off, wide_borrowed_end)
-    // are unavailable during wide_pass; non-overlapping borrowable slots remain warm and active).
+    // Whether slot `sl` can currently hold an expert (borrowable tail slots that begin before wide_borrowed_end are
+    // unavailable during wide_pass; non-overlapping borrowable slots remain warm and active).
     bool slot_usable(int sl) const {
-        return wide_borrowed_end == 0 || !slot_borrowable[sl] || slot_off[sl] >= wide_borrowed_end;
+        return !wide_borrowed_end || !slot_borrowable[sl] || slot_at[sl] >= wide_borrowed_end;
     }
     // Number of currently usable VRAM slots in the size class that fits `bytes`.
     int class_slots(uint64_t bytes) const {
@@ -171,8 +171,8 @@ struct ExpertManager {
     }
     // Whether experts of that many bytes can be in VRAM.
     bool cacheable(uint64_t bytes) const { return full_preload || bytes <= slot_stride; }
-    uint8_t* slot_mut(int sl) const { return vram_blob + slot_off[sl]; }
-    const uint8_t* slot_ptr(int sl) const { return vram_blob + slot_off[sl]; }
+    uint8_t* slot_mut(int sl) const { return slot_at[sl]; }
+    const uint8_t* slot_ptr(int sl) const { return slot_at[sl]; }
 
     // Counts one lookup of an expert, one for each pass that uses it; every `age` lookups all counts are halved (0 = never).
     void touch(size_t k, int age) {
@@ -497,7 +497,8 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
     ex.full_preload = (n_vram_pre == total_ex);
     ex.wide_scratch_off = 0;
     ex.wide_scratch_bytes = 0;
-    ex.wide_borrowed_end = 0;
+    ex.wide_borrowed_end = nullptr;
+    std::vector<uint64_t> slot_off;  // by slot, in vram_blob
     if (ex.full_preload) {
         if (pl->vram_expert_bytes > 0 && pl->vram_expert_bytes < all_bytes) {
             return hyperburn_fail(HYPERBURN_ERR_OOM,
@@ -528,7 +529,6 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
                                 (kNUsed * slot) / kMiB, kNUsed, usable_persistent / kMiB, total_b / kMiB);
         }
         ex.slot_stride = slot;
-        ex.slot_off.clear();
         ex.slot_cap.clear();
         ex.slot_borrowable.clear();
         ex.size_classes.clear();
@@ -612,7 +612,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
                 for (size_t i = 0; i < classes.size(); ++i) {
                     placed[i] += counts[i];
                     for (uint64_t k = 0; k < counts[i]; ++k) {
-                        ex.slot_off.push_back(off);
+                        slot_off.push_back(off);
                         ex.slot_cap.push_back(classes[i].first);
                         ex.slot_borrowable.push_back(borrowable);
                         off += classes[i].first;
@@ -629,13 +629,13 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
             } else {
                 ex.vram_bytes = persistent_end;
             }
-            ex.n_slots = static_cast<int>(ex.slot_off.size());
+            ex.n_slots = static_cast<int>(slot_off.size());
         } else {
             const uint64_t persist_n = std::min<uint64_t>(uniform_slots, total_ex);
             const uint64_t cap = align256(slot);
             ex.size_classes.push_back(cap);
             for (uint64_t k = 0; k < persist_n; ++k) {
-                ex.slot_off.push_back(k * cap);
+                slot_off.push_back(k * cap);
                 ex.slot_cap.push_back(cap);
                 ex.slot_borrowable.push_back(0);
             }
@@ -646,7 +646,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
                 const uint64_t extra_n =
                     std::min<uint64_t>(wide_scratch_bytes / cap, total_ex - persist_n);
                 for (uint64_t k = 0; k < extra_n; ++k) {
-                    ex.slot_off.push_back(ex.wide_scratch_off + k * cap);
+                    slot_off.push_back(ex.wide_scratch_off + k * cap);
                     ex.slot_cap.push_back(cap);
                     ex.slot_borrowable.push_back(1);
                 }
@@ -654,17 +654,17 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
             } else {
                 ex.vram_bytes = persistent_end;
             }
-            ex.n_slots = static_cast<int>(ex.slot_off.size());
+            ex.n_slots = static_cast<int>(slot_off.size());
         }
     } else {
         ex.n_slots = kExpGroup;
         ex.slot_stride = slot;
         const uint64_t cap = align256(slot);
         ex.size_classes = {cap};
-        ex.slot_off.resize(static_cast<size_t>(ex.n_slots));
+        slot_off.resize(static_cast<size_t>(ex.n_slots));
         ex.slot_cap.assign(static_cast<size_t>(ex.n_slots), cap);
         ex.slot_borrowable.assign(static_cast<size_t>(ex.n_slots), 0);
-        for (int sl = 0; sl < ex.n_slots; ++sl) ex.slot_off[sl] = static_cast<uint64_t>(sl) * cap;
+        for (int sl = 0; sl < ex.n_slots; ++sl) slot_off[sl] = static_cast<uint64_t>(sl) * cap;
         ex.vram_bytes = static_cast<uint64_t>(ex.n_slots) * cap;
         if (ex.vram_bytes > usable_vram) {
             return hyperburn_fail(HYPERBURN_ERR_OOM,
@@ -673,6 +673,7 @@ ak_status init_experts(ExpertManager& ex, const Model& m, const hyperburn_host_i
         }
     }
     TRY(alloc_vram(ex.vram_bytes, &ex.vram_blob, refuse_vram));
+    for (const uint64_t off : slot_off) ex.slot_at.push_back(ex.vram_blob + off);
 
     // 3. Allocate the pinned staging ring + timing events.
     void* q = nullptr;
