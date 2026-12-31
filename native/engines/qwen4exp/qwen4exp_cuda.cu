@@ -2519,7 +2519,7 @@ ak_status mtp_draft(Q4Engine& e, Call& call, const float* h, int32_t token, int 
             TRY(ck(cudaMemcpyAsync(logits, e.b.logits, bytes, cudaMemcpyDeviceToHost, e.stream)));
         }
         static_assert(sizeof(Draft) == 2 * sizeof(int32_t) && kMaxCols >= 2, "a draft is two words of b.arg");
-        int32_t words[2];
+        int32_t words[2];  // of the Draft in b.arg: its token and its probability
         TRY(fetch(e, 2, words, nullptr, 0));
         std::memcpy(out, words, sizeof words);
         return AK_OK;
