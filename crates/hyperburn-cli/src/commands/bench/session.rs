@@ -113,6 +113,9 @@ pub(super) struct SessionReport {
 /// Runs the session suite through [`PrefixCache`]: four turns of one conversation that starts with `first`, then
 /// two conversations A and B in turn (A, B, A, B) that share the start of `first`. [`session_prompts`] says what
 /// `deltas` holds. Each reply is `n_reply` tokens and is part of its conversation's next prompt.
+///
+/// The text repeats itself, so drafts are right more often than in real use and the decode speeds come out too high.
+/// Base decisions on the prompt times.
 pub(super) fn run_session_suite<E: Engine>(
     engine: &mut E,
     first: &[i32],
@@ -187,6 +190,7 @@ pub(super) fn run_session_suite<E: Engine>(
             "prompt_ms": round(best.prompt_ms, 1),
             "prompt_ms_runs": runs.iter().map(|(r, _, _)| round(r.prompt_ms, 1)).collect::<Vec<_>>(),
             "decode_tps": round(tps, 2),
+            "tokens": best.tokens,
         }));
         best_ms[idx] = best.prompt_ms;
     }
@@ -389,6 +393,24 @@ mod tests {
         assert!((rep.followup_ms - (ms[1] + ms[2] + ms[3]) / 3.0).abs() <= 0.1);
         assert!((rep.switch_ms - (ms[6] + ms[7]) / 2.0).abs() <= 0.1);
         assert_eq!(rep.turns[7]["prompt_ms_runs"].as_array().unwrap().len(), 2);
+        let tokens = field("tokens");
+        assert!(tokens.iter().all(|t| t.as_array().unwrap().len() == reply));
+    }
+
+    #[test]
+    fn the_next_prompt_is_the_last_one_its_reply_and_the_new_tokens() {
+        let mut eng = toy_engine(512);
+        let mut cache = PrefixCache::new(eng.info().n_snapshot_slots);
+        let first: Vec<i32> = (0..64).map(|i| (i * 3 + 1) % 29).collect();
+        let new: Vec<i32> = (0..15).map(|i| (i * 5 + 2) % 29).collect();
+        let (one, (out, ..)) = ask(&mut eng, &mut cache, None, &first, 8).expect("turn 1");
+        assert_eq!(one.prompt, first);
+        assert_eq!(one.reply, out.tokens);
+        assert_eq!(one.reply.len(), 8);
+        let (two, (_, n_prompt, _)) =
+            ask(&mut eng, &mut cache, Some(&one), &new, 8).expect("turn 2");
+        assert_eq!(two.prompt, [first, out.tokens, new].concat());
+        assert_eq!(n_prompt, two.prompt.len());
     }
 
     #[test]

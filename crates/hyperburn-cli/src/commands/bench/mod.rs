@@ -53,7 +53,7 @@ pub struct Args {
     #[arg(long, default_value = "coding", value_parser = ["coding", "edit", "agent", "session", "long"])]
     suite: String,
     /// Sample with the model file's `general.sampling.*` defaults, with seeds 1 to `--reps` (`coding` and `edit`).
-    /// A task's speed is then that of all its runs together.
+    /// A task's decode speed is then that of all its runs together; its prompt speed and wall time are seed 1's.
     #[arg(long)]
     sampling: bool,
     /// Runs per prompt; best decode speed (`coding`/`edit`/`long`) or lowest prompt latency (`agent`/`session`)
@@ -147,21 +147,70 @@ fn bench_sampling(suite: &str, defaults: SamplingDefaults) -> Result<Sampling> {
 /// The runs of one prompt.
 struct TaskRuns {
     runs: Vec<GenOutput>,
-    /// The fastest run.
-    best: usize,
+    /// The run whose tokens, prompt speed and wall time are reported: the fastest greedy one, or seed 1's, which is
+    /// the same generation in every build.
+    shown: usize,
     /// The task's decode speed: that of the fastest greedy run, or of all sampled runs together.
     tps: f64,
     sampled: bool,
 }
 
 impl TaskRuns {
+    fn new(runs: Vec<GenOutput>, sampled: bool) -> Result<Self> {
+        let best = (0..runs.len())
+            .max_by(|&a, &b| decode_tps(&runs[a]).total_cmp(&decode_tps(&runs[b])))
+            .context("a task needs at least one run")?;
+        let (shown, tps) = if sampled {
+            let after_first: usize = runs.iter().map(|r| r.tokens.len() - 1).sum();
+            let ms: f64 = runs.iter().map(|r| r.decode_ms).sum();
+            (0, after_first as f64 * 1000.0 / ms)
+        } else {
+            (best, decode_tps(&runs[best]))
+        };
+        Ok(Self {
+            runs,
+            shown,
+            tps,
+            sampled,
+        })
+    }
+
     /// The runs the task's speed comes from.
     fn counted(&self) -> &[GenOutput] {
         if self.sampled {
             &self.runs
         } else {
-            std::slice::from_ref(&self.runs[self.best])
+            std::slice::from_ref(&self.runs[self.shown])
         }
+    }
+
+    /// Prompt tok/s and wall time in seconds.
+    fn prompt_and_wall(&self, prompt_tokens: usize) -> (f64, f64) {
+        let run = &self.runs[self.shown];
+        (
+            prompt_tokens as f64 * 1000.0 / run.prompt_ms,
+            (run.prompt_ms + run.decode_ms) / 1000.0,
+        )
+    }
+
+    /// The task in the JSON file.
+    fn row(&self, name: &str, prompt_tokens: usize) -> Value {
+        let (prefill_tps, wall_s) = self.prompt_and_wall(prompt_tokens);
+        let mut row = json!({
+            "name": name,
+            "prompt_tokens": prompt_tokens,
+            "decode_tps": round(self.tps, 2),
+            "decode_tps_runs": self.runs.iter().map(|r| round(decode_tps(r), 2)).collect::<Vec<_>>(),
+            "prefill_tps": round(prefill_tps, 1),
+            "wall_s": round(wall_s, 1),
+            "tokens": self.runs[self.shown].tokens,
+            "speculation": speculation(self.counted()),
+        });
+        if self.sampled {
+            let tokens: Vec<_> = self.runs.iter().map(|r| &r.tokens).collect();
+            row["tokens_runs"] = json!(tokens);
+        }
+        row
     }
 }
 
@@ -200,21 +249,7 @@ fn run_task<E: Engine>(
         }
         runs.push(out);
     }
-    let best = (0..runs.len())
-        .max_by(|&a, &b| decode_tps(&runs[a]).total_cmp(&decode_tps(&runs[b])))
-        .context("a task needs at least one run")?;
-    let tps = if sampling.is_some() {
-        let after_first: usize = runs.iter().map(|r| r.tokens.len() - 1).sum();
-        after_first as f64 * 1000.0 / runs.iter().map(|r| r.decode_ms).sum::<f64>()
-    } else {
-        decode_tps(&runs[best])
-    };
-    Ok(TaskRuns {
-        runs,
-        best,
-        tps,
-        sampled: sampling.is_some(),
-    })
+    TaskRuns::new(runs, sampling.is_some())
 }
 
 /// Decode tok/s as qwen-coder-kernel reports it: the tokens after the first, over the decode time.
@@ -548,7 +583,8 @@ pub fn run(args: Args) -> Result<()> {
                     max_new: WARMUP_NEW,
                     stop: &[],
                     reuse: None,
-                    sampling: None,
+                    // As the runs that follow; its seed 0 is none of theirs.
+                    sampling,
                 };
                 generate_with(&mut engine, &warm_up, &mut costs, &mut |_| {
                     ControlFlow::Continue(())
@@ -562,29 +598,17 @@ pub fn run(args: Args) -> Result<()> {
                     args.reps,
                     sampling,
                 )?;
-                let best = &got.runs[got.best];
-                let tps = got.tps;
-                let prefill_tps = prompt.len() as f64 * 1000.0 / best.prompt_ms;
-                let wall_s = (best.prompt_ms + best.decode_ms) / 1000.0;
+                let (prefill_tps, wall_s) = got.prompt_and_wall(prompt.len());
                 println!(
                     "{:12} {:5} tok | decode {:6.1} tok/s | prompt {:7.1} tok/s | wall {:5.1} s",
                     task.name,
                     prompt.len(),
-                    tps,
+                    got.tps,
                     prefill_tps,
                     wall_s
                 );
-                rows.push(json!({
-                    "name": task.name,
-                    "prompt_tokens": prompt.len(),
-                    "decode_tps": round(tps, 2),
-                    "decode_tps_runs": got.runs.iter().map(|r| round(decode_tps(r), 2)).collect::<Vec<_>>(),
-                    "prefill_tps": round(prefill_tps, 1),
-                    "wall_s": round(wall_s, 1),
-                    "tokens": best.tokens,
-                    "speculation": speculation(got.counted()),
-                }));
-                task_tps.push(tps);
+                rows.push(got.row(&task.name, prompt.len()));
+                task_tps.push(got.tps);
                 counted.extend_from_slice(got.counted());
             }
             let mean = geomean(&task_tps);
@@ -868,6 +892,40 @@ pub(super) mod tests {
         let ms: f64 = got.runs.iter().map(|r| r.decode_ms).sum();
         assert!((got.tps - 45.0 * 1000.0 / ms).abs() <= 1e-9 * got.tps);
         assert_eq!(got.counted().len(), 3);
+    }
+
+    /// Which run is fastest differs from build to build, so the tokens that are saved must not depend on it.
+    #[test]
+    fn sampled_tasks_report_the_run_of_seed_one_and_all_tokens() {
+        let mut eng = toy_engine(256);
+        let prompt: Vec<i32> = (0..32).map(|i| (i * 7 + 3) % 29).collect();
+        let sampling = Sampling {
+            temperature: 1.5,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 0,
+        };
+        let mut costs = Costs::default();
+        let mut runs = run_task(&mut eng, &mut costs, "t", &prompt, 16, 3, Some(sampling))
+            .expect("runs")
+            .runs;
+        for (run, ms) in runs.iter_mut().zip([30.0, 20.0, 10.0]) {
+            (run.prompt_ms, run.decode_ms) = (ms * 100.0, ms * 100.0);
+        }
+        let all: Vec<Vec<i32>> = runs.iter().map(|r| r.tokens.clone()).collect();
+
+        let row = TaskRuns::new(runs.clone(), true).unwrap().row("t", 32);
+        assert_eq!(row["tokens"], json!(all[0]));
+        assert_eq!(row["tokens_runs"], json!(all));
+        assert_eq!(row["wall_s"], 6.0);
+        assert_eq!(row["prefill_tps"], 10.7);
+        assert_eq!(row["decode_tps"], 7.5);
+
+        // Greedy runs all have the same tokens, and the fastest one counts.
+        let row = TaskRuns::new(runs, false).unwrap().row("t", 32);
+        assert_eq!(row["wall_s"], 2.0);
+        assert_eq!(row["decode_tps"], 15.0);
+        assert!(row.get("tokens_runs").is_none());
     }
 
     #[test]
