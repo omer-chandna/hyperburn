@@ -46,6 +46,11 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "cuda")]
 const LARGEST_EXPERT: u64 = 2_301_952;
 
+/// Bytes of the slots for the smaller experts, those of 32 of the trunk's 40 layers. A large VRAM cache has them beside
+/// slots for the largest.
+#[cfg(feature = "cuda")]
+const SMALLER_SLOT: u64 = 1_900_544;
+
 /// Layers of the trunk, which every pass goes through.
 #[cfg(feature = "cuda")]
 const TRUNK: usize = 40;
@@ -5127,9 +5132,21 @@ fn create_lending(
     slots: u64,
     overrides: &[(&str, i32)],
 ) -> NativeEngine {
+    let pl = few_slots(desc, max_seq, slots, overrides);
+    create_with_placement(desc, max_seq, overrides, &pl)
+}
+
+/// The placement for it.
+#[cfg(feature = "cuda")]
+fn few_slots(
+    desc: &EngineDesc,
+    max_seq: usize,
+    slots: u64,
+    overrides: &[(&str, i32)],
+) -> Placement {
     let mut pl = planned_placement(desc, max_seq, overrides, None);
     pl.vram_expert_bytes = slots * LARGEST_EXPERT;
-    create_with_placement(desc, max_seq, overrides, &pl)
+    pl
 }
 
 /// Goes on until `end` tokens are committed, by steps, rounds of the draft layer and rounds whose drafts are mostly
@@ -5159,7 +5176,8 @@ fn decode_by_turns(e: &mut NativeEngine, seq: &mut Vec<i32>, end: usize) {
 }
 
 /// Experts in KV memory that no sequence needs yet change no bit, neither of a prompt that takes most of that memory
-/// back nor of the tokens after it, which take back more.
+/// back nor of the tokens after it, which take back more. With few slots of the engine's own, and as the planner has it:
+/// slots of two sizes, and the buffers of prompts over some of them.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
@@ -5169,17 +5187,32 @@ fn kv_memory_lent_to_experts_changes_no_bit() {
     let text = all_prompts();
     const PROMPT: usize = 6000;
     const N: usize = 512;
-    // The last slots given back begin at position 6288, amid the tokens decoded.
-    let max_seq = 6288 + LENT_POSITIONS;
-    for mode in 0..3 {
+    // The last slots given back begin here, amid the tokens decoded.
+    const CROSSED: usize = 6288;
+    const _: () = assert!(PROMPT.next_multiple_of(256) < CROSSED && CROSSED < PROMPT + N);
+    for (mode, planned) in [(0, false), (1, false), (2, false), (1, true)] {
+        let max_seq = CROSSED
+            + if planned {
+                SMALLER_SLOT as usize / 512
+            } else {
+                LENT_POSITIONS
+            };
         let run = |lend: i32| {
             let set = [("kv_mode", mode), ("lend_kv", lend)];
-            let mut eng = create_lending(&desc, max_seq, 64, &set);
+            let pl = if planned {
+                planned_placement(&desc, max_seq, &set, None)
+            } else {
+                few_slots(&desc, max_seq, 64, &set)
+            };
+            let mut eng = create_with_placement(&desc, max_seq, &set, &pl);
             // Nearly all of the KV cache is free here.
             let short = greedy(&mut eng, &text[TAIL_FROM..TAIL_FROM + 200], 48);
             let in_vram = eng.expert_stats().expect("stats").hits[0];
             let pf = eng.prefill(&text[..PROMPT], 0, &[], true).expect("prefill");
             let prompt_sha = sha_logits(&pf.logits.expect("logits"));
+            // Copies go to empty slots first. So many leave none empty, however many a prompt's buffers have emptied.
+            let copied = eng.expert_stats().expect("stats").bytes_in[1];
+            assert!(copied > pl.vram_expert_bytes + (2 << 30), "{copied} bytes");
             let mut seq = [&text[..PROMPT], &[pf.first]].concat();
             decode_by_turns(&mut eng, &mut seq, PROMPT + N);
             let after = logits_from(&mut eng, &seq, PROMPT + N);
@@ -5189,7 +5222,11 @@ fn kv_memory_lent_to_experts_changes_no_bit() {
         let (want, few, vram) = run(0);
         let (got, more, vram_lending) = run(1);
         println!("kv_mode {mode}: {few} uses found in VRAM, {more} with the KV cache's memory");
-        assert!(more > few + few / 20, "kv_mode {mode}: no more slots");
+        // As planned, the slots added are 2 % and the copies depend on timing.
+        assert!(
+            planned || more > few + few / 20,
+            "kv_mode {mode}: no more slots"
+        );
         assert_eq!(vram, vram_lending, "kv_mode {mode}: no new memory");
         assert_eq!(got.0, want.0, "kv_mode {mode}: a short text");
         assert_eq!(got.1, want.1, "kv_mode {mode}: the prompt's logits");
@@ -5292,6 +5329,52 @@ fn a_copy_under_way_never_lands_in_the_kv_cache() {
         };
         assert!(run(1) == run(0), "kv_mode {mode}");
     }
+}
+
+/// A step fails while copies to slots in the KV cache are under way, right before the first position they cover. The
+/// slots go back all the same when the sequence goes on from a snapshot.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn a_failed_step_gives_lent_slots_back() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    let seq = &text[..300];
+    let max_seq = 256 + LENT_POSITIONS; // as in the test before
+    let run = |lend: i32| {
+        let set = [("lend_kv", lend), ("promote_max", 256), ("pf_split", 2)];
+        // Part of the experts are only in the files, so that a step reads some.
+        let mut pl = planned_placement(&desc, max_seq, &set, Some(12 << 30));
+        pl.vram_expert_bytes = 96 * LARGEST_EXPERT;
+        let io = FailingIo::open(&pl.files);
+        let mut eng = desc
+            .create_with(
+                &pl.files[0],
+                max_seq,
+                &tunables(&desc, &set),
+                Some(&pl),
+                Some(io.clone()),
+            )
+            .expect("create");
+        eng.prefill(&seq[..250], 0, &[], false).expect("prefill");
+        eng.forward(&seq[250..251], 250).expect("a step");
+        let promoted = eng.expert_stats().expect("stats").promoted;
+        assert!(promoted > 118, "{promoted} copies");
+        eng.snapshot(0).expect("snapshot");
+        // Neither the queue nor a direct read gives an expert.
+        io.fail_experts(1..usize::MAX);
+        io.arm(1);
+        let e = eng.forward(&seq[251..256], 251).expect_err("no expert");
+        io.disarm();
+        io.fail_experts(0..0);
+        assert_eq!(e.status, Status::Io, "{e}");
+        eng.restore(0).expect("restore");
+        eng.forward(&seq[251..257], 251).expect("6 columns");
+        eng.forward(&seq[257..267], 257).expect("10 columns");
+        logits_from(&mut eng, seq, 267)
+    };
+    assert!(run(1) == run(0));
 }
 
 /// A sequence that fills the context to the last position takes back all that was lent.
