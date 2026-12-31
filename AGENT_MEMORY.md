@@ -27,21 +27,23 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-30, PRs #18–#21 merged + C5.0 spike done)
+## 2. Current Status Snapshot (2026-12-30, M6 + Hyperburn Rename + C5 Service/T3 Code/Orca Merged)
 
 - **State:** M6 (PR #15, `b292970`), `perf/v1-targets` (PR #16, `86d1526`), Hyperburn rename (PR #17, `ed21735`),
   docs rename (PR #18, `c3f18ff`), Claude Code Remote Control warning + C5 plan (PR #19, `84fb153`), `hyperburn service`
-  background login daemon (PR #20, `8385d82`), and `perf/m6-finish` (PR #21, `78b566d`) are all merged into `main`.
-  Release dry-run `52602956471` passed 3/3 on `main` (Linux x64 `.tar.gz`, Windows x64 `.zip`, `SHA256SUMS.txt` with
-  `hyperburn` / `hyperburn_cuda` and bundled cuBLAS). Automatic legacy fallbacks remain active for `~/.torsion` /
+  background login daemon (PR #20, `8385d82`), `perf/m6-finish` (PR #21, `78b566d`), C5.0 orchestrator spike findings
+  (PR #22, `cd76bdf`), and C5.1/C5.3/C5.4 (`/v1/chat/completions` keepalives + `t3code`/`orca` usage + `hyperburn
+  connect t3code` + `hyperburn connect orca`, PR #23, `6293c2a`) are all merged into `main`. Release dry-run
+  `52602956471` passed 3/3 on `main` (Linux x64 `.tar.gz`, Windows x64 `.zip`, `SHA256SUMS.txt` with `hyperburn` /
+  `hyperburn_cuda` and bundled cuBLAS). Automatic legacy fallbacks remain active for `~/.torsion` /
   `%APPDATA%\torsion` / `%LOCALAPPDATA%\torsion`, `TORSION_*` env vars, legacy `torsion/models` discovery, and
   `X-Torsion-Agent`.
 - **CI hygiene:** `.github/workflows/ci.yml` scopes `push` to `main` plus `pull_request` with `concurrency`
   (`cancel-in-progress: true`) and marks `macos-latest` `continue-on-error` so GitHub arm64 runner capacity outages
   do not block PR checks.
 - **Before M6:** M5 and M4 were merged into `main` (PR #14, 2026-12-26); results in `docs/perf/2026-12-25-hybrid-experts.md`.
-  The Agent Connect live gates (C1–C4) are still open.
-- **Open PRs:** `docs/c5-0-spike-findings` (C5.0 orchestrator spike findings).
+  The interactive Agent Connect live gates (C1–C5) are still open for the author's real-account test pass.
+- **Open PRs:** none (pending only `docs/update-handoff-docs` if unmerged).
 - **Name:** Hyperburn (formerly Torsion; GitHub repo `omer-chandna/hyperburn`). All code, CLI, C ABI, workflows,
   `README.md`, `CONTRIBUTING.md`, and `docs/` now use Hyperburn.
 - **Superseded branch on `origin`:** `feat/m3-qwen4exp-engine` (HEAD `15f4b57`), an earlier cloud build of M3's Tasks
@@ -58,8 +60,11 @@
 | **C2** | Anthropic Messages front door, SSE streaming, pass-through proxy, `hyperburn connect claude-code` | Code Done + Deferred Polish Merged; Live Gate Open | PR #5, PR #6 (`main`) | See deferred triage below & live checklist. |
 | **C3** | Usage accounting (`usage.jsonl`, streaming frontier meter, `hyperburn usage`) | Code Done; Live Gate Open | PR #7 (`main`) | Tasks 1–3 merged; Task 4 live gate on author's machine. |
 | **C4** | OpenAI Codex CLI (`responses.rs`, `/codex/*` pass-through + usage tap, `hyperburn connect codex`) | Code Done (Tasks 1–4); C4.0 answered by container sim (spec §11) except real-backend items; Live Gate Open | PR #11 (`main`); fixes on `claude/magical-meitner-9t89cp` | Sim proved native `hyperburn-coder` routing on ChatGPT + API-key login; `codex_coder.json` is now a real (trimmed) capture. |
-| **C5.0** | Orchestrator spike (`pingdotgg/t3code` v0.1.18, `stablyai/orca` v1.4.214, live `opencode v2.3.2` ACP + GPU) | Done | `docs/c5-0-spike-findings` | Findings in spec §12; updated C5 plan locked. |
-| **C5.2** | `hyperburn service` user-level loopback login daemon (Windows, Linux, macOS) + `serve.idle_timeout` + Unix `SIGTERM` | Done | PR #20 (`main`, `8385d82`) | Verified with workspace tests + live Windows 11 Task Scheduler smoke test. |
+| **C5.0** | Orchestrator spike (`pingdotgg/t3code` v0.1.18, `stablyai/orca` v1.4.214, live `opencode v2.3.2` ACP + GPU) | Done | PR #22 (`main`, `cd76bdf`) | Findings in spec §12; updated C5 plan locked. |
+| **C5.1** | `/v1/chat/completions` queued SSE keepalives + late-error frames; `Agent::T3Code` / `Agent::Orca` attribution | Done | PR #23 (`main`, `6293c2a`) | Explicit `X-Hyperburn-Agent` overrides `User-Agent` on Chat & Responses; `hyperburn usage` displays `t3code` and `orca`. |
+| **C5.2** | `hyperburn service` user-level loopback login daemon (Windows, Linux, macOS) + `serve.idle_timeout` + Unix `SIGTERM` | Done | PR #20 (`main`, `8385d82`) | Verified with workspace tests + live CUDA Windows 11 Task Scheduler RTX 4060 smoke test. |
+| **C5.3** | `hyperburn connect t3code` (Mode A direct frontier + isolated `providerInstances.hyperburn` OpenCode worker + `delegate_task` block) | Code Done + Live RTX 4060 Verified; Interactive T3 Connect Gate Open | PR #23 (`main`, `6293c2a`) | Isolated `profiles/t3code/` locked via `enabled_providers: ["hyperburn"]`; live `opencode v2.3.2` tool call + `t3code` usage + byte-identical `--undo` verified on RTX 4060. |
+| **C5.4** | `hyperburn connect orca` (isolated `profiles/orca/opencode/` + optional `--claude-profile` + `customAcpAgents`/`customCliAgents` snippets) | Code Done + Live RTX 4060 Verified; Interactive Orca UI/Mobile Gate Open | PR #23 (`main`, `6293c2a`) | Zero direct Orca SQLite mutation; live `opencode v2.3.2 acp` + `orca` usage + `--claude-profile` toggle on/off verified. |
 
 ### C2 Deferred Review Items (from PR #5)
 
@@ -96,6 +101,10 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 4. **C4 (OpenAI Codex CLI — C4.0 spike + live gate):**
    - C4.0 leftovers the container sim (spec §11) could not answer: against the real ChatGPT backend, confirm the `hyperburn-coder` task payload (`agent_message` → `encrypted_content`) is plaintext, that a real model delegates under multi-agent v2's opt-in rule, how Codex compacts the local coder (try `model_context_window` / `model_auto_compact_token_limit` in the role file), and any `supports_websockets = false` feature loss.
    - Run `hyperburn connect codex` (ChatGPT login) and restart `hyperburn serve`; verify transparent pass-through (`Authorization` + `ChatGPT-Account-ID`), native `hyperburn-coder` subagent delegation + `/subagents` steering, ≥ 50% frontier output drop in `hyperburn usage --since 1h --models`, byte-identical `--undo`, and simultaneous coexistence with `claude-code`.
+5. **C5 (T3 Code & Orca + `hyperburn service` interactive remote gates):**
+   - Install the login service (`hyperburn service install --ctx 32K --idle-timeout 15m`), confirm `hyperburn service status` + `hyperburn connect --status` show `up`, and confirm idle VRAM unload/reload works across a remote break.
+   - **T3 Code:** run `hyperburn connect t3code`; in T3 Code (desktop + phone via `T3 Connect`), confirm a direct unproxied Claude Code / Codex thread delegates via `delegate_task` (`isolation: "shared"`, `mode: "async"`) to `providerInstances.hyperburn`, reviews `git diff`, logs under `t3code` in `hyperburn usage`, and keeps standalone CLI `claude remote-control` unaffected.
+   - **Orca:** run `hyperburn connect orca` (and optionally `--claude-profile`), add the printed `customAcpAgents` (and/or `customCliAgents`) entry in Orca Settings, verify remote desktop/mobile steering + `orca orchestration worker-start` against `hyperburn service`, and confirm local tokens log under `orca` in `hyperburn usage`.
 
 ---
 
@@ -110,7 +119,7 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
 | **M3** | `qwen4exp` reference + `qwen4exp/cuda` with VRAM + RAM tiers (`docs/plans/2026-12-18-m3-qwen4exp-engine.md`) | **Done, gate met as changed** | PR #13 (`main`) |
 | **M4** | SSD tier + 2-layer lookahead (after M5) | Done | PR #14 (`main`) |
 | **M5** | Hybrid CPU expert compute (AVX-512/AVX2) + autotuner | Done | PR #14 (`main`) |
-| **M6** | Speculative decoding, prefix cache, compressed + tiered KV, sampling (ABI 5), release workflow, `/hyperburn/stats`, perf push | Done (`docs/perf/2026-12-26-m6.md` §6–§8; `perf/m6-finish` ready for PR) | PR #15, PR #16 (`main`), `perf/m6-finish` |
+| **M6** | Speculative decoding, prefix cache, compressed + tiered KV, sampling (ABI 5), release workflow, `/hyperburn/stats`, perf push | Done (`docs/perf/2026-12-26-m6.md` §6–§8) | PR #15, PR #16, PR #21 (`main`) |
 | **M7** | Metal backend (Apple Silicon) | Deferred / dropped (no Mac hardware to test) | — |
 | **M8** | Optimized CPU-only engine | Dropped (author decision 2026-12-29) | — |
 
@@ -185,9 +194,13 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   Hyperburn's own hashes anew, once. llama.cpp's reference and the bound (0.3886) stay.
 - **Open points:** the cause of a rare "GPU gave up waiting" after 1 s is not proven; the GPU's timer stepping back is
   suspected. Such jumps no longer end a wait and are logged. Headless `opencode run --standalone` v2.3.2 hung in its own
-  Windows `serve --stdio` startup, so the interactive OpenCode C1 live gate remains on the manual checklist alongside C2–C4.
+  Windows `serve --stdio` startup (though `opencode run --pure` and `opencode acp` both passed live RTX 4060 runs in
+  C5), so interactive primary-frontier delegation for OpenCode C1 remains on the manual checklist alongside C2–C5.
 - **For `git bisect`:** `04af0e7`, `84e2ba6`, `cf60a64` and `f87f9aa` do not build alone; `d3f808b` repairs them.
-- **After M6:** author decision on remaining v1.0 gaps vs follow-up perf work, and the rename of code, CLI and documents to Hyperburn on a branch of its own.
+- **After M6 (completed & merged):** `perf/v1-targets` (PR #16, `kv8` default), full Hyperburn rename (PR #17–#18),
+  `perf/m6-finish` (PR #21, `66.9 tok/s` coding / `83.1 tok/s` 8K server think=off), and C5 (`hyperburn service` +
+  `t3code` + `orca`, PR #19–#20, #22–#23). Remaining open work: author's interactive live checklist (C1–C5) and release
+  tagging when ready.
 
 ---
 
@@ -274,3 +287,27 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
     Full verification passed: `check_ops` 0 failures, `check_draft` 0 failures, `qwen4exp_gpu` 64/64 (`UD-Q4_K_M`) &
     2/2 (`UD-Q6_K`), `hyperburn-server` GPU 3/3, `qwen35_gpu` 18/18, `cargo fmt`, CPU+CUDA `clippy -D warnings`, and
     `cargo test --workspace --release`.
+- **2026-12-30:**
+  - Merged PR #18 (`docs/rename-hyperburn`, `c3f18ff`) and ran an isolated live RTX 4060 end-to-end connect suite
+    across OpenCode, Claude Code (incl. `count_tokens` + mock Anthropic), Codex (`/codex/responses` + `/codex/models`
+    + mock Codex), `hyperburn usage` (0% error), and byte-identical `--undo`.
+  - Merged PR #19 (`feat/claude-remote-control-notice`, `84fb153`): added Claude Code `remote control` (`2.1.196+`) to
+    `claude_code::LOST`, tests, spec §5.9, and README, and drafted the C5 T3 Code & Orca plan
+    (`docs/plans/2026-12-29-c5-t3code-orca-integration.md`).
+  - Merged PR #20 (`feat/c5-service`, `8385d82`): implemented spec §9 / C5.2 `hyperburn service` user-level loopback
+    login daemon across Windows (Task Scheduler `HyperburnServe` via `conhost.exe --headless` + pure-ASCII SID
+    `<UserId>` + supervised log rotation), Linux (`systemd --user`), and macOS (`launchd`), plus `serve.idle_timeout` /
+    `--idle-timeout` and Unix `SIGTERM` graceful drain in `hyperburn-server`. Passed independent review (6 blocking
+    fixes), workspace tests, and live Windows 11 Task Scheduler verification.
+  - Merged PR #21 (`perf/m6-finish`, `78b566d`).
+  - Completed and merged PR #22 (`docs/c5-0-spike-findings`, `cd76bdf`): C5.0 protocol & schema spike against upstream
+    `pingdotgg/t3code` v0.1.18, `stablyai/orca` v1.4.214, and live `opencode v2.3.2` ACP + 2-worktree RTX 4060 tests
+    (spec §12); caught `/v1/chat/completions` missing keepalives, T3 native `driver: "opencode"` multi-instance
+    advantage on Windows, and Orca's host SQLite + `customAcpAgents`/`customCliAgents` + `orca orchestration` design.
+  - Implemented and merged PR #23 (`feat/c5-orchestrators`, `6293c2a`): C5.1 (`/v1/chat/completions` queued SSE
+    keepalives + late-error frames + `Agent::T3Code`/`Agent::Orca`), C5.3 (`hyperburn connect t3code` Mode A), and C5.4
+    (`hyperburn connect orca` with isolated `profiles/orca/` + optional `--claude-profile`). Passed independent review
+    (3 blocking fixes), 4/4 CI on PR #22 and PR #23, and a full-stack live RTX 4060 test (68.2 s) running the fresh
+    CUDA release binary inside a real headless Windows Task Scheduler `hyperburn service` with all 5 connect targets
+    (`claude-code`, `codex`, `opencode`, `t3code`, `orca`) simultaneously `up`, live GPU tool calls, concurrent queued
+    streams, clean 5-agent `hyperburn usage`, byte-identical `--undo`, and clean service uninstall.
