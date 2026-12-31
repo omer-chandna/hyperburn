@@ -96,7 +96,7 @@ fn version_flag_prints_package_and_native_abi_version() {
         .assert()
         .success()
         .stdout(predicates::str::starts_with(format!(
-            "hyperburn {} (native abi 5)",
+            "hyperburn {} (native abi 6)",
             env!("CARGO_PKG_VERSION")
         )));
 }
@@ -853,7 +853,8 @@ fn bench_help_lists_flags() {
         .stdout(predicate::str::contains("--reps"))
         .stdout(predicate::str::contains("--output"))
         .stdout(predicate::str::contains("--untuned"))
-        .stdout(predicate::str::contains("--set"));
+        .stdout(predicate::str::contains("--set"))
+        .stdout(predicate::str::contains("its text repeats itself"));
 }
 
 #[test]

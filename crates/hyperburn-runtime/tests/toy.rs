@@ -66,6 +66,8 @@ struct Recorder {
     calls: Vec<Call>,
     /// How rounds are run, for an engine that differs from the toy there.
     round: Round,
+    /// Snapshots between calls fail, and the sequence is lost with them.
+    loses_snapshots: bool,
 }
 
 impl Recorder {
@@ -76,6 +78,7 @@ impl Recorder {
             info,
             calls: Vec::new(),
             round: |e, r| e.round(r),
+            loses_snapshots: false,
         }
     }
 
@@ -172,6 +175,13 @@ impl Engine for Recorder {
 
     fn snapshot(&mut self, slot: usize) -> Result<(), EngineError> {
         self.calls.push(Call::Snapshot(slot));
+        if self.loses_snapshots {
+            self.e.prefill(&[0], 0, &[], false)?;
+            return Err(EngineError {
+                status: Status::Device,
+                message: "the copy failed".into(),
+            });
+        }
         self.e.snapshot(slot)
     }
 
@@ -458,10 +468,7 @@ fn stops_on_stop_token() {
         .iter()
         .map(|c| if let Call::Commit(n) = c { *n } else { 0 })
         .sum();
-    assert!(
-        fed > j,
-        "the round that found the stop token accepted past it"
-    );
+    assert_eq!(fed, j, "the engine's sequence ends before the stop token");
 
     // A stop token straight after the prompt: nothing is output, no round runs.
     let stop = [want[0]];
@@ -591,6 +598,7 @@ fn refuses_requests_that_cannot_run() {
                 restore,
                 start,
                 snaps: Vec::new(),
+                end: None,
             }),
             sampling: None,
         };
@@ -615,6 +623,7 @@ fn refuses_requests_that_cannot_run() {
             restore: Some(6),
             start: 10,
             snaps: Vec::new(),
+            end: None,
         }),
         sampling: None,
     };
@@ -704,6 +713,27 @@ fn rounds_with_fewer_drafts_go_on() {
     let p = &mixed_prompts()[1];
     let err = generate(&mut e, &request(p, 300), &mut |_| ControlFlow::Continue(()));
     assert!(matches!(err, Err(RuntimeError::Contract(_))), "{err:?}");
+}
+
+/// A draft head that is unsure of every draft makes one a round at most, and the round is a plain step.
+#[test]
+fn rounds_with_every_draft_unsure() {
+    for (i, p) in mixed_prompts().iter().enumerate() {
+        for mut e in [Recorder::new(toy()), Recorder::with_experts()] {
+            e.round = |e, r| {
+                e.round(&RoundIn {
+                    keep_above: 0.95,
+                    ..r.clone()
+                })
+            };
+            let out = run(&mut e, &request(p, 300));
+            assert_eq!(out.tokens, greedy(p, 300), "prompt {i}");
+            check_rounds(&e.calls, 300);
+            let s = out.stats;
+            assert_eq!(s.drafted, s.lookup_drafted, "{s:?}");
+            assert!(s.plain_rounds > 0, "{s:?}");
+        }
+    }
 }
 
 /// What a request has learned about the engine's times is there for the next one, also after the prefixes are forgotten.
@@ -844,6 +874,7 @@ fn reuse_restore_equals_fresh() {
             restore: None,
             start: 0,
             snaps: vec![Snap { pos: cut, slot: 3 }],
+            end: None,
         }),
         sampling: None,
     };
@@ -869,6 +900,7 @@ fn reuse_restore_equals_fresh() {
             restore: Some(3),
             start: cut,
             snaps: Vec::new(),
+            end: None,
         }),
         sampling: None,
     };
@@ -886,6 +918,145 @@ fn reuse_restore_equals_fresh() {
     let fresh = run(&mut toy(), &request(&p2, 120));
     assert_eq!(second.tokens, fresh.tokens);
     assert_eq!(second.tokens, greedy(&p2, 120));
+}
+
+/// The slot of [`Reuse::end`] holds the prompt and the reply as far as `kept` says, wherever a stop token lies in its
+/// round, at the length limit, and after a cancel: a prompt that goes on from there equals a fresh run.
+#[test]
+fn the_end_of_a_reply_equals_a_fresh_run() {
+    const SLOT: usize = 5;
+    fn end<'a>(prompt: &'a [i32], max_new: usize, stop: &'a [i32]) -> GenRequest<'a> {
+        GenRequest {
+            stop,
+            reuse: Some(Reuse {
+                end: Some(SLOT),
+                ..Reuse::default()
+            }),
+            ..request(prompt, max_new)
+        }
+    }
+    let check = |e: &mut Recorder, p: &[i32], out: &GenOutput, what: &str| {
+        assert_eq!(e.calls.last(), Some(&Call::Snapshot(SLOT)), "{what}");
+        let kept = out.kept.expect(what);
+        assert_eq!(
+            kept,
+            p.len() + out.tokens.len() - usize::from(out.finish != Finish::Stop),
+            "{what}"
+        );
+        let mut next = [p, &out.tokens].concat();
+        next.truncate(kept);
+        next.extend(noise(7, 5));
+        let req = GenRequest {
+            reuse: Some(Reuse {
+                restore: Some(SLOT),
+                start: kept,
+                ..Reuse::default()
+            }),
+            ..request(&next, 30)
+        };
+        assert_eq!(run(e, &req).tokens, greedy(&next, 30), "{what}");
+    };
+
+    // The places of the stop token in its round, by the round's number of drafts.
+    let mut places = std::collections::BTreeSet::new();
+    let engines: [fn() -> Recorder; 3] = [
+        || Recorder::new(toy()),
+        Recorder::with_experts,
+        Recorder::without_head,
+    ];
+    for (i, seed) in (0..12).flat_map(|s| (0..3).map(move |i| (i, s))) {
+        let mut e = engines[i]();
+        let p = with_copy(&noise(200 + seed, 30), 320, &[40, 41, 75], 300 + seed);
+        let want = greedy(&p, 120);
+        for j in (1..want.len()).filter(|&j| !want[..j].contains(&want[j])) {
+            e.calls.clear();
+            let out = run(&mut e, &end(&p, 300, &[want[j]]));
+            let what = format!("engine {i}, prompt {seed}, stop token at {j}");
+            assert_eq!(out.finish, Finish::Stop, "{what}");
+            assert_eq!(out.tokens, want[..j], "{what}");
+            let mut last = e.calls.iter().rev();
+            if let Some(Call::Commit(n)) = last.nth(1)
+                && let Some(Call::Round { used, .. }) = last.next()
+            {
+                places.insert((*used, n - 1));
+            }
+            check(&mut e, &p, &out, &what);
+        }
+        for max_new in [1, 2, 17] {
+            let out = run(&mut e, &end(&p, max_new, &[]));
+            assert_eq!(out.finish, Finish::Length);
+            check(&mut e, &p, &out, &format!("engine {i}, {max_new} tokens"));
+        }
+        for calls in [1, 2, 4] {
+            let mut left = calls;
+            let out = generate(&mut e, &end(&p, 100, &[]), &mut |_| {
+                left -= 1;
+                if left == 0 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .expect("generate");
+            assert_eq!(out.finish, Finish::Cancelled);
+            check(&mut e, &p, &out, &format!("engine {i}, cancelled"));
+        }
+    }
+    for at in 0..=11 {
+        assert!(places.contains(&(11, at)), "stop token at {at}: {places:?}");
+    }
+
+    // Nothing was generated: there is nothing to keep.
+    let p = noise(200, 30);
+    let mut e = Recorder::new(toy());
+    let out = run(&mut e, &end(&p, 300, &[greedy(&p, 1)[0]]));
+    assert_eq!((out.tokens.len(), out.kept), (0, None));
+    assert_eq!(e.calls.len(), 1, "{:?}", e.calls);
+}
+
+/// A reply does not fail because the state at its end could not be kept. An engine may lose its sequence with it, so
+/// the next request starts from nothing.
+#[test]
+fn a_failed_end_snapshot_keeps_the_reply() {
+    let mut e = Recorder::new(toy());
+    let mut cache = PrefixCache::new(4);
+    let mut go = |_: &[i32]| ControlFlow::Continue(());
+    let p = noise(111, 60);
+    e.loses_snapshots = true;
+    let got = cache
+        .generate(&mut e, &request(&p, 20), &[10, 50], &mut go)
+        .expect("the reply stands");
+    assert_eq!(got.out.tokens, greedy(&p, 20));
+    assert_eq!((got.out.finish, got.out.kept), (Finish::Length, None));
+    let failed = |c: &&Call| matches!(c, Call::Snapshot(_));
+    assert_eq!(e.calls.iter().filter(failed).count(), 1);
+
+    e.loses_snapshots = false;
+    let next = [p, got.out.tokens, noise(112, 9)].concat();
+    let got = cache
+        .generate(&mut e, &request(&next, 20), &[10, 50], &mut go)
+        .expect("the next request");
+    assert_eq!(got.out.tokens, greedy(&next, 20));
+    assert_eq!(got.out.kept, Some(next.len() + 19));
+}
+
+/// Where decoding leaves another state than a prefill, the next prompt reads the reply again, to equal a fresh run.
+#[test]
+fn an_engine_that_decodes_otherwise_keeps_no_end() {
+    for (exact, cached) in [(true, 60 + 19), (false, 50)] {
+        let mut e = Recorder::new(toy());
+        e.info.decodes_as_prefill = exact;
+        let mut cache = PrefixCache::new(4);
+        let mut go = |_: &[i32]| ControlFlow::Continue(());
+        let p = noise(121, 60);
+        let mut ask = |p: &[i32]| cache.generate(&mut e, &request(p, 20), &[10, 50], &mut go);
+        let reply = ask(&p).expect("a reply").out;
+        assert_eq!(reply.kept.is_some(), exact);
+        let next = [p, reply.tokens, noise(122, 9)].concat();
+        let got = ask(&next).expect("the next one");
+        assert_eq!(got.cached_tokens, cached);
+        assert_eq!(got.out.tokens, greedy(&next, 20));
+    }
 }
 
 #[test]

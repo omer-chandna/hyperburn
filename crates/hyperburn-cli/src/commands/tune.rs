@@ -94,6 +94,7 @@ pub fn run(args: Args) -> Result<()> {
             .iter()
             .take(effort.prompts)
             .map(|p| (p.name.as_str(), p.messages.as_slice())),
+        &serde_json::json!({}),
     )?;
     let placed = place(
         &spec.engine,

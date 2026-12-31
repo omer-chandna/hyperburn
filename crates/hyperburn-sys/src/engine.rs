@@ -71,6 +71,7 @@ struct RawRoundIn {
     k: i32,
     k_mtp: i32,
     lookup: *const i32,
+    keep_above: f32,
 }
 
 #[repr(C)]
@@ -79,6 +80,7 @@ struct RawRoundOut {
     gate_rejected: i32,
     target: [i32; MAX_ROUND_COLS],
     draft: [i32; MAX_ROUND_COLS],
+    draft_p: [f32; MAX_ROUND_COLS],
     first_ms: f32,
     chain_ms: f32,
     verify_ms: f32,
@@ -270,6 +272,9 @@ pub struct ModelInfo {
     /// fetched when a column needs them, so that every column makes a pass much slower. From the placement, not from
     /// the engine.
     pub routed_experts: bool,
+    /// Rounds and `forward` leave, bit for bit, the state that a prefill of the same tokens leaves. qwen35 decodes with
+    /// other arithmetic than it reads prompts with, so there it is false. True only for engines whose tests show it.
+    pub decodes_as_prefill: bool,
 }
 
 /// Sampling settings (`hyperburn_sampling`). `temperature == 0.0`, `top_p == 0.0`, or `top_k == 1`
@@ -280,6 +285,13 @@ pub struct Sampling {
     pub top_p: f32,
     pub top_k: i32,
     pub seed: u64,
+}
+
+impl Sampling {
+    /// Whether these settings select greedy decoding.
+    pub fn is_greedy(&self) -> bool {
+        self.temperature == 0.0 || self.top_p == 0.0 || self.top_k == 1
+    }
 }
 
 /// A snapshot taken during prefill: the prefix `[0, pos)` goes into `slot`.
@@ -317,7 +329,7 @@ impl RoundKind {
 }
 
 /// One speculative round (`hyperburn_round_in`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RoundIn {
     /// The last chosen token, not yet fed to the engine.
     pub g: i32,
@@ -327,9 +339,12 @@ pub struct RoundIn {
     /// MTP drafts to make.
     pub k_mtp: usize,
     pub lookup: Vec<i32>,
+    /// The MTP head stops, and its last draft is dropped, once the product of its drafts'
+    /// probabilities is below this. 0: never.
+    pub keep_above: f32,
 }
 
-/// Outcome of a round (`hyperburn_round_out`); `target` and `draft` hold `k + 1` entries.
+/// Outcome of a round (`hyperburn_round_out`); `target`, `draft` and `draft_p` hold `k + 1` entries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoundOut {
     pub k: usize,
@@ -338,6 +353,8 @@ pub struct RoundOut {
     pub target: Vec<i32>,
     /// `draft[i]`: token fed at column `i` (`draft[0]` is `g`).
     pub draft: Vec<i32>,
+    /// `draft_p[i]`: the probability the MTP head gave `draft[i]`, 0 for `g` and lookup drafts.
+    pub draft_p: Vec<f32>,
     pub first_ms: f32,
     pub chain_ms: f32,
     pub verify_ms: f32,
@@ -456,7 +473,7 @@ pub trait Engine {
     /// the committed end; going back means `restore`.
     fn forward(&mut self, tokens: &[i32], pos: usize) -> Result<Vec<i32>, EngineError>;
     fn round(&mut self, r: &RoundIn) -> Result<RoundOut, EngineError>;
-    /// `n` = accepted drafts + 1; required after every `round`.
+    /// `n` = accepted drafts + 1, or less if the sequence is to end earlier; required after every `round`.
     fn commit(&mut self, n: usize) -> Result<(), EngineError>;
     fn snapshot(&mut self, slot: usize) -> Result<(), EngineError>;
     /// The next pass must be `prefill` (start = the slot's position) or `forward`; a `round`
@@ -527,6 +544,12 @@ fn cstr(p: *const c_char) -> String {
     }
     // SAFETY: the engine contract says descriptor strings are static NUL-terminated.
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+/// See [`ModelInfo::decodes_as_prefill`]. An engine that is not named here only does without the speed it allows; a
+/// wrong name would change what it generates.
+fn decodes_as_prefill(engine: &str) -> bool {
+    ["qwen4exp", "toy", "toy_greedy"].contains(&engine)
 }
 
 impl EngineDesc {
@@ -731,6 +754,7 @@ impl EngineDesc {
             n_snapshot_slots: info.n_snapshot_slots.max(0) as usize,
             vram_bytes: info.vram_bytes,
             routed_experts: placement.is_some_and(|p| p.n_moe_layers > 0),
+            decodes_as_prefill: decodes_as_prefill(&self.name()),
         };
         Ok(NativeEngine {
             desc: self.clone(),
@@ -1146,12 +1170,14 @@ impl Engine for NativeEngine {
             k,
             k_mtp,
             lookup: slice_ptr(&r.lookup),
+            keep_above: r.keep_above,
         };
         let mut out = RawRoundOut {
             k: 0,
             gate_rejected: 0,
             target: [0; MAX_ROUND_COLS],
             draft: [0; MAX_ROUND_COLS],
+            draft_p: [0.0; MAX_ROUND_COLS],
             first_ms: 0.0,
             chain_ms: 0.0,
             verify_ms: 0.0,
@@ -1170,6 +1196,7 @@ impl Engine for NativeEngine {
             gate_rejected: out.gate_rejected != 0,
             target: out.target[..=k].to_vec(),
             draft: out.draft[..=k].to_vec(),
+            draft_p: out.draft_p[..=k].to_vec(),
             first_ms: out.first_ms,
             chain_ms: out.chain_ms,
             verify_ms: out.verify_ms,
@@ -1326,6 +1353,17 @@ impl Engine for NativeEngine {
 mod tests {
     use super::*;
     use crate::io::{Completion, ShardIo};
+
+    #[test]
+    fn only_engines_known_to_be_exact_decode_as_they_prefill() {
+        assert!(decodes_as_prefill("qwen4exp"));
+        assert!(!decodes_as_prefill("qwen35"));
+        assert!(!decodes_as_prefill("a_new_engine"));
+        for desc in builtin_engines() {
+            let toy = desc.create(Path::new("toy.gguf"), 64, &[]).expect("toy");
+            assert!(toy.info().decodes_as_prefill, "{}", desc.name());
+        }
+    }
 
     #[test]
     fn file_reads_line_tells_both_rates_of_the_predictor() {

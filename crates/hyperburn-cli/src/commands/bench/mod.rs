@@ -1,22 +1,28 @@
+mod session;
+
 use crate::model_source::CliModelSource;
 use crate::{commands, paths};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use hyperburn_runtime::{Costs, GenOutput, GenRequest, PrefixCache, SpecStats, generate_with};
+use hyperburn_gguf::{GgufFile, SamplingDefaults};
+use hyperburn_runtime::{Costs, GenOutput, GenRequest, SpecStats, generate_with};
 use hyperburn_server::placement::{PlaceRequest, place};
 use hyperburn_server::settings::{ram_margin, settings};
-use hyperburn_sys::engine::{Engine, Tunable};
+use hyperburn_sys::engine::{Engine, Sampling, Tunable};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::time::Instant;
+
+use session::{run_agent_suite, run_session_suite, session_prompts};
 
 /// The six coding prompts, as `bench/llama_baseline.py` and qwen-coder-kernel's
 /// `decode_bench.py` use them.
-const CODING_PROMPTS: &str = include_str!("../../../../bench/data/coding_prompts.json");
+const CODING_PROMPTS: &str = include_str!("../../../../../bench/data/coding_prompts.json");
 /// Embedded technical haystack blocks used to build deterministic long / agent-session prompts.
-const KV_QUALITY_DATA: &str = include_str!("../../../../bench/data/kv_quality.json");
+const KV_QUALITY_DATA: &str = include_str!("../../../../../bench/data/kv_quality.json");
 
 /// The context the speed baseline ran at (`decode_bench.py --ctx 32768`).
 const CTX: usize = 32768;
@@ -29,17 +35,30 @@ const AGENT_FOLLOWUP_150: usize = 150;
 const AGENT_FOLLOWUP_750: usize = 750;
 const AGENT_N_GEN: usize = 128;
 const LONG_N_GEN: usize = 128;
+/// The `edit` suite: the coding prompts whose reply repeats much of the prompt, and how long it may get.
+const EDIT_TASKS: [&str; 2] = ["refactor", "add comments"];
+const EDIT_N_GEN: usize = 512;
+/// The length of each reply of the `session` suite.
+const SESSION_N_GEN: usize = 400;
 
-/// Measure decode and prompt speed on a model with the `coding`, `agent`, or `long` suite.
+/// Measure decode and prompt speed on a model with the `coding`, `edit`, `agent`, `session`, or `long` suite.
 #[derive(Parser)]
 pub struct Args {
     /// A name from `hyperburn models`, a catalog id of a downloaded model, or the absolute path of a
     /// `.gguf` file.
     model: String,
-    /// The benchmark suite (`coding`, `agent`, or `long`).
-    #[arg(long, default_value = "coding", value_parser = ["coding", "agent", "long"])]
+    /// The benchmark suite: `coding` (six prompts), `edit` (two of them without thinking, long replies), `agent`
+    /// (three turns of one session), `session` (four turns of one conversation, then two conversations in turn),
+    /// or `long` (one long prompt). `session` is for prompt times: its text repeats itself, so more drafts are right
+    /// and its decode speeds are higher than in real use.
+    #[arg(long, default_value = "coding", value_parser = ["coding", "edit", "agent", "session", "long"])]
     suite: String,
-    /// Runs per prompt; best decode speed (`coding`/`long`) or lowest prompt latency (`agent`) counts.
+    /// Sample with the model file's `general.sampling.*` defaults, with seeds 1 to `--reps` (`coding` and `edit`).
+    /// A task's decode speed is then that of all its runs together; its prompt speed and wall time are seed 1's.
+    #[arg(long)]
+    sampling: bool,
+    /// Runs per prompt; best decode speed (`coding`/`edit`/`long`) or lowest prompt latency (`agent`/`session`)
+    /// counts.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..))]
     reps: u32,
     /// Write the results (per task speed and generated tokens) to this JSON file.
@@ -88,6 +107,150 @@ struct Suite {
 struct Task {
     name: String,
     messages: Vec<Value>,
+}
+
+/// The tasks of a suite that asks one prompt at a time (`coding` or `edit`), and the variables its chat template
+/// gets.
+fn prompt_suite(name: &str) -> Result<(Suite, Value)> {
+    let mut suite: Suite =
+        serde_json::from_str(CODING_PROMPTS).context("the embedded prompt suite")?;
+    if name != "edit" {
+        return Ok((suite, json!({})));
+    }
+    suite
+        .tasks
+        .retain(|t| EDIT_TASKS.contains(&t.name.as_str()));
+    suite.n_gen = EDIT_N_GEN;
+    Ok((suite, json!({"enable_thinking": false})))
+}
+
+/// The sampling `--sampling` asks for: the model file's defaults, read as the server reads a request that names
+/// none. Each run sets its own seed.
+fn bench_sampling(suite: &str, defaults: SamplingDefaults) -> Result<Sampling> {
+    if !matches!(suite, "coding" | "edit") {
+        bail!("--sampling works with the `coding` and `edit` suites only, not `{suite}`");
+    }
+    if defaults == SamplingDefaults::default() {
+        bail!("--sampling needs `general.sampling.*` defaults, and the model file has none");
+    }
+    let sampling = Sampling {
+        temperature: defaults.temperature.unwrap_or(1.0),
+        top_p: defaults.top_p.unwrap_or(1.0),
+        top_k: defaults.top_k.unwrap_or(0),
+        seed: 0,
+    };
+    if sampling.temperature == 0.0 || sampling.top_p == 0.0 || sampling.top_k == 1 {
+        bail!("--sampling: the model file's sampling defaults select greedy decoding");
+    }
+    Ok(sampling)
+}
+
+/// The runs of one prompt.
+struct TaskRuns {
+    runs: Vec<GenOutput>,
+    /// The run whose tokens, prompt speed and wall time are reported: the fastest greedy one, or seed 1's, which is
+    /// the same generation in every build.
+    shown: usize,
+    /// The task's decode speed: that of the fastest greedy run, or of all sampled runs together.
+    tps: f64,
+    sampled: bool,
+}
+
+impl TaskRuns {
+    fn new(runs: Vec<GenOutput>, sampled: bool) -> Result<Self> {
+        let best = (0..runs.len())
+            .max_by(|&a, &b| decode_tps(&runs[a]).total_cmp(&decode_tps(&runs[b])))
+            .context("a task needs at least one run")?;
+        let (shown, tps) = if sampled {
+            let after_first: usize = runs.iter().map(|r| r.tokens.len() - 1).sum();
+            let ms: f64 = runs.iter().map(|r| r.decode_ms).sum();
+            (0, after_first as f64 * 1000.0 / ms)
+        } else {
+            (best, decode_tps(&runs[best]))
+        };
+        Ok(Self {
+            runs,
+            shown,
+            tps,
+            sampled,
+        })
+    }
+
+    /// The runs the task's speed comes from.
+    fn counted(&self) -> &[GenOutput] {
+        if self.sampled {
+            &self.runs
+        } else {
+            std::slice::from_ref(&self.runs[self.shown])
+        }
+    }
+
+    /// Prompt tok/s and wall time in seconds.
+    fn prompt_and_wall(&self, prompt_tokens: usize) -> (f64, f64) {
+        let run = &self.runs[self.shown];
+        (
+            prompt_tokens as f64 * 1000.0 / run.prompt_ms,
+            (run.prompt_ms + run.decode_ms) / 1000.0,
+        )
+    }
+
+    /// The task in the JSON file.
+    fn row(&self, name: &str, prompt_tokens: usize) -> Value {
+        let (prefill_tps, wall_s) = self.prompt_and_wall(prompt_tokens);
+        let mut row = json!({
+            "name": name,
+            "prompt_tokens": prompt_tokens,
+            "decode_tps": round(self.tps, 2),
+            "decode_tps_runs": self.runs.iter().map(|r| round(decode_tps(r), 2)).collect::<Vec<_>>(),
+            "prefill_tps": round(prefill_tps, 1),
+            "wall_s": round(wall_s, 1),
+            "tokens": self.runs[self.shown].tokens,
+            "speculation": speculation(self.counted()),
+        });
+        if self.sampled {
+            let tokens: Vec<_> = self.runs.iter().map(|r| &r.tokens).collect();
+            row["tokens_runs"] = json!(tokens);
+        }
+        row
+    }
+}
+
+/// Runs one prompt `reps` times. Greedy runs must generate the same tokens. Sampled runs take seeds 1 to `reps`,
+/// so they differ from each other but not from the runs of another build.
+fn run_task<E: Engine>(
+    engine: &mut E,
+    costs: &mut Costs,
+    name: &str,
+    prompt: &[i32],
+    n_gen: usize,
+    reps: u32,
+    sampling: Option<Sampling>,
+) -> Result<TaskRuns> {
+    let mut runs: Vec<GenOutput> = Vec::new();
+    for seed in 1..=u64::from(reps) {
+        let req = GenRequest {
+            prompt,
+            max_new: n_gen,
+            stop: &[],
+            reuse: None,
+            sampling: sampling.map(|s| Sampling { seed, ..s }),
+        };
+        let out = generate_with(engine, &req, costs, &mut |_| ControlFlow::Continue(()))?;
+        if out.tokens.len() < 2 {
+            bail!(
+                "task `{name}` produced {} token(s); a speed needs at least 2",
+                out.tokens.len()
+            );
+        }
+        if sampling.is_none()
+            && let Some(first) = runs.first()
+            && first.tokens != out.tokens
+        {
+            bail!("task `{name}`: two runs of the same prompt generated different tokens");
+        }
+        runs.push(out);
+    }
+    TaskRuns::new(runs, sampling.is_some())
 }
 
 /// Decode tok/s as qwen-coder-kernel reports it: the tokens after the first, over the decode time.
@@ -173,6 +336,7 @@ fn encode_haystack_tokens(gguf: &std::path::Path, target: usize) -> Result<Vec<i
             ("probe", probe_msgs.as_slice()),
         ]
         .into_iter(),
+        &json!({}),
     )?;
     let probe = encoded.pop().context("encoding haystack probe")?;
     let empty = encoded.pop().context("encoding empty user template")?;
@@ -195,7 +359,8 @@ fn encode_haystack_tokens(gguf: &std::path::Path, target: usize) -> Result<Vec<i
         let mut n_sections = (need_body * probe_sections).div_ceil(body_toks) + probe_sections;
         loop {
             let msgs = [json!({"role": "user", "content": build_text(n_sections)})];
-            full = commands::encode(gguf, std::iter::once(("haystack", msgs.as_slice())))?
+            let haystack = std::iter::once(("haystack", msgs.as_slice()));
+            full = commands::encode(gguf, haystack, &json!({}))?
                 .into_iter()
                 .next()
                 .context("encoding haystack prompt")?;
@@ -212,129 +377,6 @@ fn encode_haystack_tokens(gguf: &std::path::Path, target: usize) -> Result<Vec<i
     out.extend_from_slice(&full[..body_keep]);
     out.extend_from_slice(&full[full.len() - suffix_len..]);
     Ok(out)
-}
-
-struct AgentReport {
-    turns: Vec<Value>,
-    first_6k_ms: f64,
-    followup_150_ms: f64,
-    followup_750_ms: f64,
-    decode_tps_geomean: f64,
-    speculation: Option<Value>,
-}
-
-/// Runs the 3-turn agent-session suite (`first_6k`, `followup_150`, `followup_750`) through
-/// [`PrefixCache`] so follow-ups reuse the prior turn's snapshot and only prefill their new tail.
-fn run_agent_suite<E: Engine>(
-    engine: &mut E,
-    first: &[i32],
-    delta_150: &[i32],
-    delta_750: &[i32],
-    n_gen: usize,
-    reps: u32,
-) -> Result<AgentReport> {
-    if reps == 0 {
-        bail!("agent suite requires reps >= 1");
-    }
-    if first.len() < 4 || delta_150.len() < 2 || delta_750.is_empty() {
-        bail!("agent suite prompts are too short");
-    }
-    let snap1 = first.len().saturating_sub(4).max(1);
-    let mut turn2 = Vec::with_capacity(snap1 + delta_150.len());
-    turn2.extend_from_slice(&first[..snap1]);
-    turn2.extend_from_slice(delta_150);
-    let snap2 = turn2
-        .len()
-        .saturating_sub(4)
-        .max(snap1 + 1)
-        .min(turn2.len() - 1);
-    let mut turn3 = Vec::with_capacity(snap2 + delta_750.len());
-    turn3.extend_from_slice(&turn2[..snap2]);
-    turn3.extend_from_slice(delta_750);
-
-    let turn_specs: [(&str, &[i32], Vec<usize>); 3] = [
-        ("first_6k", first, vec![snap1]),
-        ("followup_150", &turn2, vec![snap1, snap2]),
-        ("followup_750", &turn3, vec![snap1, snap2]),
-    ];
-    let mut per_turn: [Vec<(GenOutput, usize)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let n_slots = engine.info().n_snapshot_slots;
-    for _ in 0..reps {
-        let mut cache = PrefixCache::new(n_slots);
-        for (idx, (name, prompt, snaps)) in turn_specs.iter().enumerate() {
-            let req = GenRequest {
-                prompt,
-                max_new: n_gen,
-                stop: &[],
-                reuse: None,
-                sampling: None,
-            };
-            let got = cache.generate(engine, &req, snaps, &mut |_| ControlFlow::Continue(()))?;
-            if got.out.tokens.len() < 2 {
-                bail!(
-                    "agent turn `{name}` produced {} token(s); a speed needs at least 2",
-                    got.out.tokens.len()
-                );
-            }
-            if let Some((first_out, _)) = per_turn[idx].first()
-                && first_out.tokens != got.out.tokens
-            {
-                bail!("agent turn `{name}`: two runs generated different tokens");
-            }
-            per_turn[idx].push((got.out, got.cached_tokens));
-        }
-    }
-
-    let mut turns = Vec::with_capacity(3);
-    let mut best_runs = Vec::with_capacity(3);
-    let mut best_tps = Vec::with_capacity(3);
-    let mut best_ms = [0.0f64; 3];
-    for (idx, (name, prompt, _)) in turn_specs.iter().enumerate() {
-        let runs = &per_turn[idx];
-        let (best, cached) = runs
-            .iter()
-            .min_by(|a, b| a.0.prompt_ms.total_cmp(&b.0.prompt_ms))
-            .expect("at least one rep");
-        let new_toks = prompt.len().saturating_sub(*cached);
-        let tps = decode_tps(best);
-        let prefill_tps = new_toks as f64 * 1000.0 / best.prompt_ms.max(1e-6);
-        let wall_s = (best.prompt_ms + best.decode_ms) / 1000.0;
-        println!(
-            "{:14} {:5} tok ({:5} cached, {:4} new) | prompt {:6.1} ms ({:7.1} tok/s) | decode {:6.1} tok/s | wall {:5.1} s",
-            name,
-            prompt.len(),
-            cached,
-            new_toks,
-            best.prompt_ms,
-            prefill_tps,
-            tps,
-            wall_s,
-        );
-        turns.push(json!({
-            "name": name,
-            "prompt_tokens": prompt.len(),
-            "cached_tokens": cached,
-            "new_prompt_tokens": new_toks,
-            "prompt_ms": round(best.prompt_ms, 1),
-            "prompt_ms_runs": runs.iter().map(|(r, _)| round(r.prompt_ms, 1)).collect::<Vec<_>>(),
-            "prefill_tps": round(prefill_tps, 1),
-            "decode_tps": round(tps, 2),
-            "wall_s": round(wall_s, 2),
-            "tokens": best.tokens,
-            "speculation": speculation(std::slice::from_ref(best)),
-        }));
-        best_ms[idx] = best.prompt_ms;
-        best_tps.push(tps);
-        best_runs.push(best.clone());
-    }
-    Ok(AgentReport {
-        turns,
-        first_6k_ms: round(best_ms[0], 1),
-        followup_150_ms: round(best_ms[1], 1),
-        followup_750_ms: round(best_ms[2], 1),
-        decode_tps_geomean: round(geomean(&best_tps), 2),
-        speculation: speculation(&best_runs),
-    })
 }
 
 struct LongReport {
@@ -426,6 +468,13 @@ pub fn run(args: Args) -> Result<()> {
     let source = CliModelSource::from_config(cfg, catalog);
     let spec = commands::resolve(&source, &args.model)?;
 
+    let sampling = if args.sampling {
+        let gguf = GgufFile::open(&spec.gguf).with_context(|| spec.gguf.display().to_string())?;
+        Some(bench_sampling(&args.suite, gguf.sampling_defaults())?)
+    } else {
+        None
+    };
+
     let detected = OnceCell::new();
     let hw = || detected.get_or_init(hyperburn_hw::detect).clone();
     let tune_dir = paths::tune_dir();
@@ -458,6 +507,15 @@ pub fn run(args: Args) -> Result<()> {
         },
     )
     .map_err(|e| anyhow::anyhow!("cannot load `{}`: {e}", spec.name))?;
+    // What the machine has free for this model, and how long loading takes.
+    let before = hyperburn_hw::detect();
+    let free_ram_mib = before.ram.available_bytes >> 20;
+    let free_vram_mib = before
+        .gpus
+        .first()
+        .and_then(|g| g.vram_free_bytes)
+        .map(|b| b >> 20);
+    let loading = Instant::now();
     let mut engine = match &placed {
         None => spec.engine.create(&spec.gguf, args.ctx, &set.values),
         Some(p) => {
@@ -475,6 +533,9 @@ pub fn run(args: Args) -> Result<()> {
         }
     }
     .with_context(|| format!("cannot load `{}`", spec.name))?;
+    let load_s = loading.elapsed().as_secs_f64();
+    let vram = free_vram_mib.map_or(String::new(), |m| format!(", VRAM {m} MiB"));
+    println!("loaded in {load_s:.1} s; free before: RAM {free_ram_mib} MiB{vram}");
     if let Ok(st) = engine.expert_stats() {
         eprintln!("{}", st.ram_tier());
     }
@@ -497,90 +558,64 @@ pub fn run(args: Args) -> Result<()> {
     );
 
     let (mut doc, drafts) = match args.suite.as_str() {
-        "coding" => {
-            let suite: Suite =
-                serde_json::from_str(CODING_PROMPTS).context("the embedded prompt suite")?;
+        "coding" | "edit" => {
+            let (suite, kwargs) = prompt_suite(&args.suite)?;
             let prompts = commands::encode(
                 &spec.gguf,
                 suite
                     .tasks
                     .iter()
                     .map(|t| (t.name.as_str(), t.messages.as_slice())),
+                &kwargs,
             )?;
+            if let Some(s) = sampling {
+                println!(
+                    "sampling: temperature {}, top_p {}, top_k {}, seeds 1 to {}",
+                    s.temperature, s.top_p, s.top_k, args.reps
+                );
+            }
             let mut costs = Costs::default();
-            let mut go = |e: &mut _, prompt: &[i32], max_new: usize| -> Result<GenOutput> {
-                let req = GenRequest {
-                    prompt,
-                    max_new,
+            let mut rows = Vec::new();
+            let mut task_tps = Vec::new();
+            let mut counted = Vec::new();
+            for (task, prompt) in suite.tasks.iter().zip(&prompts) {
+                let warm_up = GenRequest {
+                    prompt: &prompt[..prompt.len().min(WARMUP_PROMPT)],
+                    max_new: WARMUP_NEW,
                     stop: &[],
                     reuse: None,
-                    sampling: None,
+                    // As the runs that follow; its seed 0 is none of theirs.
+                    sampling,
                 };
-                Ok(generate_with(e, &req, &mut costs, &mut |_| {
+                generate_with(&mut engine, &warm_up, &mut costs, &mut |_| {
                     ControlFlow::Continue(())
-                })?)
-            };
-            let mut rows = Vec::new();
-            let mut best_tps = Vec::new();
-            let mut best_runs = Vec::new();
-            for (task, prompt) in suite.tasks.iter().zip(&prompts) {
-                go(
+                })?;
+                let got = run_task(
                     &mut engine,
-                    &prompt[..prompt.len().min(WARMUP_PROMPT)],
-                    WARMUP_NEW,
+                    &mut costs,
+                    &task.name,
+                    prompt,
+                    suite.n_gen,
+                    args.reps,
+                    sampling,
                 )?;
-                let mut runs = Vec::new();
-                for _ in 0..args.reps {
-                    let out = go(&mut engine, prompt, suite.n_gen)?;
-                    if out.tokens.len() < 2 {
-                        bail!(
-                            "task `{}` produced {} token(s); a speed needs at least 2",
-                            task.name,
-                            out.tokens.len()
-                        );
-                    }
-                    if let Some(first) = runs.first().map(|r: &GenOutput| &r.tokens)
-                        && *first != out.tokens
-                    {
-                        bail!(
-                            "task `{}`: two runs of the same prompt generated different tokens",
-                            task.name
-                        );
-                    }
-                    runs.push(out);
-                }
-                let best = runs
-                    .iter()
-                    .max_by(|a, b| decode_tps(a).total_cmp(&decode_tps(b)))
-                    .expect("at least one rep");
-                let tps = decode_tps(best);
-                let prefill_tps = prompt.len() as f64 * 1000.0 / best.prompt_ms;
-                let wall_s = (best.prompt_ms + best.decode_ms) / 1000.0;
+                let (prefill_tps, wall_s) = got.prompt_and_wall(prompt.len());
                 println!(
                     "{:12} {:5} tok | decode {:6.1} tok/s | prompt {:7.1} tok/s | wall {:5.1} s",
                     task.name,
                     prompt.len(),
-                    tps,
+                    got.tps,
                     prefill_tps,
                     wall_s
                 );
-                rows.push(json!({
-                    "name": task.name,
-                    "prompt_tokens": prompt.len(),
-                    "decode_tps": round(tps, 2),
-                    "decode_tps_runs": runs.iter().map(|r| round(decode_tps(r), 2)).collect::<Vec<_>>(),
-                    "prefill_tps": round(prefill_tps, 1),
-                    "wall_s": round(wall_s, 1),
-                    "tokens": best.tokens,
-                    "speculation": speculation(std::slice::from_ref(best)),
-                }));
-                best_tps.push(tps);
-                best_runs.push(best.clone());
+                rows.push(got.row(&task.name, prompt.len()));
+                task_tps.push(got.tps);
+                counted.extend_from_slice(got.counted());
             }
-            let mean = geomean(&best_tps);
+            let mean = geomean(&task_tps);
             println!("geometric mean decode: {mean:.1} tok/s");
-            let drafts = speculation(&best_runs);
-            let doc = json!({
+            let drafts = speculation(&counted);
+            let mut doc = json!({
                 "model": spec.name,
                 "engine": spec.engine.name(),
                 "suite": args.suite,
@@ -593,6 +628,13 @@ pub fn run(args: Args) -> Result<()> {
                 "decode_tps_geomean": round(mean, 2),
                 "speculation": drafts,
             });
+            if let Some(s) = sampling {
+                doc["sampling"] = json!({
+                    "temperature": s.temperature,
+                    "top_p": s.top_p,
+                    "top_k": s.top_k,
+                });
+            }
             (doc, drafts)
         }
         "agent" => {
@@ -643,6 +685,47 @@ pub fn run(args: Args) -> Result<()> {
                 "speculation": rep.speculation,
             });
             (doc, rep.speculation)
+        }
+        "session" => {
+            let max_seq = engine.info().max_seq;
+            let toks = encode_haystack_tokens(&spec.gguf, session::SESSION_TOKENS)?;
+            let (first, deltas) = session_prompts(&toks)?;
+            // The longest prompt is the one conversation's fourth, and its reply follows it.
+            let need_min = first.len()
+                + deltas[..3]
+                    .iter()
+                    .map(|d| d.len() + SESSION_N_GEN)
+                    .sum::<usize>()
+                + SESSION_N_GEN;
+            if max_seq < need_min {
+                bail!("session suite needs ctx >= {need_min}, engine loaded with {max_seq}");
+            }
+            let warm_req = GenRequest {
+                prompt: &first[..WARMUP_PROMPT],
+                max_new: WARMUP_NEW,
+                stop: &[],
+                reuse: None,
+                sampling: None,
+            };
+            generate_with(&mut engine, &warm_req, &mut Costs::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })?;
+            let rep = run_session_suite(&mut engine, &first, &deltas, SESSION_N_GEN, args.reps)?;
+            println!("{}", rep.summary());
+            let doc = json!({
+                "model": spec.name,
+                "engine": spec.engine.name(),
+                "suite": args.suite,
+                "ctx": max_seq,
+                "settings": settings,
+                "placed_by_use": set.expert_uses.is_some(),
+                "n_gen": SESSION_N_GEN,
+                "reps": args.reps,
+                "turns": rep.turns,
+                "followup_ms": rep.followup_ms,
+                "switch_ms": rep.switch_ms,
+            });
+            (doc, None)
         }
         "long" => {
             let max_seq = engine.info().max_seq;
@@ -726,6 +809,11 @@ pub fn run(args: Args) -> Result<()> {
             println!("{}", st.file_reads());
         }
     }
+    doc["load_s"] = json!(round(load_s, 2));
+    doc["free_ram_mib"] = json!(free_ram_mib);
+    if let Some(mib) = free_vram_mib {
+        doc["free_vram_mib"] = json!(mib);
+    }
     if let Some(path) = &args.output {
         if let Some(st) = &stats {
             doc["expert_stats"] = json!({
@@ -753,12 +841,12 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use hyperburn_sys::engine::builtin_engines;
     use std::path::Path;
 
-    fn toy_engine(max_seq: usize) -> hyperburn_sys::engine::NativeEngine {
+    pub(super) fn toy_engine(max_seq: usize) -> hyperburn_sys::engine::NativeEngine {
         let desc = builtin_engines()
             .into_iter()
             .find(|e| e.name() == "toy")
@@ -768,24 +856,110 @@ mod tests {
     }
 
     #[test]
-    fn agent_suite_reports_prefix_reuse_on_toy_engine() {
-        let mut eng = toy_engine(512);
-        let first: Vec<i32> = (1..=64).map(|i| i % 29).collect();
-        let d150: Vec<i32> = (0..15).map(|i| (i * 3 + 1) % 29).collect();
-        let d750: Vec<i32> = (0..45).map(|i| (i * 5 + 2) % 29).collect();
-        let rep = run_agent_suite(&mut eng, &first, &d150, &d750, 8, 2).expect("agent suite");
-        assert_eq!(rep.turns.len(), 3);
-        assert_eq!(rep.turns[0]["name"], "first_6k");
-        assert_eq!(rep.turns[0]["cached_tokens"], 0);
-        assert_eq!(rep.turns[0]["new_prompt_tokens"], 64);
-        assert_eq!(rep.turns[1]["name"], "followup_150");
-        assert_eq!(rep.turns[1]["cached_tokens"], 60);
-        assert_eq!(rep.turns[1]["new_prompt_tokens"], 15);
-        assert_eq!(rep.turns[2]["name"], "followup_750");
-        assert_eq!(rep.turns[2]["cached_tokens"], 71);
-        assert_eq!(rep.turns[2]["new_prompt_tokens"], 45);
-        assert!(rep.decode_tps_geomean > 0.0);
-        assert_eq!(rep.turns[0]["prompt_ms_runs"].as_array().unwrap().len(), 2);
+    fn sampling_runs_use_seeds_from_one() {
+        let mut eng = toy_engine(256);
+        let prompt: Vec<i32> = (0..32).map(|i| (i * 7 + 3) % 29).collect();
+        let defaults = SamplingDefaults {
+            temperature: Some(1.5),
+            top_p: None,
+            top_k: None,
+        };
+        let sampling = bench_sampling("coding", defaults).expect("sampling");
+        assert_eq!(
+            (sampling.temperature, sampling.top_p, sampling.top_k),
+            (1.5, 1.0, 0)
+        );
+        let mut costs = Costs::default();
+        let got =
+            run_task(&mut eng, &mut costs, "t", &prompt, 16, 3, Some(sampling)).expect("runs");
+        for (run, seed) in got.runs.iter().zip(1..) {
+            let req = GenRequest {
+                prompt: &prompt,
+                max_new: 16,
+                stop: &[],
+                reuse: None,
+                sampling: Some(Sampling { seed, ..sampling }),
+            };
+            let want = generate_with(&mut eng, &req, &mut costs, &mut |_| {
+                ControlFlow::Continue(())
+            });
+            assert_eq!(run.tokens, want.expect("generate").tokens, "seed {seed}");
+        }
+        assert_eq!(got.runs.len(), 3);
+        assert_ne!(got.runs[0].tokens, got.runs[1].tokens);
+        let ms: f64 = got.runs.iter().map(|r| r.decode_ms).sum();
+        assert!((got.tps - 45.0 * 1000.0 / ms).abs() <= 1e-9 * got.tps);
+        assert_eq!(got.counted().len(), 3);
+    }
+
+    /// Which run is fastest differs from build to build, so the tokens that are saved must not depend on it.
+    #[test]
+    fn sampled_tasks_report_the_run_of_seed_one_and_all_tokens() {
+        let mut eng = toy_engine(256);
+        let prompt: Vec<i32> = (0..32).map(|i| (i * 7 + 3) % 29).collect();
+        let sampling = Sampling {
+            temperature: 1.5,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 0,
+        };
+        let mut costs = Costs::default();
+        let mut runs = run_task(&mut eng, &mut costs, "t", &prompt, 16, 3, Some(sampling))
+            .expect("runs")
+            .runs;
+        for (run, ms) in runs.iter_mut().zip([30.0, 20.0, 10.0]) {
+            (run.prompt_ms, run.decode_ms) = (ms * 100.0, ms * 100.0);
+        }
+        let all: Vec<Vec<i32>> = runs.iter().map(|r| r.tokens.clone()).collect();
+
+        let row = TaskRuns::new(runs.clone(), true).unwrap().row("t", 32);
+        assert_eq!(row["tokens"], json!(all[0]));
+        assert_eq!(row["tokens_runs"], json!(all));
+        assert_eq!(row["wall_s"], 6.0);
+        assert_eq!(row["prefill_tps"], 10.7);
+        assert_eq!(row["decode_tps"], 7.5);
+
+        // Greedy runs all have the same tokens, and the fastest one counts.
+        let row = TaskRuns::new(runs, false).unwrap().row("t", 32);
+        assert_eq!(row["wall_s"], 2.0);
+        assert_eq!(row["decode_tps"], 15.0);
+        assert!(row.get("tokens_runs").is_none());
+    }
+
+    #[test]
+    fn sampling_is_refused_for_the_agent_suite() {
+        let defaults = SamplingDefaults {
+            temperature: Some(0.6),
+            top_p: Some(0.95),
+            top_k: Some(20),
+        };
+        for suite in ["agent", "session", "long"] {
+            let err = bench_sampling(suite, defaults).expect_err(suite);
+            assert!(err.to_string().contains("`coding` and `edit`"), "{err}");
+        }
+        for suite in ["coding", "edit"] {
+            bench_sampling(suite, defaults).expect(suite);
+        }
+        let err = bench_sampling("coding", SamplingDefaults::default()).expect_err("no defaults");
+        assert!(err.to_string().contains("general.sampling"), "{err}");
+        let greedy = SamplingDefaults {
+            top_k: Some(1),
+            ..defaults
+        };
+        let err = bench_sampling("coding", greedy).expect_err("greedy");
+        assert!(err.to_string().contains("greedy"), "{err}");
+    }
+
+    #[test]
+    fn edit_suite_has_two_tasks_without_thinking() {
+        let (edit, kwargs) = prompt_suite("edit").expect("edit");
+        let names: Vec<&str> = edit.tasks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["refactor", "add comments"]);
+        assert_eq!(edit.n_gen, 512);
+        assert_eq!(kwargs, json!({"enable_thinking": false}));
+        let (coding, kwargs) = prompt_suite("coding").expect("coding");
+        assert_eq!((coding.tasks.len(), coding.n_gen), (6, 256));
+        assert_eq!(kwargs, json!({}));
     }
 
     #[test]

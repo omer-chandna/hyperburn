@@ -4,7 +4,8 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 use hyperburn_runtime::{
-    CachedGen, GenOutput, GenRequest, PrefixCache, Reuse, RuntimeError, generate, snap_points,
+    CachedGen, Finish, GenOutput, GenRequest, PrefixCache, Reuse, RuntimeError, generate,
+    snap_points,
 };
 use hyperburn_sys::engine::{Engine, NativeEngine, Snap, builtin_engines};
 
@@ -68,6 +69,19 @@ fn fresh(prompt: &[i32]) -> GenOutput {
     generate(&mut e, &req(prompt, 16), &mut |_| ControlFlow::Continue(())).expect("generate")
 }
 
+/// What a generation of `tokens` after a prompt of `prompt` tokens reports when a stop token ended it.
+fn ended(prompt: usize, tokens: &[i32]) -> GenOutput {
+    GenOutput {
+        tokens: tokens.to_vec(),
+        finish: Finish::Stop,
+        prompt_ms: 0.0,
+        decode_ms: 0.0,
+        stats: Default::default(),
+        kept: (!tokens.is_empty()).then_some(prompt + tokens.len()),
+    }
+}
+
+/// The lengths of the prefixes the slots hold: the points of the prompts, and the end of the last reply.
 fn held(cache: &PrefixCache) -> Vec<usize> {
     let mut v: Vec<usize> = cache.slot_lens().into_iter().flatten().collect();
     v.sort_unstable();
@@ -81,12 +95,11 @@ fn follow_up_reuses_longest_prefix() {
     let p1 = toks(1, 40);
     let r1 = cached(&mut cache, &mut e, &p1, &[10, 30]);
     assert_eq!(r1.cached_tokens, 0);
-    assert_eq!(held(&cache), [10, 30]);
+    assert_eq!(held(&cache), [10, 30, 40 + 15]);
 
-    // The follow-up repeats the first prompt and its reply, then adds more.
+    // The follow-up repeats the first prompt but not its reply, then adds more.
     let mut p2 = p1.clone();
-    p2.extend(&r1.out.tokens);
-    p2.extend(toks(2, 20));
+    p2.extend(toks(2, 36));
     let pts2 = [10, 30, 50];
 
     let plan = cache.clone().plan(&p2, &pts2);
@@ -108,12 +121,11 @@ fn follow_up_reuses_longest_prefix() {
         fresh(&p2).tokens,
         "a restore equals a fresh run"
     );
-    assert_eq!(held(&cache), [10, 30, 50]);
+    assert_eq!(held(&cache), [10, 30, 50, 76 + 15]);
 
     // And again: the newest point wins.
     let mut p3 = p2.clone();
-    p3.extend(&r2.out.tokens);
-    p3.extend(toks(3, 8));
+    p3.extend(toks(3, 24));
     let r3 = cached(&mut cache, &mut e, &p3, &[10, 30, 50, 90]);
     assert_eq!(r3.cached_tokens, 50);
     assert_eq!(r3.out.tokens, fresh(&p3).tokens);
@@ -139,7 +151,7 @@ fn divergent_prompt_starts_fresh() {
     let r = cached(&mut cache, &mut e, &early, &[10, 30]);
     assert_eq!(r.cached_tokens, 0);
     assert_eq!(r.out.tokens, fresh(&early).tokens);
-    assert_eq!(held(&cache), [10, 30]);
+    assert_eq!(held(&cache), [10, 30, 40 + 15]);
 
     // The old prompt's slots are gone and the new prompt's are in.
     let again = cached(&mut cache, &mut e, &early, &[10, 30]);
@@ -169,7 +181,7 @@ fn lru_evicts_oldest() {
     let r1 = cache.plan(&p1, &[3, 6, 9]);
     assert_eq!(r1.restore, None);
     assert_eq!(r1.snaps.len(), 3);
-    cache.committed(&p1, &r1);
+    cache.committed(&p1, &r1, &ended(p1.len(), &[]));
     assert_eq!(held(&cache), [3, 6, 9]);
 
     // Restores the 9-slot (now the newest) and has to evict for 12: slot 6 is the oldest that is
@@ -185,7 +197,7 @@ fn lru_evicts_oldest() {
         None,
         "the slot is forgotten when it is overwritten"
     );
-    cache.committed(&p2, &r2);
+    cache.committed(&p2, &r2, &ended(p2.len(), &[]));
     assert_eq!(held(&cache), [3, 9, 12]);
     assert_eq!(
         r1.snaps.iter().find(|s| s.slot == evicted).map(|s| s.pos),
@@ -202,7 +214,7 @@ fn lru_evicts_oldest() {
         r1.snaps.iter().find(|s| s.slot == evicted).map(|s| s.pos),
         Some(3)
     );
-    cache.committed(&p3, &r3);
+    cache.committed(&p3, &r3, &ended(p3.len(), &[]));
     assert_eq!(held(&cache), [9, 12, 15]);
 }
 
@@ -217,14 +229,15 @@ fn toy_restore_equals_fresh() {
     p2.extend(&r1.out.tokens);
     p2.extend(toks(12, 12));
 
-    let reuse = cache.plan(&p2, &[16, 48, 70]);
-    assert_eq!(reuse.start, 48);
+    let reuse = cache.plan(&p2, &[16, 48, 70, 85]);
+    assert_eq!(reuse.start, 64 + 15);
+    assert_eq!(reuse.snaps.len(), 1);
     let planned = GenRequest {
         reuse: Some(reuse.clone()),
         ..req(&p2, 24)
     };
     let got = generate(&mut e, &planned, &mut |_| ControlFlow::Continue(())).expect("generate");
-    cache.committed(&p2, &reuse);
+    cache.committed(&p2, &reuse, &got);
 
     let mut f = toy();
     let want = generate(&mut f, &req(&p2, 24), &mut |_| ControlFlow::Continue(())).expect("fresh");
@@ -238,7 +251,7 @@ fn a_failed_generation_records_nothing() {
     let mut cache = cache_for(&e);
     let p1 = toks(1, 40);
     cached(&mut cache, &mut e, &p1, &[10, 30]);
-    assert_eq!(held(&cache), [10, 30]);
+    assert_eq!(held(&cache), [10, 30, 40 + 15]);
 
     // The engine refuses a token outside its vocabulary after the cache planned a restore: the
     // engine forgets its sequence, so the cache forgets everything.
@@ -256,7 +269,7 @@ fn a_failed_generation_records_nothing() {
     let r = cached(&mut cache, &mut e, &p1, &[10, 30]);
     assert_eq!(r.cached_tokens, 0);
     assert_eq!(r.out.tokens, fresh(&p1).tokens);
-    assert_eq!(held(&cache), [10, 30]);
+    assert_eq!(held(&cache), [10, 30, 40 + 15]);
 }
 
 #[test]
@@ -278,7 +291,7 @@ fn a_refused_request_leaves_the_cache_alone() {
         })
         .expect_err("context length");
     assert!(matches!(err, RuntimeError::ContextLength { .. }), "{err:?}");
-    assert_eq!(held(&cache), [10, 30]);
+    assert_eq!(held(&cache), [10, 30, 40 + 15]);
     assert_eq!(cached(&mut cache, &mut e, &p2, &[10, 30]).cached_tokens, 30);
 
     // A request that carries its own reuse is not the cache's to plan.
@@ -293,11 +306,16 @@ fn a_refused_request_leaves_the_cache_alone() {
 }
 
 /// An agent's tool loop needs four slots: those of the three points that `snap_points` gives, and the one it goes on
-/// from while the next is taken. More find no longer prefix, fewer do (qwen4exp's default rests on this).
+/// from. That is the end of the last reply if the client sent it back unchanged, and else the last of the points.
+/// More find no longer prefix, fewer do (qwen4exp's default rests on this).
 #[test]
 fn four_slots_serve_an_agent() {
-    // The prefix that each request finds, for three user messages with four steps of a tool loop after each.
-    let found = |slots: usize| {
+    const STEPS: usize = 6;
+    type Same = fn(usize) -> bool;
+    // The prefix that each request finds and the request's length, for three user messages with a tool loop after each.
+    // same: whether the client sends the reply of a step back as it was, and not without its reasoning.
+    // same_past: the template renders what came before a new user message as before (Qwen4), and not anew (Qwen3.8).
+    let found = |slots: usize, same: Same, same_past: bool| {
         let mut cache = PrefixCache::new(slots);
         let system = 40;
         let mut ids = toks(1, system);
@@ -305,23 +323,196 @@ fn four_slots_serve_an_agent() {
         for turn in 0..3 {
             ids.extend(toks(10 + turn, 20));
             let after_user = ids.len();
-            for step in 0..4 {
+            for step in 0..STEPS {
                 let prompt = ids.len();
-                ids.extend(toks(100 + 10 * turn + step, 3));
+                let seed = 10 * turn + step as u64;
+                ids.extend(toks(100 + seed, 3));
                 let reuse = cache.plan(&ids, &[system, after_user, prompt]);
-                cache.committed(&ids, &reuse);
-                found.push(reuse.start);
-                ids.extend(toks(200 + 10 * turn + step, 15));
+                let reply = toks(200 + seed, 15);
+                cache.committed(&ids, &reuse, &ended(ids.len(), &reply));
+                found.push((reuse.start, ids.len()));
+                ids.extend(&reply[if same(step) { 0 } else { 9 }..]);
+                ids.extend(toks(400 + seed, 5));
             }
-            // The template renders the replies after a user message anew once the next one arrives.
-            ids.truncate(after_user);
-            ids.extend(toks(300 + turn, 50));
+            if !same_past {
+                ids.truncate(after_user);
+                ids.extend(toks(300 + turn, 50));
+            }
         }
         found
     };
-    assert_eq!(found(4), found(16));
-    assert_ne!(found(3), found(4));
-    assert!(found(4)[1..].iter().all(|&n| n > 0));
+    let replies: [(&str, Same); 3] = [
+        ("all the same", |_| true),
+        ("all changed", |_| false),
+        ("one changed", |step| step != 1),
+    ];
+    for (what, same) in replies {
+        for same_past in [false, true] {
+            let four = found(4, same, same_past);
+            let case = format!("{what}, same past {same_past}: {four:?}");
+            assert_eq!(four, found(16, same, same_past), "{case}");
+            assert!(four[1..].iter().all(|&(start, _)| start > 0), "{case}");
+            // In a tool loop a step reads what is new since the last reply, and that reply as well if it has changed.
+            for (i, (start, len)) in four.iter().enumerate().filter(|(i, _)| i % STEPS != 0) {
+                let new = if same(i % STEPS - 1) {
+                    5 + 3
+                } else {
+                    3 + 6 + 5 + 3
+                };
+                assert_eq!(len - start, new, "step {i}, {case}");
+            }
+        }
+    }
+    let changed = replies[1].1;
+    assert_ne!(found(3, changed, false), found(4, changed, false));
+}
+
+/// The state at the end of a reply takes a slot that holds nothing any more, else that of the last reply it goes on
+/// from, else the one that was used longest ago, else the restored one. The slots of this request's points stay.
+#[test]
+fn the_end_of_a_reply_takes_a_slot_nothing_needs() {
+    let mut cache = PrefixCache::new(4);
+    let mut ids = toks(1, 30);
+    let mut say = |cache: &mut PrefixCache, new: usize, points: &[usize]| {
+        ids.extend(toks(2, new));
+        let reuse = cache.plan(&ids, points);
+        let before = cache.slot_lens();
+        cache.committed(&ids, &reuse, &ended(ids.len(), &toks(3, 10)));
+        ids.extend(toks(3, 10));
+        (reuse, before)
+    };
+    let (first, before) = say(&mut cache, 0, &[10, 20]);
+    assert_eq!(before[first.end.expect("an empty slot")], None);
+    assert_eq!(held(&cache), [10, 20, 40]);
+
+    // One slot is empty. Then none is, and the reply gone on from gives its own.
+    let (second, before) = say(&mut cache, 5, &[10, 20]);
+    assert_eq!((second.start, second.restore), (40, first.end));
+    assert_eq!(before[second.end.unwrap()], None);
+    assert_eq!(held(&cache), [10, 20, 40, 55]);
+    let (third, _) = say(&mut cache, 5, &[10, 20]);
+    assert_eq!((third.start, third.end), (55, second.end));
+    assert_eq!(held(&cache), [10, 20, 40, 70]);
+
+    // A changed reply goes on from a point, whose slot stays. The replies that no longer match give theirs.
+    let mut cache = PrefixCache::new(3);
+    let p = toks(5, 60);
+    let r = cache.plan(&p[..30], &[10, 20]);
+    cache.committed(&p[..30], &r, &ended(30, &toks(6, 10)));
+    let reply = r.end;
+    let r = cache.plan(&p[..50], &[20]);
+    assert_eq!((r.start, r.end), (20, reply));
+    cache.committed(&p[..50], &r, &ended(50, &p[50..]));
+    assert_eq!(held(&cache), [10, 20, 60]);
+
+    // All are valid, and the restored one is a point: the one used longest ago goes, or else the restored one if this
+    // request does not name it. If all are named, none does.
+    let same = [&p[..], &toks(7, 1)].concat();
+    let mut points = PrefixCache::new(3);
+    let r = points.plan(&p, &[10, 20, 30]);
+    assert_eq!(r.end, None, "the points come first");
+    points.committed(&p, &r, &ended(60, &[]));
+    let oldest = points.slot_lens().iter().position(|&n| n == Some(10));
+    assert_eq!(points.clone().plan(&same, &[20]).end, oldest);
+    let r = points.clone().plan(&same, &[10, 20]);
+    assert_eq!((r.start, r.end), (30, r.restore));
+    assert_eq!(points.clone().plan(&same, &[10, 20, 30]).end, None);
+
+    // The same for a restored end of a reply: it stays if it is one of this request's points.
+    let mut one = PrefixCache::new(1);
+    let r = one.plan(&p[..30], &[]);
+    one.committed(&p[..30], &r, &ended(30, &p[30..40]));
+    let r = one.clone().plan(&p, &[]);
+    assert_eq!((r.start, r.end), (40, Some(0)));
+    assert_eq!(one.clone().plan(&p, &[40]).end, None);
+}
+
+/// A reply that starts with a stop token has no end worth keeping. The slot meant for it holds what it held: the end of
+/// the last reply, or a point.
+#[test]
+fn an_empty_reply_leaves_the_restored_state() {
+    for (points, holds) in [(&[][..], 40 + 15), (&[30][..], 30)] {
+        let mut e = toy();
+        let mut cache = PrefixCache::new(1);
+        let first = toks(21, 40);
+        let r = cached(&mut cache, &mut e, &first, points);
+        assert_eq!(held(&cache), [holds]);
+        let next = [&first[..], &r.out.tokens, &toks(22, 5)].concat();
+        let want = fresh(&next).tokens;
+        let stop = [want[0]];
+        for _ in 0..2 {
+            let req = GenRequest {
+                stop: &stop,
+                ..req(&next, 16)
+            };
+            let mut go = |_: &[i32]| ControlFlow::Continue(());
+            let r = cache.generate(&mut e, &req, &[], &mut go).expect("stop");
+            assert_eq!((r.out.tokens.len(), r.out.kept), (0, None));
+            assert_eq!(r.cached_tokens, holds);
+        }
+        // With a reply its end takes the slot.
+        let r = cached(&mut cache, &mut e, &next, &[]);
+        assert_eq!((r.cached_tokens, r.out.tokens), (holds, want));
+        assert_eq!(held(&cache), [next.len() + 15]);
+    }
+}
+
+/// The follow-up's prompt is the last one, the reply, its stop token and what is new: only the last two are read.
+#[test]
+fn a_reply_that_comes_back_is_not_read_again() {
+    let mut e = toy();
+    let mut cache = PrefixCache::new(4);
+    let p1 = toks(31, 50);
+    let all = fresh(&p1).tokens;
+    let at = (2..all.len())
+        .rev()
+        .find(|&j| !all[..j].contains(&all[j]))
+        .expect("a token that comes once");
+    let stop = [all[at]];
+    let mut ask = |prompt: &[i32]| {
+        let req = GenRequest {
+            stop: &stop,
+            ..req(prompt, 40)
+        };
+        let points = [10, prompt.len() - 3];
+        cache
+            .generate(&mut e, &req, &points, &mut |_| ControlFlow::Continue(()))
+            .expect("generate")
+    };
+    let r1 = ask(&p1);
+    assert_eq!(r1.out.tokens, all[..at]);
+    let p2 = [&p1[..], &all[..=at], &toks(32, 5)].concat();
+    let r2 = ask(&p2);
+    assert_eq!(r2.cached_tokens, p1.len() + at);
+    let whole = generate(
+        &mut toy(),
+        &GenRequest {
+            stop: &stop,
+            ..req(&p2, 40)
+        },
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .expect("fresh");
+    assert_eq!(r2.out.tokens, whole.tokens);
+}
+
+/// A client may drop the reasoning or rewrite the reply. The points inside the prompt still serve it.
+#[test]
+fn a_changed_reply_falls_back() {
+    let mut e = toy();
+    let mut cache = PrefixCache::new(4);
+    let p1 = toks(41, 50);
+    let reply = cached(&mut cache, &mut e, &p1, &[10, 47]).out.tokens;
+    assert_eq!(held(&cache), [10, 47, 65]);
+    let mut changed = reply.clone();
+    changed[7] = (changed[7] + 1) % 64;
+    for (reply, what) in [(&reply[6..], "cut"), (&changed[..], "rewritten")] {
+        let p2 = [&p1[..], reply, &toks(42, 8)].concat();
+        let r = cached(&mut cache, &mut e, &p2, &[10, 47]);
+        assert_eq!(r.cached_tokens, 47, "{what}");
+        assert_eq!(r.out.tokens, fresh(&p2).tokens, "{what}");
+        assert_eq!(held(&cache), [10, 47, p2.len() + 15], "{what}");
+    }
 }
 
 #[test]
@@ -535,7 +726,7 @@ fn prefix_cache_points_survive_followups() {
         if let Some(slot) = reuse.restore {
             assert!(cache.slot_lens()[slot] == Some(reuse.start));
         }
-        cache.committed(a, &reuse);
+        cache.committed(a, &reuse, &ended(a.len(), &[]));
     }
     assert!(held(&cache).iter().all(|&l| l > 0));
 }

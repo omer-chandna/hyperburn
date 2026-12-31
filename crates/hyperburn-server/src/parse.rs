@@ -334,15 +334,29 @@ fn py_float(s: &str) -> Option<f64> {
     s.replace('_', "").parse::<f64>().ok()
 }
 
+/// A whole number without a fraction or an exponent, if an integer can hold it as it is written: `-0` cannot be one.
+/// Only for what [`py_float`] accepts.
+fn whole_number(s: &str) -> Option<Value> {
+    let s = s.trim().replace('_', "");
+    match s.parse::<i64>() {
+        Ok(0) if s.starts_with('-') => None,
+        Ok(i) => Some(Value::from(i)),
+        Err(_) => s.parse::<u64>().ok().map(Value::from),
+    }
+}
+
 fn float_value(f: f64) -> Option<Value> {
     Number::from_f64(f).map(Value::Number)
 }
 
 /// `serve.py` `_convert`: type a parameter's text by its schema (`{"type": ...}`).
 ///
-/// Observable differences from Python, none of which a schema-typed tool call should reach:
+/// A `number` that the model wrote as a whole number stays one (`serve.py` makes `20` a `20.0`): sent back by the
+/// client, the reply is then rendered as the tokens the model made, and need not be read again.
+///
+/// Other observable differences from Python, none of which a schema-typed tool call should reach:
 /// - `NaN`/`Infinity` (from `float()` or `json.loads`) stay as the original string; JSON cannot hold them.
-/// - Integers beyond i64 become floats; Python keeps them exact.
+/// - Integers beyond i64 (for a `number`, u64) become floats; Python keeps them exact.
 /// - The `ast.literal_eval` fallback accepts lists, tuples, dicts, strings, numbers, `True`/`False`/`None`
 ///   (tuples become arrays, as `json.dumps` does). Sets, bytes, complex numbers, f-strings and
 ///   implicit string concatenation are not recognised and leave the text as is.
@@ -374,7 +388,16 @@ pub fn convert(value: &str, schema: Option<&Value>) -> Value {
             {
                 Value::from(f as i64)
             }
-            Some(f) => float_value(f).unwrap_or_else(|| Value::String(value.to_string())),
+            Some(f) => {
+                let whole = if t == Some("number") {
+                    whole_number(value)
+                } else {
+                    None
+                };
+                whole
+                    .or_else(|| float_value(f))
+                    .unwrap_or_else(|| Value::String(value.to_string()))
+            }
             None => Value::String(value.to_string()),
         },
         Some("boolean") => Value::Bool(matches!(

@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define HYPERBURN_ABI_VERSION 5u
+#define HYPERBURN_ABI_VERSION 6u
 
 /* ABI version of the native library; the host refuses to run on a mismatch. */
 uint32_t hyperburn_abi_version(void);
@@ -84,18 +84,27 @@ enum { HYPERBURN_ROUND_MTP = 0, HYPERBURN_ROUND_LOOKUP = 1, HYPERBURN_ROUND_LOOK
  *                           k lookup drafts are used, otherwise the round falls back to k_mtp
  *                           MTP drafts and sets gate_rejected.
  *   lookup  k tokens (NULL when unused).
+ *   keep_above  stops the MTP head when it is unsure (0 = never): as soon as the product of the
+ *           probabilities (draft_p) of the round's MTP drafts is below it, the last of them is
+ *           dropped and no more are made, down to a round without drafts. The gate still sees the
+ *           first one. Lookup drafts are always used. An engine may ignore it.
  * Each draft count is 0..15, so a round has at most 16 columns. */
 typedef struct {
     int32_t g, kind, k, k_mtp;
     const int32_t *lookup;
+    float keep_above;
 } hyperburn_round_in;
 
-/* k is the number of drafts used. first_ms is the time of the MTP fill / first-draft pass, reported
- * on every round kind. gate_rejected is set only by a gate that ran. target[i] is the argmax of
- * column i (0..k); draft[i] is the token fed at column i (draft[0] = g). */
+/* k is the number of drafts used: of the MTP head's there may be fewer than asked for. first_ms is the
+ * time of the MTP fill / first-draft pass, reported on every round kind; chain_ms includes a draft that
+ * keep_above dropped. gate_rejected is set only by a gate that ran. target[i] is the argmax of
+ * column i (0..k); draft[i] is the token fed at column i (draft[0] = g). draft_p[i], i >= 1, is the
+ * probability the MTP head gave draft[i], with sampling that in the distribution the draft was drawn
+ * from; 0 for lookup drafts, and from an engine that does not tell. */
 typedef struct {
     int32_t k, gate_rejected;
     int32_t target[16], draft[16];
+    float draft_p[16];
     float first_ms, chain_ms, verify_ms;
 } hyperburn_round_out;
 
@@ -245,8 +254,9 @@ typedef struct hyperburn_engine_desc {
     hyperburn_status (*forward)(hyperburn_engine *, const int32_t *tokens, int32_t n, int32_t pos,
                               int32_t *argmax);
     hyperburn_status (*round)(hyperburn_engine *, const hyperburn_round_in *, hyperburn_round_out *);
-    /* After a round, the caller counts accepted columns and calls commit(n), n = accepted drafts
-     * + 1, before the next round or forward. */
+    /* After a round, the caller counts accepted columns and calls commit(n) before the next round or
+     * forward: n = accepted drafts + 1, or fewer, but at least 1, to keep only the first n columns, as
+     * at the end of a reply. */
     hyperburn_status (*commit)(hyperburn_engine *, int32_t n_accepted);
     hyperburn_status (*snapshot)(hyperburn_engine *, int32_t slot);
     /* Brings back the state a slot saved, at the slot's position. The next pass must be prefill

@@ -214,7 +214,6 @@ fn convert_follows_python() {
     assert_eq!(conv(s("integer"), "3.5"), json!(3.5));
     assert_eq!(conv(s("integer"), "abc"), json!("abc"));
     assert_eq!(conv(s("integer"), " 1_000 "), json!(1000));
-    assert_eq!(conv(s("number"), "40"), json!(40.0));
     assert_eq!(conv(s("boolean"), "Yes"), json!(true));
     assert_eq!(conv(s("boolean"), "no"), json!(false));
     assert_eq!(conv(Some(json!(["null", "integer"])), "7"), json!(7));
@@ -228,4 +227,39 @@ fn convert_follows_python() {
     assert_eq!(conv(s("array"), "['x', -3, 2.5,]"), json!(["x", -3, 2.5]));
     assert_eq!(conv(s("array"), "[1, oops"), json!("[1, oops"));
     assert_eq!(conv(s("weird"), "5"), json!("5"));
+}
+
+/// The template writes an argument as JSON again when the reply comes back. Only the text the model wrote gives the
+/// tokens it made, so a whole number stays whole. (`serve.py` makes a float of it.)
+#[test]
+fn a_whole_number_stays_whole() {
+    for ty in [json!("number"), json!(["null", "number"])] {
+        let text = |v: &str| conv(Some(ty.clone()), v).to_string();
+        for whole in [
+            "20",
+            "0",
+            "-7",
+            "9007199254740993",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "18446744073709551615",
+        ] {
+            assert_eq!(text(whole), whole);
+        }
+        assert_eq!(text(" 1_000 "), "1000");
+        // Written as a fraction, or only a float can hold it.
+        for (float, want) in [
+            ("20.0", "20.0"),
+            ("0.5", "0.5"),
+            ("1e3", "1000.0"),
+            ("-0", "-0.0"),
+            ("18446744073709551616", "1.8446744073709552e+19"),
+            ("-9223372036854775809", "-9.223372036854776e+18"),
+        ] {
+            assert_eq!(text(float), want);
+        }
+        for no_number in ["1__0", "_1", "20 px", "nan"] {
+            assert_eq!(text(no_number), format!("{no_number:?}"));
+        }
+    }
 }
