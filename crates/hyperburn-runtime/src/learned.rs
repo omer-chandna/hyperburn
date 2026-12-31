@@ -428,11 +428,14 @@ impl Learned {
         best
     }
 
-    /// The plan with the doubt at which the draft head is to stop, if a round gives `rate` tokens per ms.
-    fn stopping(&self, plan: Plan, e: &Estimate, rate: f32) -> Plan {
+    /// The plan with the doubt at which the draft head is to stop. That goes by the tokens per ms of its own best
+    /// round, also where a lookup is expected to give more: the head makes its drafts if the lookup has just proved
+    /// wrong.
+    fn stopping(&self, plan: Plan, e: &Estimate, max_k: usize) -> Plan {
         if plan.k == 0 || plan.kind == RoundKind::Lookup {
             return plan;
         }
+        let rate = self.best(e, None, max_k, Reading::Given).rate();
         let trust = &self.costs.trust[usize::from(self.sampled)];
         Plan {
             keep_above: trust.least(rate * e.column),
@@ -491,11 +494,10 @@ impl Learned {
             };
             let loss = (other.ms - proven / best.rate()).max(0.0);
             if self.pay(loss, limit) {
-                return self.stopping(other.plan, &e, best.rate());
+                return self.stopping(other.plan, &e, max_k);
             }
         }
-        let rate = best.rate();
-        self.stopping(best.plan, &e, rate)
+        self.stopping(best.plan, &e, max_k)
     }
 
     /// Takes a loss from the budget if it is there. One that is more than can be saved up needs a full budget, and is
@@ -957,6 +959,27 @@ mod tests {
         let (_, truth) = told(Says::Truth);
         let (_, late) = told(Says::TooMuch);
         assert!(late < 1.02 * truth);
+    }
+
+    /// The chain made after a gate rejects a lookup stops where that of a round without a lookup does. What the lookup
+    /// promised has just proved wrong.
+    #[test]
+    fn a_rejected_lookup_does_not_stop_the_head_earlier() {
+        let mut s = Sim::new(3, |_| 0.0);
+        s.says = Says::Truth;
+        let mut p = s.policy();
+        s.run(&mut p, 2000);
+        // A kind of lookup that promises much, but not enough to go without a gate.
+        let mut l = Learned::new(true, p.into_costs(), false);
+        (l.la[2].share, l.la[2].drafts) = (0.88, EVIDENCE);
+        let with: Vec<i32> = (0..40).chain(0..20).collect();
+        let without: Vec<i32> = (0..60).collect();
+        let gated = l.clone().plan(&with, 100, MAX_K);
+        let own = l.plan(&without, 100, MAX_K);
+        assert_eq!(gated.kind, RoundKind::LookupGated, "{gated:?}");
+        assert_eq!(own.kind, RoundKind::Mtp);
+        assert!(own.keep_above > 0.0);
+        assert_eq!(gated.keep_above, own.keep_above);
     }
 
     /// The first round is a plain step, whose time is all that the second one needs. A request on an engine that has
