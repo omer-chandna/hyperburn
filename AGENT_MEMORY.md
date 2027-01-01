@@ -204,8 +204,8 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   reached holds experts: whatever writes a KV entry must call `reserve_kv` first (`qwen4exp_serve.cuh`), or it fails in
   `check_reserved`. `lend_kv` is a test hook, no setting for users. A snapshot is also taken at the end of a reply, except on
   `qwen35` (`ModelInfo::decodes_as_prefill`).
-- **Open since round 2:** `Done` is sent only after that snapshot (21 ms), and a device error in it shows up only in the next
-  request; phase B's Task 1 changes both.
+- **Order at the end of a reply:** the server sends `Done`, then calls `PrefixCache::finish`, which takes the snapshot. A device
+  error there unloads the engine. A reply cut by a stop string takes none.
 - **For `git bisect`:** `04af0e7`, `84e2ba6`, `cf60a64` and `f87f9aa` do not build alone; `d3f808b` repairs them.
 - **After M6 (completed & merged):** `perf/v1-targets` (PR #16, `kv8` default), full Hyperburn rename (PR #17–#18),
   `perf/m6-finish` (PR #21, `66.9 tok/s` coding / `83.1 tok/s` 8K server think=off), and C5 (`hyperburn service` +

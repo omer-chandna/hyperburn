@@ -284,7 +284,8 @@ impl PrefixCache {
     /// it was writing may be half written).
     ///
     /// The snapshot at the end of the reply is left to [`finish`](Self::finish). One that is pending
-    /// from the last request is taken first; a device error in it fails this request.
+    /// from the last request is taken first, also before a request that is then refused; a device error in it fails this
+    /// request.
     pub fn generate<E: Engine + ?Sized>(
         &mut self,
         e: &mut E,
