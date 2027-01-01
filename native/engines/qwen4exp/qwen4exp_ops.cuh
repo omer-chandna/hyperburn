@@ -686,7 +686,9 @@ constexpr int kIdxRun = 32;  // keys that a warp of k_idx_score goes over
 // lanes each: a lane has 16 of the 128 products of each head, so 3 steps between lanes are left of the 5 that one key
 // a warp needs, and the last two are shared by the heads. The products are summed in the order of qg_warp_sum over 32
 // lanes, so the bits are those of one key a warp. Columns come first in the grid: blocks that run together then read
-// the same keys, which the L2 cache holds. grid (n_cols, ceil(max_vis / (2 kIdxRun))), 64 threads.
+// the same keys, which the L2 cache holds. All sums are written as intrinsics: with --use_fast_math the compiler may
+// fuse or group them in more than one way, each with its own bits.
+// grid (n_cols, ceil(max_vis / (2 kIdxRun))), 64 threads.
 __global__ void __launch_bounds__(64) k_idx_score(const float* iq, const __half* cache_pool, float* scores,
                                                   int score_stride, int pos0, float inv_sqrt_hd) {
     constexpr int kKeys = 4, kLanes = 32 / kKeys;
@@ -722,7 +724,6 @@ __global__ void __launch_bounds__(64) k_idx_score(const float* iq, const __half*
             const float2 a1 = __half22float2(k2[1]);
 #pragma unroll
             for (int h = 0; h < kIdxHq; ++h) {
-                // Written out: the compiler may fuse a sum of products in more than one way, each with its own bits.
                 const float4 w = q[h][p];
                 const float xy = __fmaf_rn(w.x, a0.x, __fmul_rn(w.y, a0.y));
                 dot[h][p] = __fmaf_rn(w.w, a1.y, __fmaf_rn(w.z, a1.x, xy));
@@ -733,16 +734,17 @@ __global__ void __launch_bounds__(64) k_idx_score(const float* iq, const __half*
         float v[kIdxHq];
 #pragma unroll
         for (int h = 0; h < kIdxHq; ++h) {
-            v[h] = (dot[h][0] + dot[h][2]) + (dot[h][1] + dot[h][3]);
-            v[h] += __shfl_xor_sync(0xffffffff, v[h], 4);
+            v[h] = __fadd_rn(__fadd_rn(dot[h][0], dot[h][2]), __fadd_rn(dot[h][1], dot[h][3]));
+            v[h] = __fadd_rn(v[h], __shfl_xor_sync(0xffffffff, v[h], 4));
         }
         // Each step leaves a lane half of the heads, in the end head lane & 3.
         const bool hi2 = (lane & 2) != 0, hi1 = (lane & 1) != 0;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            v[h] = (hi2 ? v[h + 2] : v[h]) + __shfl_xor_sync(0xffffffff, hi2 ? v[h] : v[h + 2], 2);
+            v[h] = __fadd_rn(hi2 ? v[h + 2] : v[h], __shfl_xor_sync(0xffffffff, hi2 ? v[h] : v[h + 2], 2));
         }
-        const float m = fmaxf((hi1 ? v[1] : v[0]) + __shfl_xor_sync(0xffffffff, hi1 ? v[0] : v[1], 1), 0.0f);
+        const float sum = __fadd_rn(hi1 ? v[1] : v[0], __shfl_xor_sync(0xffffffff, hi1 ? v[0] : v[1], 1));
+        const float m = fmaxf(sum, 0.0f);
         float sc = __fmaf_rn(m, inv_sqrt_hd, 0.0f);
 #pragma unroll
         for (int h = 1; h < kIdxHq; ++h) sc = __fmaf_rn(__shfl_xor_sync(0xffffffff, m, h), inv_sqrt_hd, sc);

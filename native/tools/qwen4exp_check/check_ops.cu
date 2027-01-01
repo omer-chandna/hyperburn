@@ -3085,7 +3085,9 @@ static void check_kv_tiered(std::mt19937& rng) {
 }
 
 // The index's scores as they were computed before a warp took several keys at a time: one pooled key a warp, one column
-// a block, the query in shared memory. Every score must keep these bits.
+// a block, the query in shared memory. Every score must keep these bits. That kernel left it to the compiler which
+// products to fuse; here its choice is written out as it was in the PTX (nvcc 12.8), and so is the order of
+// qg_warp_sum. A later compiler then cannot change what the engine is compared with.
 static __global__ void __launch_bounds__(256) k_idx_score_one_key(const float* iq, const __half* cache_pool,
                                                                   float* scores, int score_stride, int pos0,
                                                                   float inv_sqrt_hd) {
@@ -3110,9 +3112,11 @@ static __global__ void __launch_bounds__(256) k_idx_score_one_key(const float* i
 #pragma unroll
     for (int h = 0; h < kIdxHq; ++h) {
         const float* qh = sq[h] + lane * 4;
-        float dot = qh[0] * a0.x + qh[1] * a0.y + qh[2] * a1.x + qh[3] * a1.y;
-        dot = akd::qg_warp_sum(dot);
-        if (lane == 0) sc += fmaxf(dot, 0.0f) * inv_sqrt_hd;
+        float dot = __fmaf_rn(qh[0], a0.x, __fmul_rn(qh[1], a0.y));
+        dot = __fmaf_rn(qh[3], a1.y, __fmaf_rn(qh[2], a1.x, dot));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dot = __fadd_rn(dot, __shfl_xor_sync(0xffffffff, dot, o));
+        if (lane == 0) sc = __fmaf_rn(fmaxf(dot, 0.0f), inv_sqrt_hd, sc);
     }
     if (lane == 0) scores[static_cast<size_t>(c) * score_stride + b] = sc;
 }
