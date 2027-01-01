@@ -11,9 +11,10 @@ use hyperburn_server::settings::{ram_margin, settings};
 use hyperburn_sys::engine::{Engine, Sampling, Tunable};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use session::{run_agent_suite, run_session_suite, session_prompts};
@@ -53,6 +54,11 @@ pub struct Args {
     /// and its decode speeds are higher than in real use.
     #[arg(long, default_value = "coding", value_parser = ["coding", "edit", "agent", "session", "long"])]
     suite: String,
+    /// Take the prompts of `agent`, `session` and `long` from this UTF-8 text file. The built-in text repeats itself,
+    /// and a model that reads parts of its file for each new n-gram looks faster on it than on real text. The results
+    /// name the file and hold none of its text: in place of each reply's tokens they have a hash.
+    #[arg(long, value_name = "FILE")]
+    text: Option<PathBuf>,
     /// Sample with the model file's `general.sampling.*` defaults, with seeds 1 to `--reps` (`coding` and `edit`).
     /// A task's decode speed is then that of all its runs together; its prompt speed and wall time are seed 1's.
     #[arg(long)]
@@ -306,10 +312,77 @@ struct KvQualityData {
     haystack_blocks: Vec<String>,
 }
 
+/// The text `--text` names. Errors before a model is loaded.
+fn bench_text(suite: &str, path: &Path) -> Result<String> {
+    if !matches!(suite, "agent" | "session" | "long") {
+        bail!("--text works with the `agent`, `session` and `long` suites only, not `{suite}`");
+    }
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Puts the name of the `--text` file into the results, and a hash in place of each reply's tokens: a reply may quote
+/// the text, and two builds can be compared by the hash as well.
+fn hide_text(doc: &mut Value, path: &Path) {
+    doc["text"] = json!(path.file_name().unwrap_or_default().to_string_lossy());
+    for rows in ["turns", "tasks"] {
+        for row in doc
+            .get_mut(rows)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            row["tokens"] = json!(format!(
+                "{:x}",
+                Sha256::digest(row["tokens"].to_string().as_bytes())
+            ));
+        }
+    }
+}
+
+/// How many tokens at the end of a prompt are the chat template's, so that one cut short still ends where the reply
+/// starts: those that `full` shares with the prompt of an `empty` message, fewer than `target`.
+fn template_end(empty: &[i32], full: &[i32], target: usize) -> usize {
+    empty
+        .iter()
+        .rev()
+        .zip(full.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(target.saturating_sub(1))
+}
+
+/// `full` cut to `target` tokens in front of its last `suffix`.
+fn cut_prompt(full: &[i32], suffix: usize, target: usize) -> Result<Vec<i32>> {
+    if full.len() < target {
+        bail!(
+            "the text has {} tokens, and the suite needs {target}",
+            full.len()
+        );
+    }
+    Ok([&full[..target - suffix], &full[full.len() - suffix..]].concat())
+}
+
+/// The prompt tokens a suite is cut from: `target` of the text given, or of the built-in one.
+fn encode_prompt_tokens(gguf: &Path, text: Option<&str>, target: usize) -> Result<Vec<i32>> {
+    let Some(text) = text else {
+        return encode_haystack_tokens(gguf, target);
+    };
+    let [empty, full] = ["", text].map(|t| [json!({"role": "user", "content": t})]);
+    let encoded = commands::encode(
+        gguf,
+        [("empty", empty.as_slice()), ("text", full.as_slice())].into_iter(),
+        &json!({}),
+    )?;
+    let [empty, full] = encoded.as_slice() else {
+        bail!("two prompts gave {} encodings", encoded.len());
+    };
+    cut_prompt(full, template_end(empty, full, target), target)
+}
+
 /// Encodes deterministic technical prose from `bench/data/kv_quality.json` as a single user
 /// message with uniquely numbered sections into `target` token ids for the `agent` and `long`
 /// suites, preserving the chat template's opening and closing tokens without repeating them.
-fn encode_haystack_tokens(gguf: &std::path::Path, target: usize) -> Result<Vec<i32>> {
+fn encode_haystack_tokens(gguf: &Path, target: usize) -> Result<Vec<i32>> {
     if target == 0 {
         bail!("haystack target length must be non-zero");
     }
@@ -343,15 +416,7 @@ fn encode_haystack_tokens(gguf: &std::path::Path, target: usize) -> Result<Vec<i
     if probe.is_empty() {
         bail!("haystack prompt encoded to 0 tokens");
     }
-    // Find the common suffix (assistant generation prompt) shared by the empty and populated
-    // messages so truncation preserves a clean generation boundary at the end of the prompt.
-    let suffix_len = empty
-        .iter()
-        .rev()
-        .zip(probe.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count()
-        .min(target.saturating_sub(1));
+    let suffix_len = template_end(&empty, &probe, target);
     let mut full = probe;
     if full.len() < target {
         let body_toks = full.len().saturating_sub(empty.len()).max(1);
@@ -372,11 +437,7 @@ fn encode_haystack_tokens(gguf: &std::path::Path, target: usize) -> Result<Vec<i
                 .max(n_sections + probe_sections);
         }
     }
-    let body_keep = target - suffix_len;
-    let mut out = Vec::with_capacity(target);
-    out.extend_from_slice(&full[..body_keep]);
-    out.extend_from_slice(&full[full.len() - suffix_len..]);
-    Ok(out)
+    cut_prompt(&full, suffix_len, target)
 }
 
 struct LongReport {
@@ -462,6 +523,10 @@ fn run_long_suite<E: Engine>(
 }
 
 pub fn run(args: Args) -> Result<()> {
+    let text = match &args.text {
+        Some(path) => Some(bench_text(&args.suite, path)?),
+        None => None,
+    };
     let cfg = commands::load_config()?;
     let ram_safety = cfg.ram_safety_bytes();
     let catalog = commands::load_catalog()?;
@@ -644,8 +709,9 @@ pub fn run(args: Args) -> Result<()> {
             if max_seq < need_min {
                 bail!("agent suite needs ctx >= {need_min}, engine loaded with {max_seq}");
             }
-            let toks = encode_haystack_tokens(
+            let toks = encode_prompt_tokens(
                 &spec.gguf,
+                text.as_deref(),
                 AGENT_FIRST_TOKENS + AGENT_FOLLOWUP_150 + AGENT_FOLLOWUP_750,
             )?;
             let first = &toks[..AGENT_FIRST_TOKENS];
@@ -688,7 +754,7 @@ pub fn run(args: Args) -> Result<()> {
         }
         "session" => {
             let max_seq = engine.info().max_seq;
-            let toks = encode_haystack_tokens(&spec.gguf, session::SESSION_TOKENS)?;
+            let toks = encode_prompt_tokens(&spec.gguf, text.as_deref(), session::SESSION_TOKENS)?;
             let (first, deltas) = session_prompts(&toks)?;
             // The longest prompt is the one conversation's fourth, and its reply follows it.
             let need_min = first.len()
@@ -711,7 +777,7 @@ pub fn run(args: Args) -> Result<()> {
                 ControlFlow::Continue(())
             })?;
             let rep = run_session_suite(&mut engine, &first, &deltas, SESSION_N_GEN, args.reps)?;
-            println!("{}", rep.summary());
+            println!("{}", rep.summary(text.is_none()));
             let doc = json!({
                 "model": spec.name,
                 "engine": spec.engine.name(),
@@ -742,7 +808,7 @@ pub fn run(args: Args) -> Result<()> {
                     target + LONG_N_GEN
                 );
             }
-            let prompt = encode_haystack_tokens(&spec.gguf, target)?;
+            let prompt = encode_prompt_tokens(&spec.gguf, text.as_deref(), target)?;
             let rep = run_long_suite(&mut engine, &prompt, LONG_N_GEN, args.reps)?;
             let doc = json!({
                 "model": spec.name,
@@ -809,6 +875,9 @@ pub fn run(args: Args) -> Result<()> {
             println!("{}", st.file_reads());
         }
     }
+    if let Some(path) = &args.text {
+        hide_text(&mut doc, path);
+    }
     doc["load_s"] = json!(round(load_s, 2));
     doc["free_ram_mib"] = json!(free_ram_mib);
     if let Some(mib) = free_vram_mib {
@@ -844,7 +913,6 @@ pub fn run(args: Args) -> Result<()> {
 pub(super) mod tests {
     use super::*;
     use hyperburn_sys::engine::builtin_engines;
-    use std::path::Path;
 
     pub(super) fn toy_engine(max_seq: usize) -> hyperburn_sys::engine::NativeEngine {
         let desc = builtin_engines()
@@ -960,6 +1028,49 @@ pub(super) mod tests {
         let (coding, kwargs) = prompt_suite("coding").expect("coding");
         assert_eq!((coding.tasks.len(), coding.n_gen), (6, 256));
         assert_eq!(kwargs, json!({}));
+    }
+
+    #[test]
+    fn a_prompt_cut_to_length_keeps_the_end_of_the_template() {
+        // 1 2 opens the user's message and 8 9 closes it.
+        let empty = [1, 2, 8, 9];
+        let full = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let suffix = template_end(&empty, &full, 6);
+        assert_eq!(suffix, 2);
+        assert_eq!(cut_prompt(&full, suffix, 6).unwrap(), [1, 2, 3, 4, 8, 9]);
+        assert_eq!(cut_prompt(&full, suffix, 9).unwrap(), full);
+        let err = cut_prompt(&full, suffix, 10).expect_err("too short");
+        assert!(err.to_string().contains("9 tokens"), "{err}");
+        assert!(err.to_string().contains("needs 10"), "{err}");
+    }
+
+    /// A reply may quote the text it was asked about.
+    #[test]
+    fn results_of_a_text_of_ones_own_name_the_file_and_hold_none_of_it() {
+        let doc = |tokens: [i32; 3]| {
+            let mut doc = json!({
+                "turns": [{"name": "first_6k", "tokens": tokens, "new_prompt_tokens": 3}],
+                "tasks": [{"name": "long", "tokens": [1]}],
+            });
+            hide_text(&mut doc, Path::new("somewhere/private/notes.txt"));
+            doc
+        };
+        let (a, b) = (doc([4, 5, 6]), doc([4, 5, 7]));
+        assert_eq!(a["text"], "notes.txt");
+        assert!(!a.to_string().contains("private"), "{a}");
+        // Two builds can still be compared.
+        assert!(
+            a["turns"][0]["tokens"]
+                .as_str()
+                .is_some_and(|h| h.len() == 64)
+        );
+        assert!(a["tasks"][0]["tokens"].is_string());
+        assert_eq!(
+            a["turns"][0]["tokens"],
+            doc([4, 5, 6])["turns"][0]["tokens"]
+        );
+        assert_ne!(a["turns"][0]["tokens"], b["turns"][0]["tokens"]);
+        assert_eq!(a["turns"][0]["new_prompt_tokens"], 3);
     }
 
     #[test]

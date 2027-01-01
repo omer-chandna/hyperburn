@@ -113,14 +113,18 @@ pub(super) struct SessionReport {
 }
 
 impl SessionReport {
-    /// What is printed after the turns.
-    pub(super) fn summary(&self) -> String {
-        format!(
-            "session summary: follow-up {:.1} ms | switch {:.1} ms\n\
-             The decode speeds above are higher than in real use: this suite's text repeats itself, so more drafts are \
-             right. Compare the prompt times.",
+    /// What is printed after the turns. repeats: they were made of the built-in text.
+    pub(super) fn summary(&self, repeats: bool) -> String {
+        let times = format!(
+            "session summary: follow-up {:.1} ms | switch {:.1} ms",
             self.followup_ms, self.switch_ms
-        )
+        );
+        if !repeats {
+            return times;
+        }
+        times
+            + "\nThe decode speeds above are higher than in real use: this suite's text repeats itself, so more drafts are \
+               right. Compare the prompt times."
     }
 }
 
@@ -419,8 +423,10 @@ mod tests {
             followup_ms: 409.6,
             switch_ms: 6884.9,
         };
+        let times = "session summary: follow-up 409.6 ms | switch 6884.9 ms";
+        assert_eq!(rep.summary(false), times);
         assert_eq!(
-            rep.summary(),
+            rep.summary(true),
             "session summary: follow-up 409.6 ms | switch 6884.9 ms\n\
              The decode speeds above are higher than in real use: this suite's text repeats itself, so more drafts are \
              right. Compare the prompt times."

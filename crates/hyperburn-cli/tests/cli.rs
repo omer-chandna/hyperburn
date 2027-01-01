@@ -850,6 +850,7 @@ fn bench_help_lists_flags() {
         .assert()
         .success()
         .stdout(predicate::str::contains("--suite"))
+        .stdout(predicate::str::contains("--text"))
         .stdout(predicate::str::contains("--reps"))
         .stdout(predicate::str::contains("--output"))
         .stdout(predicate::str::contains("--untuned"))
@@ -865,6 +866,28 @@ fn bench_refuses_a_setting_that_is_not_a_number() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("expected NAME=NUMBER"));
+}
+
+/// Both are said before a model is looked for.
+#[test]
+fn bench_reads_a_text_only_where_the_prompts_come_from_one() {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    let text = e.empty_dir("texts").join("notes.txt");
+    let run = |suite: &str| {
+        let mut cmd = e.cmd();
+        cmd.args(["bench", "no-such-model", "--suite", suite, "--text"])
+            .arg(&text);
+        cmd.assert().failure()
+    };
+    run("agent").stderr(predicate::str::contains("notes.txt"));
+    fs::write(&text, "a text").unwrap();
+    for suite in ["coding", "edit"] {
+        run(suite).stderr(predicate::str::contains("`agent`, `session` and `long`"));
+    }
+    for suite in ["agent", "session", "long"] {
+        run(suite).stderr(predicate::str::contains("unknown model"));
+    }
 }
 
 /// An engine that has nothing to tune: the command says so, succeeds, and stores nothing.
