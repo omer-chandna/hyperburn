@@ -3347,8 +3347,8 @@ hyperburn_status check_state_call(const hyperburn_engine* eng, const char* fn) {
 
 hyperburn_status check_part(const Q4Engine& e, int32_t from, int32_t to, const char* fn) {
     if (from >= 0 && from % kIdxPool == 0 && from < to && to <= e.max_seq) return HYPERBURN_OK;
-    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: a part of [%d, %d); it begins at a multiple of %d and ends by %d", fn,
-                        from, to, kIdxPool, e.max_seq);
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: a part of [%d, %d); it begins at a multiple of %d and ends by %d",
+                        fn, from, to, kIdxPool, e.max_seq);
 }
 
 // What the caller's memory must have.
@@ -3415,8 +3415,8 @@ hyperburn_status q_kv_load(hyperburn_engine* eng, const int32_t* tokens, int32_t
         for (const hyperburn_kv_part* p = parts; p != parts + n_parts; ++p) {
             TRY(check_part(e, p->from, p->to, "kv_load"));
             if (p->from > end || p->to <= end) {
-                return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: a part of [%d, %d) after %d positions", p->from, p->to,
-                                    end);
+                return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: a part of [%d, %d) after %d positions", p->from,
+                                    p->to, end);
             }
             uint64_t want = 0;
             runs.push_back(kv_runs(e, p->from, p->to, &want));
@@ -3485,7 +3485,8 @@ hyperburn_status q_slot_load(hyperburn_engine* eng, int32_t slot, int32_t pos, c
         hyperburn::PrefixMark mark;
         std::memcpy(&mark, src, sizeof mark);
         if (!(mark == hyperburn::prefix_mark(e.seq_tokens.data(), static_cast<size_t>(pos)))) {
-            return hyperburn_fail(HYPERBURN_ERR_INVALID, "slot_load: this is not the state after the %d tokens held", pos);
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "slot_load: this is not the state after the %d tokens held",
+                                pos);
         }
         TRY(use_device(e));
         const bool ready = std::exchange(e.ready, false);

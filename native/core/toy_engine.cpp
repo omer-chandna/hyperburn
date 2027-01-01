@@ -212,8 +212,8 @@ bool token_ok(int32_t t) { return t >= 0 && t < kVocab; }
 
 hyperburn_status check_state(const hyperburn_engine *e, const char *fn) {
     if (!e->stateless) return HYPERBURN_OK;
-    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: no recurrent state after kv_load (restore a slot, or prefill from 0)",
-                        fn);
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, 
+                        "%s: no recurrent state after kv_load (restore a slot, or prefill from 0)", fn);
 }
 
 hyperburn_status check_slot(int32_t slot) {
@@ -648,7 +648,8 @@ hyperburn_status toy_kv_load(hyperburn_engine *e, const int32_t *tokens, int32_t
         if (end != n) return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: %d tokens, but parts up to %d", n, end);
         for (int32_t i = 0; i < n; ++i)
             if (!token_ok(tokens[i]))
-                return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: token %d at %d outside the vocabulary", tokens[i], i);
+                return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: token %d at %d outside the vocabulary", tokens[i],
+                                    i);
         e->hist.clear();
         e->kv.assign(tokens, tokens + n);
         e->entries.assign(static_cast<size_t>(n), 0);

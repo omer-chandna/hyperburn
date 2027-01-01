@@ -288,8 +288,8 @@ std::string state_format(const Model& m, int kv_mode, const char* mode_name) {
     return text;
 }
 
-// One stretch of a part: rows of `width` bytes that lie `pitch` apart in the cache, and one behind the other in the part
-// from `off` on.
+// One stretch of a part: rows of `width` bytes that lie `pitch` apart in the cache, and one behind the other in the
+// part from `off` on.
 struct KvRun {
     uint8_t* at;
     size_t pitch, width, rows;
