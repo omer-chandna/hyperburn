@@ -549,17 +549,27 @@ ak_status split_missing(Q4Engine& e, WidePass& wp) {
         int places = at.in_half;
         size_t slots = 0;
         for (int sl = 0; sl < ex.n_slots; ++sl) slots += can_take(e, wp, sl, false);
+        // The link carries the CPU's outputs too. Those of the first block go along with the copies it waits for; the
+        // other blocks fetch theirs later.
+        constexpr uint64_t kOutputBytes = kD * sizeof(float);
+        auto of_first = [&](int x) { return at.begin[0][x + 1] - at.begin[0][x]; };
+        int outputs = 0;
+        for (int x = 0; x < kNExp; ++x) outputs += at.computed[x] > 0 ? of_first(x) : 0;
         // Give the CPU the least used ones for as long as that ends the layer sooner, and those that would find no
         // slot: else each block would have to copy them again.
         for (; copied > 0; --copied) {
-            const int n = missing[copied - 1].left;
+            const auto [x, n] = missing[copied - 1];
+            const int more = at.computed[x] > 0 ? 0 : of_first(x);
             if (e.pf_split != 2 && copied <= slots) {
-                if (cpu + cpu_ms_for(w, n) > behind + static_cast<double>(copied - 1) * each) break;
+                const double link = behind + static_cast<double>(copied - 1) * each +
+                                    static_cast<double>((outputs + more) * kOutputBytes) * w.ms_per_byte;
+                if (cpu + cpu_ms_for(w, n) > link) break;
                 if (places + n > kCpuUses) break;
             }
             cpu += cpu_ms_for(w, n);
             places += n;
-            at.at[missing[copied - 1].x] = At::kCpu;
+            outputs += more;
+            at.at[x] = At::kCpu;
         }
         at.rounds = places > kCpuUses;
         if (at.rounds) {  // they take the half that holds what was computed early
