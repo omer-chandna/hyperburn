@@ -4140,6 +4140,9 @@ fn qwen4exp_prompt_passes_do_not_depend_on_their_shape() {
 /// One pass over a long prompt leaves the logits and the state that short passes do. In it the CPU computes experts
 /// while routers have yet to run, up to its share of the output buffer, and more of them after the last router: its
 /// layers have more uses on the CPU than that share holds, on average. In the short ones a layer never comes near it.
+///
+/// How many uses the CPU gets depends on the machine. The size of the VRAM cache is therefore fixed, but the speed of
+/// the link and of the CPU is not: where the link is much faster, the count may be lower although nothing is wrong.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
@@ -4149,7 +4152,8 @@ fn qwen4exp_a_pass_of_6144_tokens_equals_short_ones() {
     let _g = gpu();
     let desc = qwen4exp();
     let tokens: Vec<i32> = all_prompts().into_iter().cycle().take(N).collect();
-    let pl = planned_placement(&desc, 8192, &[], None);
+    let mut pl = planned_placement(&desc, 8192, &[], None);
+    pl.vram_expert_bytes = pl.vram_expert_bytes.min(3 << 30);
     let read = |pf_cols: i32, more_than: u64| {
         let set = [("pf_cols", pf_cols)];
         let mut eng = create_with_placement(&desc, 8192, &set, &pl);
@@ -4161,7 +4165,10 @@ fn qwen4exp_a_pass_of_6144_tokens_equals_short_ones() {
         eng.snapshot(0).expect("snapshot");
         let state = (part_of(&mut eng, 0, N), slot_of(&mut eng, 0));
         println!("pf_cols {pf_cols}: {on_cpu} uses on the CPU");
-        assert!(on_cpu > more_than, "pf_cols {pf_cols}");
+        assert!(
+            on_cpu > more_than,
+            "pf_cols {pf_cols}: {on_cpu} uses on the CPU, not more than {more_than}. With a fast link that may be right"
+        );
         (sha, state)
     };
     let (sha, state) = read(256, 0);
