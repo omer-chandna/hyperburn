@@ -87,22 +87,70 @@ e: &mut E) -> Result<(), EngineError>` takes the pending one. `PrefixCache::gene
 
 - [ ] Failing GPU tests: `experts_read_ahead_change_no_bit` (6,144 and 750 tokens, a third of the experts on the SSD, against an
   engine without reading ahead), `a_failed_read_ahead_is_read_again`.
+- [ ] First: `ram_place` finds no place for the first layer of each expert size (0, 8, 32), so their experts are read one by one
+  (683 reads, 530 ms of waits in one prompt of 6,144 tokens). They may take the place of the farthest later layer.
+- [ ] Without an oracle only 40 to 60 % of the experts read ahead are used: keep it limited, and off below about 300 tokens.
 - [ ] A wide pass of 512 columns or more reads the file-tier experts of the next one or two layers into places of layers that
   are done. Not into places that a later layer of this pass needs, and only while reads for the current layer do not wait.
 - [ ] Measure `agent`, `session`, `coding` on both model files, 3 alternating pairs, with the RAM as it is and with
   `--ram-budget` as in Task 2.
 - [ ] Commit: `perf(qwen4exp): read a prompt's experts ahead of their layer`.
 
-### Task 4: What the profile points to
+### Task 4: Share the CPU's output buffer, and time the early copies right
 
-**Files:** `native/engines/qwen4exp/qwen4exp_ops.cuh` (`k_idx_score`), `qwen4exp_wide.cuh`, `qwen4exp_cuda.cu`,
-`native/tools/qwen4exp_check/check_ops.cu`
+The profile of Task 2 (1,150 to 1,500 experts on the SSD) found four things, built as Tasks 4, 9, 10 and 11, in this order and
+before Task 3. Each is measured and kept or dropped alone. Prototypes, with equal tokens:
 
-- [ ] Index scoring, if its bound was reached: one load of the pooled keys serves 8 or 16 columns. `check_ops` compares every
-  score with the kernel of today bit for bit, for 1 to `kIdxBatch` columns and every remainder.
-- [ ] Follow-ups of 300 to 1,500 tokens, if a cause was named: the change that removes it, with a test that no bit changes.
-- [ ] Measure `long`, `long --ctx 262144` (1 pair at least), `agent`, `session`.
-- [ ] Commits: `perf(qwen4exp): score the index for many columns at once`, `perf(qwen4exp): <cause>`.
+| Task | Cause | 750 tokens | 6,144 | 260,000 |
+|---|---|---:|---:|---:|
+| 4 | `cpu_early` fills the CPU's output buffer, so the split sends nearly all experts over the link | 0 | -15 % | part of -18 % |
+| 4 | `copy_early` queues copies for longer than the routers take, and block 0 waits for the last of them | -6 to -9 % | -3 % | - |
+| 9 | `k_idx_score` is 25 % of a prompt of 260,000 tokens | 0 | 0 | -8.6 % |
+| 10 | The GPU waits for n-gram rows that one thread reads (text that does not repeat) | -4 to -6 % | -5 to -8 % | - |
+| 11 | A kernel fetches the CPU's outputs over PCIe | -8.7 % | -3 to -4 % | - |
+
+**Files:** `native/engines/qwen4exp/qwen4exp_wide.cuh`, `qwen4exp_engine.cuh`; test: `crates/hyperburn-sys/tests/qwen4exp_gpu.rs`
+
+- [ ] `cpu_early` uses at most half of `kCpuUses` places of a layer, so that the split always has the other half. The buffer keeps
+  its size. A GPU test reads a prompt of 6,144 tokens in one pass and in short ones and compares the output bit for bit.
+- [ ] `copy_early` stops where the last router really runs. Not a constant factor: the engine learns from its own passes how
+  long it takes until a router has run (today `ms_per_col` stands for that), as it learns `ms_per_byte`. If a learned value
+  does not gain what the factor of 0.5 gains, say why.
+- [ ] Look at the price of a copy in the split (30 % dearer: -6 to -9 % at 150 tokens, 0 to -3 % above). Same rule: learned or left.
+- [ ] Measure the three apart: `agent`, `session`, prompts of 6,144 and 32,000 tokens, `coding`.
+- [ ] Commits: `perf(qwen4exp): leave the split half of the CPU's output buffer`, `perf(qwen4exp): <early copies>`.
+
+### Task 9: Score the index for four columns at once
+
+**Files:** `native/engines/qwen4exp/qwen4exp_ops.cuh` (`k_idx_score`), its launch, `native/tools/qwen4exp_check/check_ops.cu`
+
+- [ ] `check_ops` compares every score with the kernel of today bit for bit, for 1 to `kIdxBatch` columns, every remainder and
+  positions from 1 to 262,079. The old kernel stays in the check tool only.
+- [ ] One load of a pooled key serves four columns. 8 and 16 at once were slower (0.35 to 0.8 times).
+- [ ] Measure `long`, `long --ctx 262144` (1 pair), `agent`, `coding` (narrow passes must not get slower).
+- [ ] Commit: `perf(qwen4exp): score the index for four columns at once`.
+
+### Task 10: Read n-gram rows with several threads, and wait for them later
+
+**Files:** the read queue behind `hyperburn_host_io` (runtime), `native/engines/qwen4exp/qwen4exp_cuda.cu` (rows of a pass), `bench`
+
+- [ ] The benchmark's text repeats and hides this cost: `bench` can read its prompts from a text file, and the measurement uses
+  one that does not repeat (the repository's own source code and documents).
+- [ ] Rows are read by several threads (4 in the prototype). Experts keep their order and their share of the drive. Tests: a
+  failed row read is an error as today, a failed expert read is read again, no buffer is used after the queue ends.
+- [ ] The pass waits for its rows where layer 1 is launched, not at its start.
+- [ ] Measure 750, 1,500, 6,144 tokens of both texts, `coding`, `edit`.
+- [ ] Commits: `feat(bench): prompts from a text file`, `perf(runtime): <threads>`, `perf(qwen4exp): <wait later>`.
+
+### Task 11: Copy the CPU's outputs to VRAM instead of fetching them with a kernel
+
+**Files:** `native/engines/qwen4exp/qwen4exp_wide.cuh`, `qwen4exp_cuda.cu`, `qwen4exp_engine.cuh`
+
+- [ ] The copy engine brings the CPU's outputs of a batch to VRAM; the kernel that adds them reads VRAM. Wide passes only.
+- [ ] The buffer (64 MiB in the prototype) is counted by `vram_bytes` and the planner. Make it as small as the gain allows: 64 MiB
+  are about 34 expert slots, and decoding has fewer then.
+- [ ] Measure `agent`, `session`, 6,144 and 32,000 tokens, `coding` and `edit` (fewer slots).
+- [ ] Commit: `perf(qwen4exp): copy the CPU's outputs to VRAM`.
 
 ### Task 5: Hand out and take back a conversation's state
 
