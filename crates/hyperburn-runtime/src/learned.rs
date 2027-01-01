@@ -9,8 +9,8 @@
 //!
 //! - **Times** ([`Costs`]) belong to the engine and are kept from one request to the next: what a pass costs hardly
 //!   depends on the text, and a request need not start by measuring. The newest samples count most. One slow pass
-//!   or draft counts for at most half more than usual. What was not measured for long goes back to what the other
-//!   widths suggest.
+//!   counts for at most half more than usual. What was not measured for long goes back to what the other widths
+//!   suggest.
 //! - **Acceptance** belongs to the text and starts anew with each request, from the same values as for `qwen35`.
 //!   Every round also shows how many drafts of a lookup would have been right, if there was one, used or not. Without
 //!   that, a lookup that began badly would never be used again in a text whose drafts of the draft head do well,
@@ -529,22 +529,20 @@ impl Learned {
             _ if plan.keep_above > 0.0 && out.k < asked => out.k,
             _ => out.k.saturating_sub(1),
         };
-        let drafted = asked > 0 || gate;
-        self.costs.learn(out, drafted, chained);
+        self.costs.learn(out, asked > 0 || gate, chained);
 
-        // A pass or a draft that something else held up says nothing about drafts. Else what was measured counts, not
-        // what was expected: a width is also chosen because it is taken for faster than it is.
+        // A pass that something else held up says nothing about drafts. Else what was measured counts, not what was
+        // expected: a width is also chosen because it is taken for faster than it is.
         if let Some(e) = self.costs.estimate()
             && out.verify_ms.is_finite()
             && out.first_ms.is_finite()
             && out.chain_ms.is_finite()
         {
             let plain = e.verify[1] + e.fill;
-            let cut = |ms: f32, usual: f32| ms.max(0.0).min(SLOW * usual);
-            let first = if drafted { e.first } else { e.fill };
-            let ms = cut(out.verify_ms, e.verify[(out.k + 1).min(K_MAX_COLS)])
-                + cut(out.first_ms, first)
-                + cut(out.chain_ms, chained.max(1) as f32 * e.step);
+            let usual = e.verify[(out.k + 1).min(K_MAX_COLS)];
+            let ms = out.verify_ms.max(0.0).min(SLOW * usual)
+                + out.first_ms.max(0.0)
+                + out.chain_ms.max(0.0);
             let lead = self.lead.unwrap_or(LEAD_START * plain);
             let lead = lead + n as f32 * plain - (1.0 - LOSS_SHARE) * ms;
             self.lead = Some(lead.min(LEAD_MOST * plain));
@@ -1087,40 +1085,6 @@ mod tests {
             assert!(
                 twos >= 24,
                 "after a slow pass of {slow} columns: {:?}",
-                s.widths
-            );
-        }
-    }
-
-    /// Nor does a draft of the draft head that something held up, also at the start of a request, when little time has
-    /// been saved yet.
-    #[test]
-    fn one_slow_draft_does_not_stop_drafts() {
-        for (first_ms, chain_ms) in [(80.0, STEP_MS), (FIRST_MS, 80.0), (80.0, 80.0)] {
-            let mut s = Sim::new(3, |i| if i < 2 { 1.0 } else { 0.0 });
-            let mut p = s.policy();
-            s.run(&mut p, 600);
-            assert_eq!(s.usual_k(), 2);
-            let mut p = Policy::with_costs(&s.info(), p.into_costs(), false);
-            let plan = Plan {
-                k: 2,
-                ..p.plan(&[0], 100, MAX_K)
-            };
-            let out = RoundOut {
-                k: 2,
-                gate_rejected: false,
-                target: vec![0; 3],
-                draft: vec![0; 3],
-                draft_p: vec![0.0; 3],
-                first_ms,
-                chain_ms,
-                verify_ms: dear(3),
-            };
-            p.learn(&plan, &out, 1);
-            s.run(&mut p, 40);
-            assert_eq!(
-                s.widths[1], 0,
-                "plain steps after drafts of {first_ms} and {chain_ms} ms: {:?}",
                 s.widths
             );
         }
