@@ -416,7 +416,9 @@ pub struct ExpertStats {
     /// Bytes copied from RAM to VRAM, and bytes read from the files.
     pub bytes_in: [u64; 3],
     /// Time the GPU's compute stream stood still for experts: waiting for their copies, for the
-    /// host to find, read or schedule them, or for the CPU to compute them.
+    /// host to find, read or schedule them, or for the CPU to compute them. Passes that read prompts
+    /// count only the first wait of each block of columns, mostly for copies; what a block waits after
+    /// that, for the CPU's results above all, is left out.
     pub stall_ms: f64,
     /// Time the CPU spent computing experts, file reads excluded.
     pub cpu_ms: f64,

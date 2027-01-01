@@ -204,7 +204,9 @@ typedef struct {
      * column and chosen expert. bytes_in[RAM] was copied to VRAM, bytes_in[FILE] was read from the files. */
     uint64_t hits[3], bytes_in[3];
     /* Time the GPU's compute stream stood still for experts: waiting for their copies, for the host to find, read or
-     * schedule them, or for the CPU to compute them. */
+     * schedule them, or for the CPU to compute them. Passes that read prompts count only the first wait of each block
+     * of columns: until the copies already under way have ended or, if there are none, until the host and the CPU are
+     * done. What a block waits after that, for the CPU's results above all, is left out. */
     double stall_ms;
     double cpu_ms;     /* time the CPU spent computing experts, file reads excluded */
     uint64_t cpu_uses; /* uses computed on the CPU, a part of the sum of hits */
