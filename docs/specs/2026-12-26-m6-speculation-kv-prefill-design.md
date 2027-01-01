@@ -110,7 +110,7 @@ results (about 35 KB per column) are kept for all columns.
   32 MiB in VRAM, and the split counts them as work of the link. That buffer is part of the scratch memory that a pass
   borrows from the slots, so decoding has as many slots as without it. It holds one layer's outputs: those of the next
   are sent once the GPU has taken the last block's. Until 2027-01 a kernel read them over PCIe. The GPU could do
-  nothing else meanwhile, and prompts of 750 tokens and more took 3 to 7 % longer.
+  nothing else meanwhile, and prompts of 750 tokens and more took 1 to 7 % longer.
 - **Slots.** There is no ring of its own. Copies go through the 256 slots of the VRAM cache that are worth least,
   reckoned again after each layer. An expert's worth is its count as if the prompt had been decoded token by token, plus
   its share of the whole prompt. When the same text was read once more, the tokens decoded next found more experts in
