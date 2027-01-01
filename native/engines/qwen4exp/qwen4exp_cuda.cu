@@ -1225,10 +1225,8 @@ ak_status attn_block(Q4Engine& e, const Layer& L, int layer, int T, int pos0, co
         for (int c0 = 0; c0 < n_sparse; c0 += kIdxBatch) {
             const int bn = std::min(kIdxBatch, n_sparse - c0);
             const int bp = pos_s + c0;
-            const int max_vis = (bp + bn) / kIdxPool;
-            k_idx_score<<<dim3((max_vis + 7) / 8, bn), 256, 0, s>>>(
-                idx_q + static_cast<size_t>(c0) * kIdxHq * kIdxHd, L.idx_k_pool, b.idx_scores, score_stride, bp,
-                inv_sqrt_hd);
+            launch_idx_score(idx_q + static_cast<size_t>(c0) * kIdxHq * kIdxHd, L.idx_k_pool, b.idx_scores,
+                             score_stride, bp, bn, inv_sqrt_hd, s);
             k_idx_topk<<<bn, kIdxTopBlocks, 0, s>>>(b.idx_scores, score_stride, b.idx_sel, bp);
             const float* qfc = qf + static_cast<size_t>(c_dense + c0) * kHq * kHd;
             const float* qgc = qg + static_cast<size_t>(c_dense + c0) * kHq * 2 * kHd;

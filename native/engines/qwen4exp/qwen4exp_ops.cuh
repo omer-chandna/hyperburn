@@ -680,35 +680,83 @@ __global__ void __launch_bounds__(32) k_idx_q_prep(float* iq, const float* q_nor
     for (int j = 0; j < 4; ++j) qh[lane + 32 * j] = vals[j];
 }
 
+constexpr int kIdxRun = 32;  // keys that a warp of k_idx_score goes over
 // Indexer scoring: score[c, b] = sum_{h=0..3} max(iq[c, h] . pk[b], 0) * (1/sqrt(128)) for b < (pos0 + c + 1) / 4.
-// 8 warps per CTA (1 warp per pooled block), query staged in shared memory. grid (ceil(max_vis / 8), n_cols), 256.
-__global__ void __launch_bounds__(256) k_idx_score(const float* iq, const __half* cache_pool, float* scores,
-                                                   int score_stride, int pos0, float inv_sqrt_hd) {
-    __shared__ float sq[kIdxHq][kIdxHd];
-    const int c = blockIdx.y;
+// A warp scores kIdxRun keys for one column and keeps the column's query in registers. It does 4 keys at a time, 8
+// lanes each: a lane has 16 of the 128 products of each head, so 3 steps between lanes are left of the 5 that one key
+// a warp needs, and the last two are shared by the heads. The products are summed in the order of qg_warp_sum over 32
+// lanes, so the bits are those of one key a warp. Columns come first in the grid: blocks that run together then read
+// the same keys, which the L2 cache holds. grid (n_cols, ceil(max_vis / (2 kIdxRun))), 64 threads.
+__global__ void __launch_bounds__(64) k_idx_score(const float* iq, const __half* cache_pool, float* scores,
+                                                  int score_stride, int pos0, float inv_sqrt_hd) {
+    constexpr int kKeys = 4, kLanes = 32 / kKeys;
+    const int c = blockIdx.x;
+    const int lane = threadIdx.x & (kLanes - 1);
+    const int key = (threadIdx.x & 31) / kLanes;
+    const int first = (blockIdx.y * 2 + (threadIdx.x >> 5)) * kIdxRun;
+    const int end = min(first + kIdxRun, (pos0 + c + 1) / kIdxPool);
+    if (first >= end) return;
+    // Part p of a lane is what lane + 8 p has with one key a warp.
+    float4 q[kIdxHq][kKeys];
     const float* qc = iq + static_cast<size_t>(c) * kIdxHq * kIdxHd;
-    for (int i = threadIdx.x; i < kIdxHq * kIdxHd; i += blockDim.x) {
-        sq[i / kIdxHd][i % kIdxHd] = qc[i];
-    }
-    __syncthreads();
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int b = blockIdx.x * 8 + warp;
-    const int n_vis = (pos0 + c + 1) / kIdxPool;
-    if (b >= n_vis) return;
-    const uint2 raw = *reinterpret_cast<const uint2*>(cache_pool + static_cast<size_t>(b) * kIdxHd + lane * 4);
-    const __half2* k2 = reinterpret_cast<const __half2*>(&raw);
-    const float2 a0 = __half22float2(k2[0]);
-    const float2 a1 = __half22float2(k2[1]);
-    float sc = 0.f;
 #pragma unroll
     for (int h = 0; h < kIdxHq; ++h) {
-        const float* qh = sq[h] + lane * 4;
-        float dot = qh[0] * a0.x + qh[1] * a0.y + qh[2] * a1.x + qh[3] * a1.y;
-        dot = akd::qg_warp_sum(dot);
-        if (lane == 0) sc += fmaxf(dot, 0.0f) * inv_sqrt_hd;
+#pragma unroll
+        for (int p = 0; p < kKeys; ++p) {
+            q[h][p] = *reinterpret_cast<const float4*>(qc + h * kIdxHd + (lane + kLanes * p) * 4);
+        }
     }
-    if (lane == 0) scores[static_cast<size_t>(c) * score_stride + b] = sc;
+    uint2 next[kKeys];
+    auto load = [&](int b) {
+        const __half* k = cache_pool + static_cast<size_t>(min(b, end - 1)) * kIdxHd;
+#pragma unroll
+        for (int p = 0; p < kKeys; ++p) next[p] = *reinterpret_cast<const uint2*>(k + (lane + kLanes * p) * 4);
+    };
+    load(first + key);
+    for (int b0 = first; b0 < end; b0 += kKeys) {
+        float dot[kIdxHq][kKeys];
+#pragma unroll
+        for (int p = 0; p < kKeys; ++p) {
+            const __half2* k2 = reinterpret_cast<const __half2*>(&next[p]);
+            const float2 a0 = __half22float2(k2[0]);
+            const float2 a1 = __half22float2(k2[1]);
+#pragma unroll
+            for (int h = 0; h < kIdxHq; ++h) {
+                // Written out: the compiler may fuse a sum of products in more than one way, each with its own bits.
+                const float4 w = q[h][p];
+                const float xy = __fmaf_rn(w.x, a0.x, __fmul_rn(w.y, a0.y));
+                dot[h][p] = __fmaf_rn(w.w, a1.y, __fmaf_rn(w.z, a1.x, xy));
+            }
+        }
+        // The keys after these, while these are summed.
+        if (b0 + kKeys < end) load(b0 + kKeys + key);
+        float v[kIdxHq];
+#pragma unroll
+        for (int h = 0; h < kIdxHq; ++h) {
+            v[h] = (dot[h][0] + dot[h][2]) + (dot[h][1] + dot[h][3]);
+            v[h] += __shfl_xor_sync(0xffffffff, v[h], 4);
+        }
+        // Each step leaves a lane half of the heads, in the end head lane & 3.
+        const bool hi2 = (lane & 2) != 0, hi1 = (lane & 1) != 0;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            v[h] = (hi2 ? v[h + 2] : v[h]) + __shfl_xor_sync(0xffffffff, hi2 ? v[h] : v[h + 2], 2);
+        }
+        const float m = fmaxf((hi1 ? v[1] : v[0]) + __shfl_xor_sync(0xffffffff, hi1 ? v[0] : v[1], 1), 0.0f);
+        float sc = __fmaf_rn(m, inv_sqrt_hd, 0.0f);
+#pragma unroll
+        for (int h = 1; h < kIdxHq; ++h) sc = __fmaf_rn(__shfl_xor_sync(0xffffffff, m, h), inv_sqrt_hd, sc);
+        if (lane == 0 && b0 + key < end) scores[static_cast<size_t>(c) * score_stride + b0 + key] = sc;
+    }
+}
+
+// Scores the keys that n_cols columns from pos0 on see, if they see any.
+inline void launch_idx_score(const float* iq, const __half* cache_pool, float* scores, int score_stride, int pos0,
+                             int n_cols, float inv_sqrt_hd, cudaStream_t s) {
+    const int max_vis = (pos0 + n_cols) / kIdxPool;
+    if (max_vis == 0) return;
+    k_idx_score<<<dim3(n_cols, (max_vis + 2 * kIdxRun - 1) / (2 * kIdxRun)), 64, 0, s>>>(
+        iq, cache_pool, scores, score_stride, pos0, inv_sqrt_hd);
 }
 
 __device__ __forceinline__ bool idx_better(float v1, int i1, float v2, int i2) {
