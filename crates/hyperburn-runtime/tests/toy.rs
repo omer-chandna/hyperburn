@@ -920,7 +920,7 @@ fn reuse_restore_equals_fresh() {
     assert_eq!(second.tokens, greedy(&p2, 120));
 }
 
-/// The slot of [`Reuse::end`] holds the prompt and the reply as far as `kept` says, wherever a stop token lies in its
+/// A snapshot after the reply holds the prompt and the reply as far as `kept` says, wherever a stop token lies in its
 /// round, at the length limit, and after a cancel: a prompt that goes on from there equals a fresh run.
 #[test]
 fn the_end_of_a_reply_equals_a_fresh_run() {
@@ -936,8 +936,8 @@ fn the_end_of_a_reply_equals_a_fresh_run() {
         }
     }
     let check = |e: &mut Recorder, p: &[i32], out: &GenOutput, what: &str| {
-        assert_eq!(e.calls.last(), Some(&Call::Snapshot(SLOT)), "{what}");
         let kept = out.kept.expect(what);
+        e.snapshot(SLOT).expect(what);
         assert_eq!(
             kept,
             p.len() + out.tokens.len() - usize::from(out.finish != Finish::Stop),
@@ -975,11 +975,12 @@ fn the_end_of_a_reply_equals_a_fresh_run() {
             assert_eq!(out.finish, Finish::Stop, "{what}");
             assert_eq!(out.tokens, want[..j], "{what}");
             let mut last = e.calls.iter().rev();
-            if let Some(Call::Commit(n)) = last.nth(1)
+            if let Some(Call::Commit(n)) = last.next()
                 && let Some(Call::Round { used, .. }) = last.next()
             {
                 places.insert((*used, n - 1));
             }
+            assert!(!e.calls.contains(&Call::Snapshot(SLOT)), "{what}");
             check(&mut e, &p, &out, &what);
         }
         for max_new in [1, 2, 17] {
@@ -1015,7 +1016,7 @@ fn the_end_of_a_reply_equals_a_fresh_run() {
 }
 
 /// A reply does not fail because the state at its end could not be kept. An engine may lose its sequence with it, so
-/// the next request starts from nothing.
+/// the next request starts from nothing. If that one is the first to take the snapshot, a device error fails it.
 #[test]
 fn a_failed_end_snapshot_keeps_the_reply() {
     let mut e = Recorder::new(toy());
@@ -1027,17 +1028,82 @@ fn a_failed_end_snapshot_keeps_the_reply() {
         .generate(&mut e, &request(&p, 20), &[10, 50], &mut go)
         .expect("the reply stands");
     assert_eq!(got.out.tokens, greedy(&p, 20));
-    assert_eq!((got.out.finish, got.out.kept), (Finish::Length, None));
+    assert_eq!(got.out.finish, Finish::Length);
+    let err = cache.finish(&mut e).expect_err("the copy fails");
+    assert_eq!(err.status, Status::Device);
+    assert!(cache.slot_lens().iter().all(Option::is_none));
+    assert_eq!(cache.finish(&mut e), Ok(()), "nothing is pending any more");
     let failed = |c: &&Call| matches!(c, Call::Snapshot(_));
     assert_eq!(e.calls.iter().filter(failed).count(), 1);
+
+    cache
+        .generate(&mut e, &request(&p, 20), &[10, 50], &mut go)
+        .expect("another reply");
+    let got_2 = cache.generate(&mut e, &request(&p, 20), &[10, 50], &mut go);
+    assert_eq!(got_2, Err(RuntimeError::Engine(err)));
 
     e.loses_snapshots = false;
     let next = [p, got.out.tokens, noise(112, 9)].concat();
     let got = cache
         .generate(&mut e, &request(&next, 20), &[10, 50], &mut go)
         .expect("the next request");
+    assert_eq!(got.cached_tokens, 0);
     assert_eq!(got.out.tokens, greedy(&next, 20));
-    assert_eq!(got.out.kept, Some(next.len() + 19));
+    assert_eq!(cache.finish(&mut e), Ok(()));
+    assert!(cache.slot_lens().contains(&Some(next.len() + 19)));
+}
+
+/// A reply that no prompt will repeat: its state is not saved, and the slot meant for it holds what it held.
+#[test]
+fn a_skipped_end_leaves_its_slot() {
+    let mut e = Recorder::new(toy());
+    let mut cache = PrefixCache::new(1);
+    let mut go = |_: &[i32]| ControlFlow::Continue(());
+    let p = noise(141, 60);
+    let first = cache
+        .generate(&mut e, &request(&p, 20), &[], &mut go)
+        .expect("a reply");
+    cache.finish(&mut e).expect("its end");
+    let next = [p, first.out.tokens, noise(142, 9)].concat();
+    e.calls.clear();
+    for _ in 0..2 {
+        let got = cache
+            .generate(&mut e, &request(&next, 20), &[], &mut go)
+            .expect("the next request");
+        assert_eq!(got.cached_tokens, 60 + 19);
+        cache.skip_end();
+        cache.finish(&mut e).expect("nothing to do");
+        assert_eq!(cache.slot_lens(), [Some(60 + 19)]);
+    }
+    assert!(!e.calls.iter().any(|c| matches!(c, Call::Snapshot(_))));
+}
+
+/// A reply is returned before the state at its end is saved. The next request saves it first, and finds it.
+#[test]
+fn a_pending_snapshot_is_taken_before_the_next_request() {
+    let mut e = Recorder::new(toy());
+    let mut cache = PrefixCache::new(4);
+    let mut go = |_: &[i32]| ControlFlow::Continue(());
+    let p = noise(131, 60);
+    let reply = cache
+        .generate(&mut e, &request(&p, 20), &[10, 50], &mut go)
+        .expect("a reply")
+        .out;
+    let saves = |c: &Call| matches!(c, Call::Snapshot(_));
+    assert!(!e.calls.iter().any(saves), "{:?}", e.calls);
+
+    e.calls.clear();
+    let next = [p, reply.tokens, noise(132, 9)].concat();
+    let got = cache
+        .generate(&mut e, &request(&next, 20), &[10, 50], &mut go)
+        .expect("the next request");
+    let Call::Snapshot(slot) = e.calls[0] else {
+        panic!("{:?}", e.calls);
+    };
+    assert_eq!(e.calls[1], Call::Restore(slot));
+    assert_eq!(e.calls.iter().filter(|c| saves(c)).count(), 1);
+    assert_eq!(got.cached_tokens, 60 + 19);
+    assert_eq!(got.out.tokens, greedy(&next, 20));
 }
 
 /// Where decoding leaves another state than a prefill, the next prompt reads the reply again, to equal a fresh run.
@@ -1152,6 +1218,7 @@ fn sampling_with_drafts_equals_plain_for_a_seed() {
             ControlFlow::Continue(())
         })
         .unwrap();
+    cache.finish(&mut e).unwrap();
     let before = cache.slot_lens();
     let bad = GenRequest {
         sampling: Some(Sampling {

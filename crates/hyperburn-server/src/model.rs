@@ -1,6 +1,6 @@
 //! The engine thread: model loading, request execution and idle unload.
 //!
-//! One OS thread owns the engine (`NativeEngine` is `Send`, not `Sync`), the tokenizer, the chat
+//! One OS thread owns the engine (it is `Send`, not `Sync`), the tokenizer, the chat
 //! template and the prefix cache. Requests reach it through a queue and run one at a time. The
 //! thread waits on the queue with the idle timeout, so unloading can never overlap a request.
 
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use hyperburn_gguf::{GgufFile, SamplingDefaults};
 use hyperburn_runtime::{Finish, GenRequest, PrefixCache, RuntimeError, snap_points};
-use hyperburn_sys::engine::{Engine, EngineDesc, ExpertStats, ModelInfo, NativeEngine, Status};
+use hyperburn_sys::engine::{Engine, EngineDesc, ExpertStats, ModelInfo, Status};
 use hyperburn_tokenizer::{ChatTemplate, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -320,7 +320,7 @@ struct Loaded {
     /// Identifies the model: the same weights on the same engine are not reloaded.
     key: (PathBuf, String),
     name: String,
-    engine: NativeEngine,
+    engine: Box<dyn Engine + Send>,
     cache: PrefixCache,
 }
 
@@ -427,7 +427,11 @@ impl Worker {
             return;
         }
         (self.hook)(Event::Started);
-        let run = catch_unwind(AssertUnwindSafe(|| self.chat(&req, &out)));
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            self.chat(&req, &out)?;
+            self.keep_end();
+            Ok(())
+        }));
         match run {
             Ok(Ok(())) => {}
             Ok(Err(e)) => out.fail(e),
@@ -438,6 +442,18 @@ impl Worker {
             }
         }
         (self.hook)(Event::Idle);
+    }
+
+    /// Saves the state at the end of a reply that its client already has. A device error ends the engine, as one in a
+    /// request does.
+    fn keep_end(&mut self) {
+        let Some(l) = &mut self.loaded else { return };
+        if let Err(e) = l.cache.finish(l.engine.as_mut()) {
+            eprintln!("[serve] cannot keep the state at the end of the reply: {e}");
+            if e.status == Status::Device {
+                self.unload();
+            }
+        }
     }
 
     fn resolve(&self, req: &ChatRequest) -> Result<ModelSpec, ApiError> {
@@ -603,7 +619,7 @@ impl Worker {
         };
         let run = l
             .cache
-            .generate(&mut l.engine, &gen_req, &points, &mut on_tokens);
+            .generate(l.engine.as_mut(), &gen_req, &points, &mut on_tokens);
         let gen_out = match run {
             Ok(g) => g,
             Err(e) => {
@@ -617,6 +633,10 @@ impl Worker {
                 });
             }
         };
+        if stopped {
+            // The client gets less than the model made, so its next prompt does not repeat this reply.
+            l.cache.skip_end();
+        }
         self.usage.record(Record {
             ts: now(),
             agent: req.agent,
@@ -906,7 +926,7 @@ fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<
     Ok(Loaded {
         key,
         name: spec.name.clone(),
-        engine,
+        engine: Box::new(engine),
         cache,
     })
 }
@@ -917,10 +937,14 @@ mod tests {
     use axum::http::StatusCode;
     use hyperburn_gguf::Value;
     use hyperburn_gguf::testutil::GgufBuilder;
+    use hyperburn_sys::engine::{
+        EngineError, NativeEngine, Prefill, RoundIn, RoundOut, Sampling, Snap,
+    };
     use hyperburn_sys::{Completion, HostIo, Placement, Request};
     use std::io;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
+    use tokio::sync::mpsc::UnboundedReceiver;
 
     /// The user asked for a KV precision, not for a setting called `kv8`.
     #[test]
@@ -1101,6 +1125,41 @@ mod tests {
         }
     }
 
+    /// A worker with `engine` loaded for the toy model in `gguf`, which it is also asked for by any name.
+    fn worker(gguf: PathBuf, engine: Box<dyn Engine + Send>, hook: Hook) -> Worker {
+        let spec = ModelSpec {
+            name: "m".into(),
+            gguf: gguf.clone(),
+            engine: hyperburn_sys::engine::builtin_engines().remove(0),
+        };
+        Worker {
+            rx: channel().1,
+            cfg: ServerConfig {
+                ctx: 256,
+                ..ServerConfig::default()
+            },
+            source: Arc::new(OneModel(spec.clone())),
+            hook,
+            stopping: Arc::new(AtomicBool::new(false)),
+            usage: UsageLog::open(None),
+            loaded: Some(Loaded {
+                key: (gguf, spec.engine.name()),
+                name: "m".into(),
+                cache: PrefixCache::new(engine.info().n_snapshot_slots),
+                engine,
+            }),
+            text: None,
+        }
+    }
+
+    fn hello() -> ChatRequest {
+        ChatRequest {
+            messages: vec![serde_json::json!({"role": "user", "content": "hello"})],
+            max_tokens: Some(8),
+            ..ChatRequest::default()
+        }
+    }
+
     /// Loading takes long, and from a slow drive longest: a read that failed or came too late fails its
     /// request, and the next one finds the model where it was.
     #[test]
@@ -1114,43 +1173,17 @@ mod tests {
         let engine = toy
             .create_with(&gguf, 256, &[], Some(&placement), Some(drive.clone()))
             .unwrap();
-        let spec = ModelSpec {
-            name: "m".into(),
-            gguf: gguf.clone(),
-            engine: toy,
-        };
         let unloads = Arc::new(AtomicUsize::new(0));
         let seen = unloads.clone();
-        let mut worker = Worker {
-            rx: channel().1,
-            cfg: ServerConfig {
-                ctx: 256,
-                ..ServerConfig::default()
-            },
-            source: Arc::new(OneModel(spec.clone())),
-            hook: Arc::new(move |e| {
-                if matches!(e, Event::Loaded | Event::Unloaded) {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                }
-            }),
-            stopping: Arc::new(AtomicBool::new(false)),
-            usage: UsageLog::open(None),
-            loaded: Some(Loaded {
-                key: (gguf, spec.engine.name()),
-                name: "m".into(),
-                cache: PrefixCache::new(engine.info().n_snapshot_slots),
-                engine,
-            }),
-            text: None,
-        };
+        let hook: Hook = Arc::new(move |e| {
+            if matches!(e, Event::Loaded | Event::Unloaded) {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut worker = worker(gguf, Box::new(engine), hook);
         let mut ask = || {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let req = ChatRequest {
-                messages: vec![serde_json::json!({"role": "user", "content": "hello"})],
-                max_tokens: Some(8),
-                ..ChatRequest::default()
-            };
-            worker.handle(req, tx);
+            worker.handle(hello(), tx);
             let mut last = None;
             while let Ok(m) = rx.try_recv() {
                 last = Some(m);
@@ -1179,5 +1212,194 @@ mod tests {
             0,
             "the model was loaded again"
         );
+    }
+
+    /// What happens to a request, in order: the end of its answer as the client's side gets it, the snapshots between
+    /// passes, and the server's events.
+    #[derive(Default)]
+    struct Log {
+        rx: Option<UnboundedReceiver<Msg>>,
+        seen: Vec<&'static str>,
+        /// The text of the last answer.
+        content: String,
+        /// The client leaves at the first token.
+        leaves: bool,
+    }
+
+    impl Log {
+        fn note(&mut self, what: &'static str) {
+            while let Some(m) = self.rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
+                match m {
+                    Msg::Done(c) => {
+                        self.seen.push("done");
+                        self.content = c.content;
+                    }
+                    Msg::Fail(_) => self.seen.push("fail"),
+                    _ => {}
+                }
+            }
+            self.seen.push(what);
+        }
+    }
+
+    /// The toy engine, which logs its snapshots between passes. They fail with `fails`.
+    struct Watched {
+        e: NativeEngine,
+        log: Arc<Mutex<Log>>,
+        fails: Option<Status>,
+    }
+
+    impl Engine for Watched {
+        fn info(&self) -> &ModelInfo {
+            self.e.info()
+        }
+        fn prefill(
+            &mut self,
+            tokens: &[i32],
+            start: usize,
+            snaps: &[Snap],
+            want_logits: bool,
+        ) -> Result<Prefill, EngineError> {
+            self.e.prefill(tokens, start, snaps, want_logits)
+        }
+        fn forward(&mut self, tokens: &[i32], pos: usize) -> Result<Vec<i32>, EngineError> {
+            self.e.forward(tokens, pos)
+        }
+        fn round(&mut self, r: &RoundIn) -> Result<RoundOut, EngineError> {
+            self.e.round(r)
+        }
+        fn commit(&mut self, n: usize) -> Result<(), EngineError> {
+            self.e.commit(n)
+        }
+        fn snapshot(&mut self, slot: usize) -> Result<(), EngineError> {
+            self.log.lock().unwrap().note("snapshot");
+            match self.fails {
+                None => self.e.snapshot(slot),
+                Some(status) => Err(EngineError {
+                    status,
+                    message: "the copy failed".into(),
+                }),
+            }
+        }
+        fn restore(&mut self, slot: usize) -> Result<(), EngineError> {
+            self.e.restore(slot)
+        }
+        fn drop_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+            self.e.drop_slot(slot)
+        }
+        fn profile(&mut self) -> Result<Vec<(f32, i32)>, EngineError> {
+            self.e.profile()
+        }
+        fn set_sampling(&mut self, sampling: Option<Sampling>) -> Result<(), EngineError> {
+            self.e.set_sampling(sampling)
+        }
+    }
+
+    /// A worker over a [`Watched`] toy, and what sends it a request and returns what happened and the answer's text.
+    struct Watch {
+        worker: Worker,
+        log: Arc<Mutex<Log>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Watch {
+        fn new(fails: Option<Status>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let gguf = dir.path().join("m.gguf");
+            std::fs::write(&gguf, letters()).unwrap();
+            let log = Arc::new(Mutex::new(Log::default()));
+            let engine = Watched {
+                e: hyperburn_sys::engine::builtin_engines()
+                    .remove(0)
+                    .create(&gguf, 256, &[])
+                    .unwrap(),
+                log: log.clone(),
+                fails,
+            };
+            let events = log.clone();
+            let hook: Hook = Arc::new(move |e| {
+                let what = match e {
+                    Event::Tokens { .. } => {
+                        let mut log = events.lock().unwrap();
+                        if log.leaves {
+                            log.rx = None;
+                        }
+                        return;
+                    }
+                    Event::Loaded => "loaded",
+                    Event::Unloaded => "unloaded",
+                    Event::Idle => "idle",
+                    _ => return,
+                };
+                events.lock().unwrap().note(what);
+            });
+            Self {
+                worker: worker(gguf, Box::new(engine), hook),
+                log,
+                _dir: dir,
+            }
+        }
+
+        fn ask(&mut self, req: ChatRequest) -> (Vec<&'static str>, String) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            self.log.lock().unwrap().rx = Some(rx);
+            self.worker.handle(req, tx);
+            let mut log = self.log.lock().unwrap();
+            (std::mem::take(&mut log.seen), log.content.clone())
+        }
+    }
+
+    /// The client does not wait for what only its next request needs.
+    #[test]
+    fn a_reply_is_done_before_its_snapshot() {
+        let mut w = Watch::new(None);
+        let (seen, content) = w.ask(hello());
+        assert_eq!(seen, ["done", "snapshot", "idle"]);
+        assert!(!content.is_empty());
+    }
+
+    /// A client that left may come back with what it got so far.
+    #[test]
+    fn a_reply_whose_client_left_has_its_state_saved() {
+        let mut w = Watch::new(None);
+        w.log.lock().unwrap().leaves = true;
+        assert_eq!(w.ask(hello()).0, ["snapshot", "idle"]);
+    }
+
+    /// The engine is gone after a device error, as after one in a request, but the client has its whole reply, and the
+    /// next request loads the model again. After another error the engine goes on.
+    #[test]
+    fn a_device_error_in_the_snapshot_unloads_the_engine_after_the_reply() {
+        let (_, want) = Watch::new(None).ask(hello());
+        let mut w = Watch::new(Some(Status::Device));
+        let (seen, content) = w.ask(hello());
+        assert_eq!(seen, ["done", "snapshot", "unloaded", "idle"]);
+        assert_eq!(content, want);
+        let (seen, content) = w.ask(hello());
+        assert_eq!(seen, ["loaded", "done", "idle"]);
+        assert_eq!(content, want);
+
+        let mut w = Watch::new(Some(Status::Oom));
+        for _ in 0..2 {
+            let (seen, content) = w.ask(hello());
+            assert_eq!(seen, ["done", "snapshot", "idle"]);
+            assert_eq!(content, want);
+        }
+    }
+
+    /// The client gets less than the model made, and sends back what it got: nothing goes on from the engine's state.
+    #[test]
+    fn a_reply_cut_by_a_stop_string_takes_no_snapshot() {
+        let mut w = Watch::new(None);
+        let (_, whole) = w.ask(hello());
+        let stop = whole.chars().nth(3).unwrap().to_string();
+        let (seen, content) = w.ask(ChatRequest {
+            stop: Some(serde_json::json!(stop)),
+            ..hello()
+        });
+        assert_eq!(content, whole[..whole.find(&stop).unwrap()]);
+        assert_eq!(seen, ["done", "idle"]);
+        // The reply that is not cut has its state saved again.
+        assert_eq!(w.ask(hello()), (vec!["done", "snapshot", "idle"], whole));
     }
 }

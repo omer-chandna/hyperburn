@@ -8,7 +8,8 @@
 //! cache holds, picks the longest slot that starts a new prompt, and chooses where the new prefill
 //! takes snapshots and which slots they overwrite (least recently used first). One more is taken at
 //! the end of the reply, for a next prompt that repeats it, unless the engine's decoding leaves other
-//! bits than a prefill: what a prompt generates would then depend on what ran before it.
+//! bits than a prefill: what a prompt generates would then depend on what ran before it. The reply
+//! does not wait for that one: [`PrefixCache::finish`] takes it.
 //!
 //! Ported from `Qwen35Model.generate_cached` and `ChatFormat.snap_points` in qwen-coder-kernel
 //! (`adakernel/qwen35.py`, `adakernel/serve.py`).
@@ -20,7 +21,7 @@
 
 use std::ops::ControlFlow;
 
-use hyperburn_sys::engine::{Engine, Snap};
+use hyperburn_sys::engine::{Engine, EngineError, Snap, Status};
 
 use crate::{Costs, GenOutput, GenRequest, Reuse, RuntimeError, generate_with};
 
@@ -89,6 +90,8 @@ pub struct PrefixCache {
     clock: u64,
     /// Tokens the engine's KV cache is known to hold from position 0 (it may hold more).
     kv: Vec<i32>,
+    /// The snapshot at the end of the last reply, until it is taken: its slot and the prefix it will hold.
+    pending: Option<(usize, Vec<i32>)>,
     /// What the engine's rounds cost, for the next request to start from.
     costs: Costs,
 }
@@ -110,6 +113,7 @@ impl PrefixCache {
             used: vec![0; n_slots],
             clock: 0,
             kv: Vec::new(),
+            pending: None,
             costs: Costs::default(),
         }
     }
@@ -118,6 +122,7 @@ impl PrefixCache {
     pub fn clear(&mut self) {
         self.slots.iter_mut().for_each(|s| *s = None);
         self.kv.clear();
+        self.pending = None;
     }
 
     /// Length of the prefix each slot holds (`None` for an empty slot), for tests and logs.
@@ -143,7 +148,8 @@ impl PrefixCache {
     /// The state at the end of the generation gets one of the slots that are left: a free one, else
     /// the restored one if it holds the end of an earlier reply (this one goes on from there), else
     /// the least recently used, else the restored one after all. None if the points need them all.
-    /// The slot holds what it held until that state is saved.
+    /// The slot holds what it held until that state is saved. An end that is still pending from the
+    /// last generation is given up: this one's prefill ends the sequence it is the state of.
     ///
     /// Call [`committed`](Self::committed) once the generation succeeded, or [`clear`](Self::clear)
     /// if it failed in the engine. Until then the cache trusts nothing past the restored position:
@@ -212,6 +218,7 @@ impl PrefixCache {
             .or_else(|| oldest(&taken))
             .or(restored);
         // From here on, positions >= start are being rewritten.
+        self.pending = None;
         self.kv.truncate(start);
         for s in &snaps {
             self.slots[s.slot] = None;
@@ -225,15 +232,10 @@ impl PrefixCache {
     }
 
     /// The generation planned as `reuse` for `ids` succeeded with `out`: the engine's KV cache holds
-    /// `ids`, and what `out` kept of the reply after it, and each snapshot's slot holds its prefix.
-    /// Do not call it for a failed generation.
+    /// `ids` and the reply after it as far as `out.kept` says, and each snapshot's slot holds its
+    /// prefix. That at the end is still to be taken: see [`finish`](Self::finish). Do not call it
+    /// for a failed generation.
     pub fn committed(&mut self, ids: &[i32], reuse: &Reuse, out: &GenOutput) {
-        if reuse.end.is_some() && out.kept.is_none() && !out.tokens.is_empty() {
-            // The snapshot at the end failed, and an engine may lose its sequence with it (qwen35
-            // does): a restore would then fail the next request.
-            self.clear();
-            return;
-        }
         self.kv.clear();
         self.kv.extend_from_slice(ids);
         for s in &reuse.snaps {
@@ -241,8 +243,32 @@ impl PrefixCache {
         }
         if let (Some(slot), Some(kept)) = (reuse.end, out.kept) {
             self.kv.extend_from_slice(&out.tokens[..kept - ids.len()]);
-            self.fill(slot, self.kv.clone(), true);
+            self.pending = Some((slot, self.kv.clone()));
         }
+    }
+
+    /// Takes the snapshot at the end of the last reply if it is still pending, for a next prompt that
+    /// repeats the reply. Call it when the reply is out and before anything else runs on the engine;
+    /// otherwise the next [`generate`](Self::generate) does it first.
+    ///
+    /// The reply stands whether it works or not. After an error the cache is empty, as an engine may
+    /// lose its sequence with the snapshot, and a restore would then fail the next request.
+    pub fn finish<E: Engine + ?Sized>(&mut self, e: &mut E) -> Result<(), EngineError> {
+        let Some((slot, prefix)) = self.pending.take() else {
+            return Ok(());
+        };
+        if let Err(err) = e.snapshot(slot) {
+            self.clear();
+            return Err(err);
+        }
+        self.fill(slot, prefix, true);
+        Ok(())
+    }
+
+    /// Gives up the snapshot at the end of the last reply: no prompt will repeat that reply. Its slot
+    /// keeps what it holds.
+    pub fn skip_end(&mut self) {
+        self.pending = None;
     }
 
     fn fill(&mut self, slot: usize, prefix: Vec<i32>, at_end: bool) {
@@ -256,7 +282,10 @@ impl PrefixCache {
     /// outcome. A request the runtime refuses before touching the engine leaves the cache as it
     /// was; a failure in the engine clears it (the engine forgets its sequence then, and the slots
     /// it was writing may be half written).
-    pub fn generate<E: Engine>(
+    ///
+    /// The snapshot at the end of the reply is left to [`finish`](Self::finish). One that is pending
+    /// from the last request is taken first; a device error in it fails this request.
+    pub fn generate<E: Engine + ?Sized>(
         &mut self,
         e: &mut E,
         req: &GenRequest,
@@ -276,6 +305,11 @@ impl PrefixCache {
                 out,
                 cached_tokens: 0,
             });
+        }
+        match self.finish(e) {
+            Err(err) if err.status == Status::Device => return Err(err.into()),
+            Err(err) => eprintln!("cannot keep the state at the end of the last reply: {err}"),
+            Ok(()) => {}
         }
         let before = self.clone();
         let mut reuse = self.plan(req.prompt, snap_points);

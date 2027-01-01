@@ -87,6 +87,8 @@ fn ask<E: Engine>(
         sampling: None,
     };
     let got = cache.generate(engine, &req, &snaps, &mut |_| ControlFlow::Continue(()))?;
+    // Part of no turn's time, as in the server, which sends the reply first.
+    cache.finish(engine)?;
     if got.out.tokens.len() < 2 {
         bail!(
             "a session turn produced {} token(s); a speed needs at least 2",
@@ -270,6 +272,7 @@ pub(super) fn run_agent_suite<E: Engine>(
                 sampling: None,
             };
             let got = cache.generate(engine, &req, snaps, &mut |_| ControlFlow::Continue(()))?;
+            cache.finish(engine)?;
             if got.out.tokens.len() < 2 {
                 bail!(
                     "agent turn `{name}` produced {} token(s); a speed needs at least 2",
@@ -434,6 +437,8 @@ mod tests {
         assert_eq!(one.prompt, first);
         assert_eq!(one.reply, out.tokens);
         assert_eq!(one.reply.len(), 8);
+        // The state at the end of the reply is saved before the next turn's time begins.
+        assert!(cache.slot_lens().contains(&Some(64 + 7)));
         let (two, (_, n_prompt, _)) =
             ask(&mut eng, &mut cache, Some(&one), &new, 8).expect("turn 2");
         assert_eq!(two.prompt, [first, out.tokens, new].concat());
