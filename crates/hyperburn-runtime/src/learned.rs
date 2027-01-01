@@ -680,6 +680,8 @@ mod tests {
                 max_cols: 16,
                 n_snapshot_slots: 0,
                 vram_bytes: 0,
+                slot_bytes: 0,
+                state_format: String::new(),
                 routed_experts: true,
                 decodes_as_prefill: true,
             }
@@ -1046,6 +1048,8 @@ mod tests {
             max_cols: 16,
             n_snapshot_slots: 0,
             vram_bytes: 0,
+            slot_bytes: 0,
+            state_format: String::new(),
             routed_experts,
             decodes_as_prefill: true,
         };

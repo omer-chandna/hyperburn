@@ -96,7 +96,7 @@ fn version_flag_prints_package_and_native_abi_version() {
         .assert()
         .success()
         .stdout(predicates::str::starts_with(format!(
-            "hyperburn {} (native abi 6)",
+            "hyperburn {} (native abi 7)",
             env!("CARGO_PKG_VERSION")
         )));
 }

@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define HYPERBURN_ABI_VERSION 6u
+#define HYPERBURN_ABI_VERSION 7u
 
 /* ABI version of the native library; the host refuses to run on a mismatch. */
 uint32_t hyperburn_abi_version(void);
@@ -47,9 +47,17 @@ typedef struct {
     const char *const *enum_names; /* kind 2 only: max + 1 names */
 } hyperburn_tunable;
 
+/* What create tells about the model. The caller passes it zeroed.
+ * slot_bytes and state_format are for an engine that hands out a conversation's state (kv_save, slot_save) and keep
+ * their zeros otherwise. slot_bytes: what slot_save writes. state_format: names all that the saved bytes depend on
+ * besides the model's weights: the engine, the version of its format, the kind of its KV cache, the model's shape. What
+ * one engine has saved, another one takes back if its state_format is the same and its weights are. The string is valid
+ * until the engine is destroyed. */
 typedef struct {
     int32_t vocab, n_layers, d_model, max_seq, has_mtp, max_cols, n_snapshot_slots;
     uint64_t vram_bytes;
+    uint64_t slot_bytes;
+    const char *state_format;
 } hyperburn_model_info;
 
 /* Token sampling settings for set_sampling (temperature == 0, top_p == 0 or top_k == 1 is greedy). */
@@ -63,6 +71,13 @@ typedef struct {
 typedef struct {
     int32_t pos, slot;
 } hyperburn_snap;
+
+/* What attention keeps for the positions [from, to) of a sequence, as kv_save wrote it. */
+typedef struct {
+    int32_t from, to;
+    const void *data;
+    uint64_t bytes;
+} hyperburn_kv_part;
 
 enum { HYPERBURN_ROUND_MTP = 0, HYPERBURN_ROUND_LOOKUP = 1, HYPERBURN_ROUND_LOOKUP_GATED = 2 };
 
@@ -291,6 +306,34 @@ typedef struct hyperburn_engine_desc {
      * top_k == 1 is greedy. Rejects NaN, negative temperature, top_p outside [0, 1] or negative
      * top_k with HYPERBURN_ERR_INVALID without changing the active setting. */
     hyperburn_status (*set_sampling)(hyperburn_engine *, const hyperburn_sampling *);
+    /* A conversation's state as bytes in the caller's memory, and back: what attention keeps, in parts by position, and
+     * snapshot slots, which have all the rest. An engine without this has NULL here, which the host treats as
+     * HYPERBURN_ERR_UNSUPPORTED, or returns that. None of the five takes a round that waits for its commit, except
+     * kv_load, which ends it. What is refused with HYPERBURN_ERR_INVALID has changed nothing.
+     *
+     * Parts. A part begins at a multiple of 4, since an engine may keep something for blocks of 4 positions, and ends
+     * anywhere. What it keeps for a block is in the part that holds the whole block. So if a part ends inside a block,
+     * the next one, saved when the sequence has grown, begins again at that block: at the end rounded down to a
+     * multiple of 4. The last block of the last part may stay incomplete. What the engine keeps for it is then made by
+     * the pass that completes it, after a restore, for which the slot has what is needed. */
+    /* Bytes of what attention keeps for positions [from, to). `from` is a multiple of 4. */
+    hyperburn_status (*kv_bytes)(hyperburn_engine *, int32_t from, int32_t to, uint64_t *out);
+    /* Copies it to `dst`; bytes: as kv_bytes says. The engine must hold [0, to): the committed sequence or, after a
+     * restore, what restore would still find. */
+    hyperburn_status (*kv_save)(hyperburn_engine *, int32_t from, int32_t to, void *dst, uint64_t bytes);
+    /* Makes [0, n) of `tokens` the engine's sequence, from parts that kv_save made of the same tokens, in order and
+     * without gaps: the first begins at 0, each of the others at or before the end of the one before and ends after it,
+     * the last ends at n. Where two overlap, the later one counts. Every slot is dropped. The engine has no recurrent
+     * state after it: slot_load and restore come next, or a prefill from 0. Until then it refuses forward, round and
+     * snapshot. If it fails with anything but HYPERBURN_ERR_INVALID or HYPERBURN_ERR_UNSUPPORTED, the engine holds no
+     * sequence. */
+    hyperburn_status (*kv_load)(hyperburn_engine *, const int32_t *tokens, int32_t n, const hyperburn_kv_part *parts,
+                              int32_t n_parts);
+    /* A snapshot slot as bytes; bytes: slot_bytes of hyperburn_model_info. */
+    hyperburn_status (*slot_save)(hyperburn_engine *, int32_t slot, void *dst, uint64_t bytes);
+    /* And back into a slot, whichever: the state after [0, pos), which the engine must hold (as for kv_save). Bytes
+     * that slot_save made of another prefix are refused with HYPERBURN_ERR_INVALID. The sequence stays as it is. */
+    hyperburn_status (*slot_load)(hyperburn_engine *, int32_t slot, int32_t pos, const void *src, uint64_t bytes);
 } hyperburn_engine_desc;
 
 /* Engines built into the static library: the CPU toy engine. */

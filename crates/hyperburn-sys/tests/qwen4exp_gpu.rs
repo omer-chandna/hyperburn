@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
 use hyperburn_sys::engine::{
-    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, RoundOut, Sampling, Snap,
-    Status,
+    Engine, EngineDesc, EngineError, KvPart, NativeEngine, RoundIn, RoundKind, RoundOut, Sampling,
+    Snap, Status,
 };
 #[cfg(feature = "cuda")]
 use hyperburn_sys::io::{
@@ -5659,6 +5659,373 @@ fn an_end_snapshot_survives_the_eviction_of_its_block() {
         );
         assert_eq!(tiered, untiered, "kv_mode {mode}: not as without tiers");
     }
+}
+
+/// The state of `e` for positions `[from, to)`, as bytes.
+#[cfg(feature = "cuda")]
+fn part_of(e: &mut NativeEngine, from: usize, to: usize) -> Vec<u8> {
+    let mut part = vec![0; e.kv_bytes(from, to).expect("kv_bytes")];
+    e.kv_save(from, to, &mut part).expect("kv_save");
+    part
+}
+
+/// A snapshot slot of `e`, as bytes.
+#[cfg(feature = "cuda")]
+fn slot_of(e: &mut NativeEngine, slot: usize) -> Vec<u8> {
+    let mut state = vec![0; e.info().slot_bytes];
+    e.slot_save(slot, &mut state).expect("slot_save");
+    state
+}
+
+/// A conversation as it was saved: a prompt read and 300 tokens decoded after it.
+#[cfg(feature = "cuda")]
+struct Saved {
+    /// Its tokens, and the one chosen last, which was not fed.
+    seq: Vec<i32>,
+    /// What attention keeps, saved at once at the end, and in parts as the conversation grew.
+    whole: Vec<u8>,
+    parts: Vec<(usize, usize, Vec<u8>)>,
+    /// The state at its end, and a snapshot amid the prompt.
+    end: Vec<u8>,
+    amid: Vec<u8>,
+}
+
+#[cfg(feature = "cuda")]
+impl Saved {
+    const PROMPT: usize = 6003;
+    const END: usize = Self::PROMPT + 300;
+    const AMID: usize = 2102;
+
+    fn of(e: &mut NativeEngine, text: &[i32]) -> Self {
+        // Parts end inside a block of 4 positions, after the prompt and between two rounds, and so does the whole.
+        const LATER: usize = Saved::PROMPT + 147;
+        const _: () = assert!(Saved::PROMPT % 4 == 3 && LATER % 4 == 2 && Saved::END % 4 == 3);
+        const _: () = assert!(Saved::AMID % 4 == 2);
+        let snap = Snap {
+            pos: Self::AMID,
+            slot: 1,
+        };
+        let prompt = &text[..Self::PROMPT];
+        let first = e.prefill(prompt, 0, &[snap], false).expect("prefill").first;
+        let mut seq = [prompt, &[first]].concat();
+        let mut parts = vec![(0, Self::PROMPT, part_of(e, 0, Self::PROMPT))];
+        for end in [LATER, Self::END] {
+            decode_by_turns(e, &mut seq, end);
+            let from = parts[parts.len() - 1].1 / 4 * 4;
+            parts.push((from, end, part_of(e, from, end)));
+        }
+        e.snapshot(0).expect("snapshot");
+        Self {
+            seq,
+            whole: part_of(e, 0, Self::END),
+            parts,
+            end: slot_of(e, 0),
+            amid: slot_of(e, 1),
+        }
+    }
+
+    fn whole(&self) -> Vec<KvPart<'_>> {
+        vec![KvPart {
+            from: 0,
+            to: Self::END,
+            data: &self.whole,
+        }]
+    }
+
+    fn parts(&self) -> Vec<KvPart<'_>> {
+        self.parts
+            .iter()
+            .map(|(from, to, data)| KvPart {
+                from: *from,
+                to: *to,
+                data,
+            })
+            .collect()
+    }
+
+    /// Gives `e` the conversation back.
+    fn take_back(&self, e: &mut NativeEngine, parts: &[KvPart]) {
+        e.kv_load(&self.seq[..Self::END], parts).expect("kv_load");
+        // Not the slot it came from.
+        e.slot_load(2, Self::END, &self.end).expect("slot_load");
+        e.restore(2).expect("restore");
+    }
+}
+
+/// What an engine that holds `seq` but for its last token does for 64 more: the logits after that token, a long chain of
+/// drafts and how sure the draft layer is of them, the tokens, and the logits at the end. The first pass completes the
+/// block of 4 positions that is open.
+#[cfg(feature = "cuda")]
+fn goes_on(
+    e: &mut NativeEngine,
+    seq: &[i32],
+    start: usize,
+) -> (String, Vec<i32>, Vec<u32>, Vec<i32>, String) {
+    let pf = e.prefill(seq, start, &[], true).expect("prefill");
+    let out = mtp_round(e, pf.first, DRAFTS).expect("round");
+    let n = right_columns(&out);
+    e.commit(n).expect("commit");
+    let mut seq = [seq, &[pf.first], &out.target[..n]].concat();
+    let end = seq.len() + 64;
+    decode_by_turns(e, &mut seq, end);
+    let last = e.prefill(&seq, end, &[], true).expect("prefill");
+    (
+        sha_logits(&pf.logits.expect("logits")),
+        out.draft,
+        out.draft_p.iter().map(|p| p.to_bits()).collect(),
+        seq,
+        sha_logits(&last.logits.expect("logits")),
+    )
+}
+
+/// A conversation that was saved, pushed out by others and taken back goes on with the bits of one that stayed: its
+/// logits, its drafts and its tokens, whether it comes in one part or in those saved while it grew. That goes for every
+/// format of the KV cache, with the cache in RAM as without, and from one engine to the next.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn a_conversation_taken_back_equals_one_that_stayed() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    const MAX_SEQ: usize = 6800;
+    let other: Vec<i32> = text[OTHER_FROM..]
+        .iter()
+        .cycle()
+        .take(6600)
+        .copied()
+        .collect();
+    // kv_mode, and the least kv_vram_mib that the engine takes.
+    for (mode, mib) in [(0, 89), (1, 45), (2, 36)] {
+        let mut before: Option<(Saved, _, String)> = None;
+        for kv_vram_mib in [0, mib] {
+            let at = format!("kv_mode {mode}, kv_vram_mib {kv_vram_mib}");
+            let set = [("kv_mode", mode), ("kv_vram_mib", kv_vram_mib)];
+            let pl = planned_placement(&desc, MAX_SEQ, &set, Some(8 << 30));
+            let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+            let format = eng.info().state_format.clone();
+            let s = Saved::of(&mut eng, &text);
+            let want = goes_on(&mut eng, &s.seq, Saved::END);
+
+            eng.prefill(&other, 0, &[], false).expect("another one");
+            s.take_back(&mut eng, &s.whole());
+            assert!(
+                part_of(&mut eng, 0, Saved::END) == s.whole,
+                "{at}: as loaded"
+            );
+            assert_eq!(goes_on(&mut eng, &s.seq, Saved::END), want, "{at}: whole");
+
+            // After a short one, experts lie where the KV entries go.
+            greedy(&mut eng, &text[TAIL_FROM..TAIL_FROM + 200], 48);
+            s.take_back(&mut eng, &s.parts());
+            assert!(
+                part_of(&mut eng, 0, Saved::END) == s.whole,
+                "{at}: in parts"
+            );
+            assert_eq!(
+                goes_on(&mut eng, &s.seq, Saved::END),
+                want,
+                "{at}: in parts"
+            );
+
+            // The state amid the prompt goes with the same KV entries.
+            let next = branch(&text, Saved::AMID, TAIL_FROM, READ_ON);
+            let fresh = logits_from(&mut eng, &next, 0);
+            eng.prefill(&other, 0, &[], false).expect("another one");
+            eng.kv_load(&s.seq[..Saved::END], &s.whole())
+                .expect("kv_load");
+            eng.slot_load(3, Saved::AMID, &s.amid).expect("slot_load");
+            eng.restore(3).expect("restore");
+            assert!(
+                logits_from(&mut eng, &next, Saved::AMID) == fresh,
+                "{at}: amid"
+            );
+
+            // What the engine before has saved, which had no KV in RAM.
+            if let Some((s, want, its_format)) = &before {
+                assert_eq!(&format, its_format);
+                s.take_back(&mut eng, &s.parts());
+                assert_eq!(
+                    &goes_on(&mut eng, &s.seq, Saved::END),
+                    want,
+                    "{at}: not its own"
+                );
+            }
+            println!("{at}: {} MiB as {format}", s.whole.len() >> 20);
+            before = Some((s, want, format));
+        }
+    }
+}
+
+/// After `kv_load` the engine holds the tokens and no slot, and goes on from nothing but a slot that is loaded, or from
+/// the beginning.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn kv_load_drops_all_slots() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    const N: usize = 101;
+    let snaps = [Snap { pos: 30, slot: 0 }, Snap { pos: 60, slot: 1 }];
+    eng.prefill(&text[..N], 0, &snaps, false).expect("prefill");
+    eng.snapshot(2).expect("snapshot");
+    let (kv, state) = (part_of(&mut eng, 0, N), slot_of(&mut eng, 2));
+    let want = logits_from(&mut eng, &text[..N + 1], N);
+    eng.restore(2).expect("restore");
+    eng.forward(&text[N..N + 1], N).expect("forward");
+    round(&mut eng, text[N + 1], &text[N + 2..N + 5]).expect("round"); // kv_load ends it
+    let whole = KvPart {
+        from: 0,
+        to: N,
+        data: &kv,
+    };
+    eng.kv_load(&text[..N], &[whole]).expect("kv_load");
+    for slot in 0..3 {
+        invalid(eng.restore(slot));
+        invalid(eng.slot_save(slot, &mut vec![0; state.len()]));
+    }
+    invalid(eng.forward(&text[N..N + 1], N).map(drop));
+    invalid(round(&mut eng, text[N], &[]).map(drop));
+    invalid(eng.commit(1));
+    invalid(eng.snapshot(0));
+    invalid(eng.prefill(&text[..N + 1], N, &[], false).map(drop));
+    assert!(part_of(&mut eng, 0, N) == kv, "what it holds can be saved");
+    eng.slot_load(0, N, &state).expect("slot_load");
+    eng.restore(0).expect("restore");
+    invalid(round(&mut eng, text[N], &[]).map(drop)); // as after any restore
+    assert!(logits_from(&mut eng, &text[..N + 1], N) == want);
+    eng.kv_load(&text[..N], &[whole]).expect("kv_load");
+    assert!(logits_from(&mut eng, &text[..N + 1], 0) == want, "from 0");
+}
+
+/// A conversation comes back into memory that holds experts, or that background copies are still bringing them to. No
+/// copy ends up over its keys and values, and nobody computes with what is left of the experts there.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn kv_load_takes_lent_memory_back() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    // As in a_copy_under_way_never_lands_in_the_kv_cache: a step after a short prompt fills all slots.
+    let max_seq = 256 + LENT_POSITIONS;
+    let set = [("promote_max", 256), ("pf_split", 2)];
+    let mut eng = create_lending(&desc, max_seq, 96, &set);
+    let n = max_seq - 51;
+    eng.prefill(&text[..n], 0, &[], false).expect("prefill");
+    eng.snapshot(0).expect("snapshot");
+    let (kv, state) = (part_of(&mut eng, 0, n), slot_of(&mut eng, 0));
+    let want = logits_from(&mut eng, &text[..n + 30], n);
+
+    eng.set_tunables(&tunables(&desc, &set))
+        .expect("empty slots");
+    let short = &text[TAIL_FROM..TAIL_FROM + 251];
+    let step = |eng: &mut NativeEngine| {
+        eng.prefill(&short[..250], 0, &[], false).expect("prefill");
+        let before = eng.expert_stats().expect("stats").promoted;
+        let logits = logits_from(eng, short, 250);
+        (logits, eng.expert_stats().expect("stats").promoted - before)
+    };
+    let (want_short, promoted) = step(&mut eng);
+    assert!(promoted > 118, "{promoted} copies");
+    let whole = [KvPart {
+        from: 0,
+        to: n,
+        data: &kv,
+    }];
+    eng.kv_load(&text[..n], &whole).expect("kv_load");
+    // The same step again leaves the memory behind it to its experts.
+    assert!(step(&mut eng).0 == want_short, "a short text");
+    eng.kv_load(&text[..n], &whole).expect("kv_load");
+    eng.slot_load(0, n, &state).expect("slot_load");
+    eng.restore(0).expect("restore");
+    assert!(logits_from(&mut eng, &text[..n + 30], n) == want);
+    eng.restore(0).expect("restore");
+    assert!(part_of(&mut eng, 0, n) == kv);
+}
+
+/// State that does not fit is refused, and the engine goes on as if nobody had asked.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn state_that_does_not_fit_is_refused() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    const N: usize = 101;
+    let tokens = &text[..N];
+    let snap = [Snap { pos: 30, slot: 1 }];
+    eng.prefill(tokens, 0, &snap, false).expect("prefill");
+    eng.snapshot(0).expect("snapshot");
+    let (a, b) = (part_of(&mut eng, 0, 50), part_of(&mut eng, 48, N));
+    let state = slot_of(&mut eng, 0);
+
+    for (from, to) in [(1, 9), (2, N), (8, 8), (12, 8), (0, MAX_SEQ + 1)] {
+        invalid(eng.kv_bytes(from, to).map(drop));
+        invalid(eng.kv_save(from, to, &mut [0; 64]));
+    }
+    let more = eng.kv_bytes(0, N + 1).expect("kv_bytes");
+    invalid(eng.kv_save(0, N + 1, &mut vec![0; more])); // it holds N
+    invalid(eng.kv_save(0, N, &mut vec![0; more]));
+    invalid(eng.slot_save(0, &mut vec![0; state.len() - 1]));
+    invalid(eng.slot_save(2, &mut vec![0; state.len()])); // empty
+    invalid(eng.slot_save(99, &mut vec![0; state.len()]));
+    invalid(eng.slot_load(2, N, &state[1..]));
+    invalid(eng.slot_load(99, N, &state));
+    for pos in [0, 30, N - 1, N + 1] {
+        invalid(eng.slot_load(2, pos, &state)); // it is the state after N
+    }
+
+    let part = |from, to, data| KvPart { from, to, data };
+    let (a, b) = (part(0, 50, &a[..]), part(48, N, &b[..]));
+    let outside = [&tokens[..N - 1], &[eng.info().vocab as i32]].concat();
+    for (tokens, parts) in [
+        (tokens, &[][..]),
+        (tokens, &[a]),
+        (tokens, &[b]),
+        (tokens, &[b, a]),
+        (tokens, &[a, b, b]),
+        (tokens, &[a, part(48, N, &b.data[1..])]),
+        (tokens, &[a, part(52, N, b.data)]),
+        (tokens, &[a, part(50, N, b.data)]),
+        (&tokens[..N - 1], &[a, b]),
+        (&text[..N + 1], &[a, b]),
+        (&outside, &[a, b]),
+        (&[], &[]),
+    ] {
+        invalid(eng.kv_load(tokens, parts));
+    }
+
+    // Nothing of this touched the sequence or a slot, nor does a round that waits for its commit allow any of it.
+    let g = eng.forward(&text[N..N + 1], N).expect("forward")[0];
+    round(&mut eng, g, &text[OTHER_FROM..OTHER_FROM + 5]).expect("round");
+    invalid(eng.kv_save(48, N, &mut vec![0; b.data.len()]));
+    invalid(eng.slot_load(2, N, &state));
+    eng.commit(1).expect("commit");
+    invalid(eng.kv_save(0, N + 3, &mut vec![0; eng.kv_bytes(0, N + 3).unwrap()])); // rejected
+    eng.restore(1).expect("restore");
+    eng.restore(0).expect("restore");
+    let next = branch(&text, N, TAIL_FROM, 40);
+    let got = logits_from(&mut eng, &next, N);
+    assert!(got == logits_from(&mut eng, &next, 0));
+
+    // Without a slot nothing could go on from a loaded KV cache.
+    drop(eng);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[("snapshot_slots", 0)], &pl);
+    assert_eq!(
+        (eng.info().slot_bytes, eng.info().state_format.as_str()),
+        (0, "")
+    );
+    eng.prefill(tokens, 0, &[], false).expect("prefill");
+    let e = eng.kv_bytes(0, N).expect_err("no slots");
+    assert_eq!(e.status, Status::Unsupported, "{e}");
 }
 
 /// Task 12: measure decode speed at 32K vs 256K with RAM-tiered fp16 KV cache.

@@ -350,6 +350,7 @@ struct Q4Engine {
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t ev_ids = nullptr;
     cudaEvent_t ev_fill[2] = {};  // before and after a narrow pass fills the draft layer's caches
+    cudaEvent_t ev_staged[2] = {};  // the copies through a half of h_rows have ended (StagedCopies)
     uint8_t* wblob = nullptr;
     char* arena = nullptr;
     Bufs b{};
@@ -391,6 +392,7 @@ struct Q4Engine {
     std::vector<int32_t> seq_tokens;
     bool ready = false;
     Slots slots;
+    std::string state_format;            // of hyperburn_model_info
     bool restored = false;               // and no pass has run since
     // expert statistics by tier (VRAM = 0, RAM = 1, FILE = 2)
     uint64_t hits[3] = {0, 0, 0};

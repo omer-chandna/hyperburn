@@ -568,6 +568,21 @@ fn prefill_snapshot_restores_its_prefix() {
         .prefill(&task.prompt, half, &[], false)
         .expect("prefill the rest from the snapshot");
     assert_eq!(greedy_from(&mut e, again.first), task.greedy[..8]);
+
+    // It does not hand out its state.
+    assert_eq!(
+        (e.info().slot_bytes, e.info().state_format.as_str()),
+        (0, "")
+    );
+    for r in [
+        e.kv_bytes(0, 8).map(drop),
+        e.kv_save(0, 8, &mut [0; 8]),
+        e.kv_load(&[1], &[]),
+        e.slot_save(0, &mut [0; 8]),
+        e.slot_load(0, 8, &[0; 8]),
+    ] {
+        assert_eq!(r.unwrap_err().status, Status::Unsupported);
+    }
 }
 
 /// One instance (two 9B instances do not fit in 8 GB): a round's targets must equal a plain forward over

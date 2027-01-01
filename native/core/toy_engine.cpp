@@ -10,16 +10,21 @@
 //   State is the token history, so a snapshot copies the history up to pos. Like a real engine's, a
 //   slot holds no KV cache: `kv` records the tokens whose KV entries the passes wrote, and restore
 //   and prefill(start > 0) refuse what qwen35 refuses when that record no longer matches.
+//   For kv_save and slot_save it has a state besides the tokens: an entry for each position that attention would read,
+//   and a sum over the sequence that stands for the recurrent state. A restore takes the tokens from the entries, not
+//   from the record, and every output is off by what the sum does not agree with. So a wrong load changes the output.
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "error.h"
 #include "host_reads.h"
+#include "prefix_mark.h"
 #include "sample_math.h"
 
 namespace {
@@ -30,6 +35,19 @@ constexpr int32_t kSlots = 8;
 constexpr int32_t kProfileKinds = 3;  // first, chain, verify
 constexpr int32_t kRowBytes = 10;     // read per token through the host's queue
 constexpr std::chrono::seconds kReadLimit{2};
+constexpr char kStateFormat[] = "toy/1";
+
+struct ToySlot {
+    bool used = false;
+    std::vector<int32_t> prefix;
+    int64_t sum = 0;
+};
+
+// What slot_save writes.
+struct SavedSlot {
+    hyperburn::PrefixMark mark;
+    int64_t sum;
+};
 
 }  // namespace
 
@@ -65,10 +83,13 @@ struct hyperburn_engine {
     // kv[i]: the token a pass last wrote at position i (qwen35's KV record). A pass truncates it at its
     // first column, so it outlives restores and keeps a round's rejected columns past the committed end.
     std::vector<int32_t> kv;
-    int32_t pending = 0;        // columns written by `round` and not yet committed
-    bool restored = false;      // restore ran; prefill or forward must come before a round
-    std::array<std::vector<int32_t>, kSlots> slots;
-    std::array<bool, kSlots> used{};
+    std::vector<uint32_t> entries;  // entries[i]: what attention keeps of position i, written along with kv[i]
+    int32_t held = 0;               // positions of kv and entries that can be handed out: no rejected column
+    int32_t skew = 0;               // what every output is off by: 0 unless a wrong state was loaded
+    bool stateless = false;         // kv_load ran: no recurrent state until a restore or a prefill from 0
+    int32_t pending = 0;            // columns written by `round` and not yet committed
+    bool restored = false;          // restore ran; prefill or forward must come before a round
+    std::array<ToySlot, kSlots> slots;
     std::array<float, kProfileKinds> prof_ms{};
     std::array<int32_t, kProfileKinds> prof_n{};
     bool sampling_on = false;
@@ -79,16 +100,51 @@ namespace {
 
 int32_t tok(const std::vector<int32_t> &t, int64_t i) { return i >= 0 ? t[static_cast<size_t>(i)] : 0; }
 
-// Next token at position t.size(), given the tokens before it.
-int32_t next_token(const std::vector<int32_t> &t) {
-    const int64_t p = static_cast<int64_t>(t.size());
-    return static_cast<int32_t>((31 * tok(t, p - 1) + 7 * tok(t, p - 2) + tok(t, p - 3) + p) % kVocab);
+// What attention keeps of a token, and the token it is taken for. An entry of another position, or none at all, gives
+// any token.
+uint32_t entry_mask(size_t pos) { return (static_cast<uint32_t>(pos) + 1) * 2654435761u; }
+uint32_t entry_of(int32_t token, size_t pos) { return static_cast<uint32_t>(token) ^ entry_mask(pos); }
+int32_t token_of(uint32_t entry, size_t pos) {
+    const uint32_t v = entry ^ entry_mask(pos);
+    return static_cast<int32_t>((v ^ (v >> 10) ^ (v >> 20)) % kVocab);
 }
 
-// Synthetic logits over kVocab whose unique maximum is next_token(t), so greedy argmax stays exact
+// Writes tokens [0, n) at the end of kv and entries.
+void write_kv(hyperburn_engine *e, const int32_t *tokens, int32_t n) {
+    for (int32_t i = 0; i < n; ++i) {
+        e->entries.push_back(entry_of(tokens[i], e->entries.size()));
+        e->kv.push_back(tokens[i]);
+    }
+}
+
+// A pass begins at position pos: what comes after it in the KV cache is rewritten.
+void cut_kv(hyperburn_engine *e, size_t pos) {
+    e->kv.resize(pos);
+    e->entries.resize(pos);
+}
+
+// The recurrent state after the first n tokens of hist.
+int64_t sum_at(const hyperburn_engine *e, size_t n) {
+    return std::accumulate(e->hist.begin(), e->hist.begin() + static_cast<std::ptrdiff_t>(n), int64_t{0}) - e->skew;
+}
+
+void take_snapshot(hyperburn_engine *e, int32_t slot, size_t n) {
+    ToySlot &s = e->slots[static_cast<size_t>(slot)];
+    s.prefix.assign(e->kv.begin(), e->kv.begin() + static_cast<std::ptrdiff_t>(n));
+    s.sum = sum_at(e, n);
+    s.used = true;
+}
+
+// Next token at position t.size(), given the tokens before it.
+int32_t next_token(const hyperburn_engine *e, const std::vector<int32_t> &t) {
+    const int64_t p = static_cast<int64_t>(t.size());
+    return static_cast<int32_t>((31 * tok(t, p - 1) + 7 * tok(t, p - 2) + tok(t, p - 3) + p + e->skew) % kVocab);
+}
+
+// Synthetic logits over kVocab whose unique maximum is next_token(e, t), so greedy argmax stays exact
 // while non-zero temperature samples across the vocabulary.
-void toy_logits(const std::vector<int32_t> &t, float out[kVocab]) {
-    const int32_t best = next_token(t);
+void toy_logits(const hyperburn_engine *e, const std::vector<int32_t> &t, float out[kVocab]) {
+    const int32_t best = next_token(e, t);
     for (int32_t i = 0; i < kVocab; ++i) {
         const int32_t rank = (i - best + kVocab) % kVocab;
         out[i] = rank == 0 ? 4.0f : 2.5f - 0.12f * static_cast<float>(rank);
@@ -96,16 +152,16 @@ void toy_logits(const std::vector<int32_t> &t, float out[kVocab]) {
 }
 
 int32_t pick_token(const hyperburn_engine *e, const std::vector<int32_t> &t) {
-    if (!e->sampling_on) return next_token(t);
+    if (!e->sampling_on) return next_token(e, t);
     float logits[kVocab];
-    toy_logits(t, logits);
+    toy_logits(e, t, logits);
     const int32_t pos = static_cast<int32_t>(t.size()) - 1;
     return hyperburn::sample::sample_cpu(logits, kVocab, pos, e->sampling);
 }
 
 // What the MTP head predicts for position t.size().
-int32_t mtp_token(const std::vector<int32_t> &t) {
-    const int32_t v = next_token(t);
+int32_t mtp_token(const hyperburn_engine *e, const std::vector<int32_t> &t) {
+    const int32_t v = next_token(e, t);
     return t.size() % 5 == 4 ? (v + 1) % kVocab : v;
 }
 
@@ -153,6 +209,12 @@ void count_uses(hyperburn_engine *e, const int32_t *tokens, int32_t n) {
 }
 
 bool token_ok(int32_t t) { return t >= 0 && t < kVocab; }
+
+hyperburn_status check_state(const hyperburn_engine *e, const char *fn) {
+    if (!e->stateless) return HYPERBURN_OK;
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: no recurrent state after kv_load (restore a slot, or prefill from 0)",
+                        fn);
+}
 
 hyperburn_status check_slot(int32_t slot) {
     if (slot < 0 || slot >= kSlots)
@@ -218,6 +280,8 @@ hyperburn_status create_impl(bool greedy, int32_t max_seq, const hyperburn_place
         info->max_cols = kMaxCols;
         info->n_snapshot_slots = greedy ? 0 : kSlots;
         info->vram_bytes = static_cast<uint64_t>(max_seq) * sizeof(int32_t);
+        info->slot_bytes = greedy ? 0 : sizeof(SavedSlot);
+        info->state_format = greedy ? nullptr : kStateFormat;
         return HYPERBURN_OK;
     });
 }
@@ -242,6 +306,8 @@ hyperburn_status toy_prefill(hyperburn_engine *e, const int32_t *tokens, int32_t
             return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: NULL argument");
         if (n < 1 || n > e->max_seq) return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: n %d outside 1..%d", n, e->max_seq);
         if (start < 0 || start >= n) return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: start %d outside 0..%d", start, n - 1);
+        if (start > 0)
+            if (hyperburn_status s = check_state(e, "prefill")) return s;
         if (start > 0 && e->pending != 0)
             return hyperburn_fail(HYPERBURN_ERR_INVALID, "prefill: the previous round has not been committed (call commit)");
         if (start > 0 && static_cast<int32_t>(e->hist.size()) != start)
@@ -263,19 +329,21 @@ hyperburn_status toy_prefill(hyperburn_engine *e, const int32_t *tokens, int32_t
         }
         if (hyperburn_status s = read_rows(e, tokens + start, n - start)) return s;
         count_uses(e, tokens + start, n - start);
-        e->hist.assign(tokens, tokens + n);
-        e->kv.assign(tokens, tokens + n);
+        if (start == 0) e->skew = 0;
+        e->hist.resize(static_cast<size_t>(start));
+        e->hist.insert(e->hist.end(), tokens + start, tokens + n);
+        cut_kv(e, static_cast<size_t>(start));
+        write_kv(e, tokens + start, n - start);
+        e->held = n;
+        e->stateless = false;
         e->pending = 0;
         e->restored = false;
-        for (int32_t i = 0; i < n_snaps; ++i) {
-            e->slots[snaps[i].slot].assign(tokens, tokens + snaps[i].pos);
-            e->used[snaps[i].slot] = true;
-        }
+        for (int32_t i = 0; i < n_snaps; ++i) take_snapshot(e, snaps[i].slot, static_cast<size_t>(snaps[i].pos));
         const int32_t next = pick_token(e, e->hist);
         read_ahead(e, next);
         *first = next;
         if (last_logits != nullptr) {
-            toy_logits(e->hist, last_logits);
+            toy_logits(e, e->hist, last_logits);
         }
         return HYPERBURN_OK;
     });
@@ -286,6 +354,7 @@ hyperburn_status toy_forward(hyperburn_engine *e, const int32_t *tokens, int32_t
         if (e == nullptr || tokens == nullptr || argmax == nullptr) return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: NULL argument");
         if (e->pending != 0)
             return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: the previous round has not been committed (call commit)");
+        if (hyperburn_status s = check_state(e, "forward")) return s;
         if (n < 1 || n > kMaxCols) return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: n %d outside 1..%d", n, kMaxCols);
         if (pos != static_cast<int32_t>(e->hist.size()))
             return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: pos %d is not the committed end %zu (restore a slot to go back)",
@@ -295,12 +364,13 @@ hyperburn_status toy_forward(hyperburn_engine *e, const int32_t *tokens, int32_t
             if (!token_ok(tokens[i])) return hyperburn_fail(HYPERBURN_ERR_INVALID, "forward: token %d outside the vocabulary", tokens[i]);
         if (hyperburn_status s = read_rows(e, tokens, n)) return s;
         count_uses(e, tokens, n);
-        e->kv.resize(e->hist.size());
+        cut_kv(e, e->hist.size());
+        write_kv(e, tokens, n);
         for (int32_t i = 0; i < n; ++i) {
             e->hist.push_back(tokens[i]);
-            e->kv.push_back(tokens[i]);
             argmax[i] = pick_token(e, e->hist);
         }
+        e->held = pos + n;
         read_ahead(e, argmax[n - 1]);
         e->restored = false;
         return HYPERBURN_OK;
@@ -313,6 +383,7 @@ hyperburn_status toy_round(hyperburn_engine *e, const hyperburn_round_in *in, hy
         if (e->greedy) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "round: this engine is greedy-only");
         if (e->pending != 0)
             return hyperburn_fail(HYPERBURN_ERR_INVALID, "round: the previous round has not been committed (call commit)");
+        if (hyperburn_status s = check_state(e, "round")) return s;
         if (e->hist.empty()) return hyperburn_fail(HYPERBURN_ERR_INVALID, "round: no prefill yet");
         if (e->restored)
             return hyperburn_fail(HYPERBURN_ERR_INVALID,
@@ -344,7 +415,7 @@ hyperburn_status toy_round(hyperburn_engine *e, const hyperburn_round_in *in, hy
         int32_t made = 0;  // by the MTP head, with one that is dropped
         bool from_lookup = in->kind == HYPERBURN_ROUND_LOOKUP;
         if (in->kind == HYPERBURN_ROUND_LOOKUP_GATED) {
-            if (mtp_token(h) == in->lookup[0]) {
+            if (mtp_token(e, h) == in->lookup[0]) {
                 from_lookup = true;
             } else {
                 gate_rejected = 1;
@@ -357,7 +428,7 @@ hyperburn_status toy_round(hyperburn_engine *e, const hyperburn_round_in *in, hy
             std::vector<int32_t> c = h;
             float sure = 1.0f;
             while (made < in->k_mtp) {
-                const int32_t d = mtp_token(c);
+                const int32_t d = mtp_token(e, c);
                 const float p = mtp_p(c);
                 ++made;
                 sure *= p;
@@ -391,8 +462,8 @@ hyperburn_status toy_round(hyperburn_engine *e, const hyperburn_round_in *in, hy
         out->chain_ms = 2.0f * static_cast<float>(chain);
         out->verify_ms = 20.0f + static_cast<float>(k);
 
-        e->kv.resize(e->hist.size());
-        e->kv.insert(e->kv.end(), out->draft, out->draft + k + 1);
+        cut_kv(e, e->hist.size());
+        write_kv(e, out->draft, k + 1);
         e->hist = std::move(h);
         e->pending = k + 1;
         e->prof_ms[0] += out->first_ms;
@@ -411,6 +482,7 @@ hyperburn_status toy_commit(hyperburn_engine *e, int32_t n) {
     if (e->pending == 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: no round to commit");
     if (n < 1 || n > e->pending) return hyperburn_fail(HYPERBURN_ERR_INVALID, "commit: %d outside 1..%d", n, e->pending);
     e->hist.resize(e->hist.size() - static_cast<size_t>(e->pending - n));
+    e->held = static_cast<int32_t>(e->hist.size());
     e->pending = 0;
     return HYPERBURN_OK;
 }
@@ -421,8 +493,8 @@ hyperburn_status toy_snapshot(hyperburn_engine *e, int32_t slot) {
         if (e->greedy) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "snapshot: this engine is greedy-only");
         if (hyperburn_status s = check_slot(slot)) return s;
         if (e->pending != 0) return hyperburn_fail(HYPERBURN_ERR_INVALID, "snapshot: the previous round has not been committed (call commit)");
-        e->slots[slot] = e->hist;
-        e->used[slot] = true;
+        if (hyperburn_status s = check_state(e, "snapshot")) return s;
+        take_snapshot(e, slot, e->hist.size());
         return HYPERBURN_OK;
     });
 }
@@ -432,13 +504,20 @@ hyperburn_status toy_restore(hyperburn_engine *e, int32_t slot) {
         if (e == nullptr) return hyperburn_fail(HYPERBURN_ERR_INVALID, "restore: NULL engine");
         if (e->greedy) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "restore: this engine is greedy-only");
         if (hyperburn_status s = check_slot(slot)) return s;
-        if (!e->used[slot]) return hyperburn_fail(HYPERBURN_ERR_INVALID, "restore: slot %d is empty", slot);
-        const std::vector<int32_t> &pre = e->slots[slot];
+        if (!e->slots[slot].used) return hyperburn_fail(HYPERBURN_ERR_INVALID, "restore: slot %d is empty", slot);
+        const std::vector<int32_t> &pre = e->slots[slot].prefix;
         if (e->kv.size() < pre.size() || !std::equal(pre.begin(), pre.end(), e->kv.begin()))
             return hyperburn_fail(HYPERBURN_ERR_INVALID,
                                 "restore: the KV cache no longer holds the %zu tokens of slot %d (prefill them again)",
                                 pre.size(), slot);
-        e->hist = pre;
+        e->hist.resize(pre.size());
+        int64_t sum = 0;
+        for (size_t i = 0; i < pre.size(); ++i) {
+            e->hist[i] = token_of(e->entries[i], i);
+            sum += e->hist[i];
+        }
+        e->skew = static_cast<int32_t>(((sum - e->slots[slot].sum) % kVocab + kVocab) % kVocab);
+        e->stateless = false;
         e->pending = 0;
         e->restored = true;
         return HYPERBURN_OK;
@@ -449,8 +528,7 @@ hyperburn_status toy_drop_slot(hyperburn_engine *e, int32_t slot) {
     if (e == nullptr) return hyperburn_fail(HYPERBURN_ERR_INVALID, "drop_slot: NULL engine");
     if (e->greedy) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "drop_slot: this engine is greedy-only");
     if (hyperburn_status s = check_slot(slot)) return s;
-    e->slots[slot].clear();
-    e->used[slot] = false;
+    e->slots[slot] = {};
     return HYPERBURN_OK;
 }
 
@@ -511,6 +589,114 @@ hyperburn_status toy_set_sampling(hyperburn_engine *e, const hyperburn_sampling 
     return HYPERBURN_OK;
 }
 
+uint64_t kv_size(int32_t from, int32_t to) { return static_cast<uint64_t>(to - from) * sizeof(uint32_t); }
+
+hyperburn_status check_part(const hyperburn_engine *e, int32_t from, int32_t to, const char *fn) {
+    if (from >= 0 && from % 4 == 0 && from < to && to <= e->max_seq) return HYPERBURN_OK;
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: positions [%d, %d) of %d, from a multiple of 4 on", fn, from, to,
+                        e->max_seq);
+}
+
+hyperburn_status check_hands_out(const hyperburn_engine *e, const char *fn) {
+    if (e == nullptr) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: NULL engine", fn);
+    if (e->greedy) return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "%s: this engine is greedy-only", fn);
+    return HYPERBURN_OK;
+}
+
+hyperburn_status check_committed(const hyperburn_engine *e, const char *fn) {
+    if (e->pending == 0) return HYPERBURN_OK;
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: the previous round has not been committed (call commit)", fn);
+}
+
+hyperburn_status toy_kv_bytes(hyperburn_engine *e, int32_t from, int32_t to, uint64_t *out) {
+    if (hyperburn_status s = check_hands_out(e, "kv_bytes")) return s;
+    if (out == nullptr) return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_bytes: NULL argument");
+    if (hyperburn_status s = check_part(e, from, to, "kv_bytes")) return s;
+    *out = kv_size(from, to);
+    return HYPERBURN_OK;
+}
+
+hyperburn_status toy_kv_save(hyperburn_engine *e, int32_t from, int32_t to, void *dst, uint64_t bytes) {
+    if (hyperburn_status s = check_hands_out(e, "kv_save")) return s;
+    if (dst == nullptr) return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_save: NULL argument");
+    if (hyperburn_status s = check_part(e, from, to, "kv_save")) return s;
+    if (hyperburn_status s = check_committed(e, "kv_save")) return s;
+    if (to > e->held)
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_save: up to %d, but the engine holds %d tokens", to, e->held);
+    if (bytes != kv_size(from, to)) return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_save: wrong size");
+    std::memcpy(dst, e->entries.data() + from, static_cast<size_t>(bytes));
+    return HYPERBURN_OK;
+}
+
+hyperburn_status toy_kv_load(hyperburn_engine *e, const int32_t *tokens, int32_t n, const hyperburn_kv_part *parts,
+                           int32_t n_parts) {
+    return hyperburn_guard([&] {
+        if (hyperburn_status s = check_hands_out(e, "kv_load")) return s;
+        if (tokens == nullptr || parts == nullptr || n_parts < 1)
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: no tokens or no parts");
+        int32_t end = 0;
+        for (const hyperburn_kv_part *p = parts; p != parts + n_parts; ++p) {
+            if (hyperburn_status s = check_part(e, p->from, p->to, "kv_load")) return s;
+            if (p->from > end || p->to <= end || (end == 0 && p->from != 0))
+                return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: a part of [%d, %d) after %d positions", p->from,
+                                    p->to, end);
+            if (p->data == nullptr || p->bytes != kv_size(p->from, p->to))
+                return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: the part of [%d, %d) has a wrong size", p->from,
+                                    p->to);
+            end = p->to;
+        }
+        if (end != n) return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: %d tokens, but parts up to %d", n, end);
+        for (int32_t i = 0; i < n; ++i)
+            if (!token_ok(tokens[i]))
+                return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: token %d at %d outside the vocabulary", tokens[i], i);
+        e->hist.clear();
+        e->kv.assign(tokens, tokens + n);
+        e->entries.assign(static_cast<size_t>(n), 0);
+        for (const hyperburn_kv_part *p = parts; p != parts + n_parts; ++p)
+            std::memcpy(e->entries.data() + p->from, p->data, static_cast<size_t>(p->bytes));
+        e->held = n;
+        e->slots.fill({});
+        e->pending = 0;
+        e->restored = false;
+        e->stateless = true;
+        return HYPERBURN_OK;
+    });
+}
+
+hyperburn_status toy_slot_save(hyperburn_engine *e, int32_t slot, void *dst, uint64_t bytes) {
+    if (hyperburn_status s = check_hands_out(e, "slot_save")) return s;
+    if (hyperburn_status s = check_slot(slot)) return s;
+    const ToySlot &from = e->slots[static_cast<size_t>(slot)];
+    if (!from.used) return hyperburn_fail(HYPERBURN_ERR_INVALID, "slot_save: slot %d is empty", slot);
+    if (dst == nullptr || bytes != sizeof(SavedSlot))
+        return hyperburn_fail(HYPERBURN_ERR_INVALID, "slot_save: wrong size");
+    const SavedSlot out{hyperburn::prefix_mark(from.prefix.data(), from.prefix.size()), from.sum};
+    std::memcpy(dst, &out, sizeof out);
+    return HYPERBURN_OK;
+}
+
+hyperburn_status toy_slot_load(hyperburn_engine *e, int32_t slot, int32_t pos, const void *src, uint64_t bytes) {
+    return hyperburn_guard([&] {
+        if (hyperburn_status s = check_hands_out(e, "slot_load")) return s;
+        if (hyperburn_status s = check_slot(slot)) return s;
+        if (hyperburn_status s = check_committed(e, "slot_load")) return s;
+        if (src == nullptr || bytes != sizeof(SavedSlot))
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "slot_load: wrong size");
+        if (pos < 1 || pos > e->held)
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "slot_load: position %d, but the engine holds %d tokens", pos,
+                                e->held);
+        SavedSlot in;
+        std::memcpy(&in, src, sizeof in);
+        if (!(in.mark == hyperburn::prefix_mark(e->kv.data(), static_cast<size_t>(pos))))
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "slot_load: not the state after these %d tokens", pos);
+        ToySlot &to = e->slots[static_cast<size_t>(slot)];
+        to.prefix.assign(e->kv.begin(), e->kv.begin() + pos);
+        to.sum = in.sum;
+        to.used = true;
+        return HYPERBURN_OK;
+    });
+}
+
 const char *const kArchitectures[] = {"toy"};
 const char *const kGreedyArchitectures[] = {"toy-greedy"};
 const hyperburn_tunable kGreedyTunables[] = {{"cpu_threads", 0, 0, 16, 0, nullptr}};
@@ -524,7 +710,8 @@ const hyperburn_engine_desc &hyperburn_toy_engine_desc() {
         toy_create,      toy_destroy, toy_prefill,    toy_forward,
         toy_round,       toy_commit,  toy_snapshot,   toy_restore,
         toy_drop_slot,   toy_profile, toy_expert_stats, nullptr,
-        toy_set_sampling,
+        toy_set_sampling, toy_kv_bytes, toy_kv_save,  toy_kv_load,
+        toy_slot_save,   toy_slot_load,
     };
     return desc;
 }
@@ -538,7 +725,8 @@ const hyperburn_engine_desc &hyperburn_toy_greedy_engine_desc() {
         toy_greedy_create, toy_destroy, toy_prefill,  toy_forward,
         toy_round,       toy_commit,  toy_snapshot,   toy_restore,
         toy_drop_slot,   toy_profile, toy_expert_stats, nullptr,
-        toy_set_sampling,
+        toy_set_sampling, toy_kv_bytes, toy_kv_save,  toy_kv_load,
+        toy_slot_save,   toy_slot_load,
     };
     return desc;
 }

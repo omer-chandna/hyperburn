@@ -200,9 +200,9 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   suspected. Such jumps no longer end a wait and are logged. Headless `opencode run --standalone` v2.3.2 hung in its own
   Windows `serve --stdio` startup (though `opencode run --pure` and `opencode acp` both passed live RTX 4060 runs in
   C5), so interactive primary-frontier delegation for OpenCode C1 remains on the manual checklist alongside C2–C5.
-- **Since round 2 (2026-12-31):** the engine ABI is 6 (`keep_above`, `draft_p`). Memory of the KV cache that no sequence has
-  reached holds experts: whatever writes a KV entry must call `reserve_kv` first (`qwen4exp_serve.cuh`), or it fails in
-  `check_reserved`. `lend_kv` is a test hook, no setting for users. A snapshot is also taken at the end of a reply, except on
+- **Since round 2 (2026-12-31):** the engine ABI is 7 (6: `keep_above`, `draft_p`; 7: a conversation's state
+  as bytes, `kv_save` to `slot_load`). Memory of the KV cache that no sequence has reached holds experts: whatever writes a
+  KV entry must call `reserve_kv` first (`qwen4exp_serve.cuh`), or it fails in `check_reserved`. `lend_kv` is a test hook, no setting for users. A snapshot is also taken at the end of a reply, except on
   `qwen35` (`ModelInfo::decodes_as_prefill`).
 - **Order at the end of a reply:** the server sends `Done`, then calls `PrefixCache::finish`, which takes the snapshot. A device
   error there unloads the engine. A reply cut by a stop string takes none.

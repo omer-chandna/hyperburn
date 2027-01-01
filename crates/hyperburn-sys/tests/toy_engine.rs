@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hyperburn_sys::engine::{
-    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, Sampling, Snap, Status,
-    builtin_engines,
+    Engine, EngineDesc, EngineError, KvPart, NativeEngine, RoundIn, RoundKind, Sampling, Snap,
+    Status, builtin_engines,
 };
 use hyperburn_sys::{Completion, HostIo, Placement, Request, ShardIo};
 
@@ -216,6 +216,257 @@ fn prefill_from_start_checks_the_sequence_it_continues() {
     let err = e.prefill(&longer, held.len(), &[], false).unwrap_err();
     assert_eq!(err.status, Status::Invalid);
     assert!(err.message.contains("commit"), "message: {}", err.message);
+}
+
+/// The state of `e` for positions `[from, to)`.
+fn kv_of(e: &mut NativeEngine, from: usize, to: usize) -> Vec<u8> {
+    let mut part = vec![0; e.kv_bytes(from, to).unwrap()];
+    e.kv_save(from, to, &mut part).unwrap();
+    part
+}
+
+fn slot_of(e: &mut NativeEngine, slot: usize) -> Vec<u8> {
+    let mut state = vec![0; e.info().slot_bytes];
+    e.slot_save(slot, &mut state).unwrap();
+    state
+}
+
+/// What an engine whose next token is `g` makes of the next tokens: a prefill's logits, then rounds.
+fn goes_on(e: &mut NativeEngine, held: &[i32], g: i32) -> (Vec<f32>, Vec<i32>, Vec<i32>) {
+    let seq = [held, &[g, 9, 33]].concat();
+    let pf = e.prefill(&seq, held.len(), &[], true).unwrap();
+    let (mut drafts, mut targets) = (Vec::new(), Vec::new());
+    let mut g = pf.first;
+    for _ in 0..4 {
+        let out = e.round(&mtp_round(g, 5)).unwrap();
+        let n = 1
+            + (0..out.k)
+                .take_while(|&i| out.draft[i + 1] == out.target[i])
+                .count();
+        e.commit(n).unwrap();
+        g = out.target[n - 1];
+        drafts.extend(out.draft);
+        targets.extend(out.target);
+    }
+    (pf.logits.unwrap(), drafts, targets)
+}
+
+/// A conversation of 23 tokens, saved in two parts as it grew and with a snapshot at its end.
+struct Saved {
+    tokens: Vec<i32>,
+    parts: [(usize, usize, Vec<u8>); 2],
+    slot: Vec<u8>,
+    g: i32,
+}
+
+impl Saved {
+    fn parts(&self) -> [KvPart<'_>; 2] {
+        self.parts.each_ref().map(|(from, to, data)| KvPart {
+            from: *from,
+            to: *to,
+            data,
+        })
+    }
+}
+
+fn save_a_conversation(e: &mut NativeEngine) -> Saved {
+    let mut tokens = prompt();
+    let mut g = e.prefill(&tokens, 0, &[], false).unwrap().first;
+    let first = kv_of(e, 0, 10);
+    while tokens.len() < 23 {
+        tokens.push(g);
+        g = e.forward(&[g], tokens.len() - 1).unwrap()[0];
+    }
+    e.snapshot(0).unwrap();
+    let second = kv_of(e, 8, 23);
+    Saved {
+        tokens,
+        parts: [(0, 10, first), (8, 23, second)],
+        slot: slot_of(e, 0),
+        g,
+    }
+}
+
+#[test]
+fn a_conversation_taken_back_equals_one_that_stayed() {
+    let mut e = toy();
+    let s = save_a_conversation(&mut e);
+    let want = goes_on(&mut e, &s.tokens, s.g);
+    let whole = {
+        e.restore(0).unwrap();
+        kv_of(&mut e, 0, 23)
+    };
+    let other: Vec<i32> = (0..60).map(|i| (i * 5 + 1) % VOCAB).collect();
+    let whole = [KvPart {
+        from: 0,
+        to: 23,
+        data: &whole,
+    }];
+    for (engine, parts) in [(0, &whole[..]), (0, &s.parts()), (1, &s.parts())] {
+        if engine == 1 {
+            drop(std::mem::replace(&mut e, toy()));
+        }
+        e.prefill(&other, 0, &[], false).unwrap();
+        e.kv_load(&s.tokens, parts).unwrap();
+        // Another slot than the one it came from.
+        e.slot_load(3, 23, &s.slot).unwrap();
+        e.restore(3).unwrap();
+        assert!(goes_on(&mut e, &s.tokens, s.g) == want, "{}", parts.len());
+    }
+}
+
+/// The toy's output comes from the state it loads, so that a test on it sees a wrong one.
+#[test]
+fn what_is_loaded_decides_the_toys_output() {
+    let mut e = toy();
+    let s = save_a_conversation(&mut e);
+    let want = goes_on(&mut e, &s.tokens, s.g).0;
+    let mut logits = |parts: &[KvPart]| {
+        e.kv_load(&s.tokens, parts).unwrap();
+        e.slot_load(0, 23, &s.slot).unwrap();
+        e.restore(0).unwrap();
+        goes_on(&mut e, &s.tokens, s.g).0
+    };
+    let good = s.parts();
+    assert!(logits(&good) == want);
+    for part in 0..2 {
+        // A part of zeros, and the part with its first and last entry changed.
+        let len = good[part].data.len();
+        let mut flipped = [
+            vec![0; len],
+            good[part].data.to_vec(),
+            good[part].data.to_vec(),
+        ];
+        flipped[1][0] ^= 1;
+        flipped[2][len - 4] ^= 1;
+        for (i, data) in flipped.iter().enumerate() {
+            let mut parts = good;
+            parts[part].data = data;
+            // The second part has the last two positions of the first one again, and counts.
+            let hidden = part == 0 && i == 2;
+            assert_eq!(logits(&parts) == want, hidden, "part {part}, change {i}");
+        }
+    }
+    // A slot names its prefix, and the rest of it is state.
+    assert!(logits(&good) == want);
+    for (at, fits) in [(0, false), (8, false), (16, true)] {
+        let mut slot = s.slot.clone();
+        slot[at] ^= 1;
+        assert_eq!(e.slot_load(0, 23, &slot).is_ok(), fits, "byte {at}");
+    }
+    e.restore(0).unwrap();
+    assert!(goes_on(&mut e, &s.tokens, s.g).0 != want);
+}
+
+#[test]
+fn kv_load_drops_all_slots_and_leaves_no_recurrent_state() {
+    let mut e = toy();
+    let s = save_a_conversation(&mut e);
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    for slot in 1..8 {
+        e.snapshot(slot).unwrap();
+    }
+    e.round(&mtp_round(s.g, 3)).unwrap(); // kv_load ends it
+    e.kv_load(&s.tokens, &s.parts()).unwrap();
+    for slot in 0..8 {
+        invalid(e.restore(slot));
+        invalid(e.slot_save(slot, &mut vec![0; s.slot.len()]));
+    }
+    let longer = [&s.tokens[..], &[1]].concat();
+    invalid(e.forward(&[1], 23).map(drop));
+    invalid(e.forward(&[1], 0).map(drop));
+    invalid(e.round(&mtp_round(1, 2)).map(drop));
+    invalid(e.commit(1));
+    invalid(e.snapshot(0));
+    invalid(e.prefill(&longer, 23, &[], false).map(drop));
+    // What it holds can be handed out again.
+    assert!(kv_of(&mut e, 8, 23) == s.parts[1].2);
+    let first = e.prefill(&longer, 0, &[], false).unwrap().first;
+    assert_eq!(toy().prefill(&longer, 0, &[], false).unwrap().first, first);
+}
+
+/// What does not fit is refused, and the engine goes on as if nothing had been asked.
+#[test]
+fn state_that_does_not_fit_is_refused() {
+    let mut e = toy();
+    let s = save_a_conversation(&mut e);
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    for (from, to) in [(1, 9), (2, 23), (8, 8), (12, 8), (0, 257)] {
+        invalid(e.kv_bytes(from, to).map(drop));
+    }
+    let mut room = vec![0; e.kv_bytes(0, 24).unwrap()];
+    invalid(e.kv_save(0, 24, &mut room)); // it holds 23
+    invalid(e.kv_save(0, 23, &mut room));
+    invalid(e.slot_save(0, &mut vec![0; s.slot.len() - 1]));
+    invalid(e.slot_save(1, &mut vec![0; s.slot.len()])); // empty
+    invalid(e.slot_save(8, &mut vec![0; s.slot.len()]));
+    invalid(e.slot_load(1, 23, &s.slot[1..]));
+    invalid(e.slot_load(8, 23, &s.slot));
+    for pos in [0, 22, 24] {
+        invalid(e.slot_load(0, pos, &s.slot)); // it is the state after 23
+    }
+
+    let [a, b] = s.parts();
+    let cut = KvPart {
+        data: &b.data[4..],
+        ..b
+    };
+    let after_a_gap = KvPart { from: 12, ..b };
+    let odd = KvPart { from: 9, ..b };
+    let tokens = &s.tokens[..];
+    let outside = [&tokens[..22], &[VOCAB]].concat();
+    for (tokens, parts) in [
+        (tokens, &[][..]),
+        (tokens, &[a]),
+        (tokens, &[b]),
+        (tokens, &[b, a]),
+        (tokens, &[a, cut]),
+        (tokens, &[a, after_a_gap]),
+        (tokens, &[a, odd]),
+        (tokens, &[a, b, b]),
+        (&tokens[..22], &[a, b]),
+        (&outside, &[a, b]),
+        (&[], &[]),
+    ] {
+        invalid(e.kv_load(tokens, parts));
+    }
+    let out = e.round(&mtp_round(s.g, 2)).unwrap();
+    invalid(e.kv_save(8, 23, &mut vec![0; b.data.len()])); // a pending round
+    invalid(e.slot_load(1, 23, &s.slot));
+    e.commit(1).unwrap();
+    // The drafts that do not count are not held.
+    assert!(out.k == 2);
+    invalid(e.kv_save(0, 25, &mut vec![0; e.kv_bytes(0, 25).unwrap()]));
+    e.restore(0).unwrap();
+    let want = goes_on(&mut e, tokens, s.g);
+    let mut fresh = toy();
+    fresh.prefill(tokens, 0, &[], false).unwrap();
+    assert!(goes_on(&mut fresh, tokens, s.g) == want);
+}
+
+#[test]
+fn an_engine_says_whether_it_hands_out_its_state() {
+    let info = toy().info().clone();
+    assert!(info.slot_bytes > 0 && info.state_format.starts_with("toy"));
+    let desc = builtin_engines()
+        .into_iter()
+        .find(|d| d.name() == "toy_greedy")
+        .expect("toy_greedy is registered");
+    let mut e = desc.create(Path::new("toy.gguf"), 256, &[]).unwrap();
+    assert_eq!(
+        (e.info().slot_bytes, e.info().state_format.as_str()),
+        (0, "")
+    );
+    e.prefill(&prompt(), 0, &[], false).unwrap();
+    for r in [
+        e.kv_bytes(0, 8).map(drop),
+        e.kv_save(0, 8, &mut [0; 32]),
+        e.kv_load(&prompt(), &[]),
+        e.slot_save(0, &mut [0; 16]),
+        e.slot_load(0, 8, &[0; 16]),
+    ] {
+        assert_eq!(r.unwrap_err().status, Status::Unsupported);
+    }
 }
 
 #[test]

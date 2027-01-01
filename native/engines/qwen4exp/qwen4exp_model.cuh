@@ -275,6 +275,11 @@ struct Layer {
 
     KvView kv_view() const { return {kc, vc, kq, ks, vq, vs, vq4, vs4}; }
     KvMut kv_mut() const { return {kc, vc, kq, ks, vq, vs, vq4, vs4}; }
+    // The array of kv_field(mode, i), from position 0 on.
+    uint8_t* kv_array(int mode, int i) const {
+        void* const arrays[3][kKvMaxFields] = {{kc, vc}, {kq, vq, ks, vs}, {kq, vq4, vs4, ks}};
+        return static_cast<uint8_t*>(arrays[mode][i]);
+    }
 };
 
 struct Config {
