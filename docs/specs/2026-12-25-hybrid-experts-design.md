@@ -133,7 +133,10 @@ decode pass an expert read from the files replaces the least used one of its siz
 recently used). A place is reused only when nothing reads or writes it: no read under way into it, no background copy to
 VRAM from it, no use by the layer being served. The new expert counts as resident once all of it is there; a read that
 fails or is cancelled leaves the place empty. A wide pass (more than 16 columns) takes the place of an expert that is in
-VRAM as well, so that the two tiers hold more different experts between them.
+VRAM as well, so that the two tiers hold more different experts between them. Else it takes one of a layer it is done
+with. The first layer of each expert size (0, 8 and 32 in `UD-Q4_K_M`) finds none of those and takes one of the farthest
+layer to come, which reads it again through the queue. Experts that decoding used go last. Until 2027-01 the first
+layers read such experts directly, one after the other.
 
 All experts a layer lacks are asked for at once through the host's read queue, before the CPU starts on those it has,
 and are computed as they arrive. One that cannot be read that way is read again directly, and only if that fails too

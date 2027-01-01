@@ -437,6 +437,14 @@ impl FailingIo {
         self.armed.store(false, Ordering::SeqCst);
     }
 
+    /// Runs `f` and counts the expert matrices it reads directly, past the queue.
+    fn direct_reads(&self, f: impl FnOnce()) -> i64 {
+        self.arm(i64::MAX);
+        f();
+        self.disarm();
+        i64::MAX - self.countdown.load(Ordering::SeqCst)
+    }
+
     /// The queue's `nth` request from now on fails, and all completions come `delay` late.
     fn arm_queue(&self, nth: Option<usize>, delay: Duration) {
         let mut q = self.queue.lock().unwrap();
@@ -1111,9 +1119,15 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
         assert!(got <= room, "{fits} MiB: {st:?}");
         assert!(got + LARGEST_EXPERT > room, "{fits} MiB: {st:?}");
         assert_eq!(st.ram_pageable_bytes > 0, fits > 2048, "{fits} MiB: {st:?}");
-        // What is left of the tier is spread over the layers.
-        assert_eq!(st.layer_hits[0][1] > 0, fits > 0, "{fits} MiB: {st:?}");
-        assert_eq!(st.layer_hits[39][1] > 0, fits > 0, "{fits} MiB: {st:?}");
+        // What is left of the tier is spread over the layers. Seen in the first layer of each expert size: a prompt
+        // takes places from the later ones when it has none of their size behind it.
+        for l in [0, 8, 32] {
+            assert_eq!(
+                st.layer_hits[l][1] > 0,
+                fits > 0,
+                "{fits} MiB, layer {l}: {st:?}"
+            );
+        }
     }
 }
 
@@ -4202,6 +4216,44 @@ fn qwen4exp_prompt_passes_make_do_with_few_slots() {
                 "{n} tokens at pf_split {pf_split}"
             );
         }
+    }
+}
+
+/// With a third of the experts on the SSD, a prompt reads them through the queue, into the RAM tier: for the first
+/// layer of each size too, which finds no place of its size among the layers before it. Read directly, they would
+/// come one by one while the GPU waits.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn qwen4exp_prompts_read_no_expert_directly() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let set = [("kv_mode", 0)];
+    let pl = planned_placement(&desc, 8192, &set, Some(12 << 30));
+    let on_ssd = pl.expert_tier.iter().filter(|&&t| t == TIER_FILE).count();
+    assert!(on_ssd > 2500, "{on_ssd} experts on the SSD");
+    let io = FailingIo::open(&pl.files);
+    let mut eng = desc
+        .create_with(
+            &pl.files[0],
+            8192,
+            &tunables(&desc, &set),
+            Some(&pl),
+            Some(io.clone()),
+        )
+        .expect("create");
+    // Each prompt leaves other experts in RAM than it found, and so does decoding, whose experts keep their places.
+    for (n, want) in [PROMPT_SHAS[3], PROMPT_SHAS[2], PROMPT_SHAS[3]] {
+        let before = eng.expert_stats().expect("stats").hits[2];
+        let direct = io.direct_reads(|| {
+            assert_eq!(prefill_sha(&mut eng, &tokens[..n]), want, "{n} tokens");
+        });
+        let from_files = eng.expert_stats().expect("stats").hits[2] - before;
+        println!("{n} tokens: {from_files} uses from the files, {direct} matrices read directly");
+        assert!(from_files > 0, "{n} tokens");
+        assert_eq!(direct, 0, "{n} tokens");
+        greedy(&mut eng, &tokens[..n], 128);
     }
 }
 

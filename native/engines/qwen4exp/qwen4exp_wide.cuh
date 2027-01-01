@@ -53,6 +53,7 @@
 #include <cstdint>
 #include <cstring>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -296,18 +297,26 @@ int next_slot(Q4Engine& e, const WidePass& wp, bool steal) {
 // 3. Else the coldest startup/wide-pass RAM place (`p.last == 0`) from an already-finished layer (< layer),
 //    so take_routes can prefetch file experts asynchronously in parallel without evicting future layers'
 //    RAM experts (> layer) or experts touched by decode/verify (`p.last > 0`).
+// 4. Else the coldest such place of the farthest later layer, and only if none is left one that decode/verify touched.
+//    The first layer of each expert size has none of its size behind it, and without a place its experts would be read
+//    one after the other while everything waits. The later layer has places by then, so it reads what it lost through
+//    the queue.
 int ram_place(Q4Engine& e, int layer, uint64_t bytes) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
     const uint64_t ended = copies_ended(e);
+    // Whether place i has the right size, and nothing reads it or writes to it.
+    auto idle = [&](size_t i) {
+        const hyperburn::RamPlace& p = ex.ram.places[i];
+        return p.bytes == bytes && !p.copying && p.reading == 0 && (i >= w.ram_copy.size() || w.ram_copy[i] <= ended);
+    };
     int best_dup = -1;
     float most_dup = -1.f;
     int best_past = -1;
     float least_past = 1e30f;
     for (size_t i = 0; i < ex.ram.places.size(); ++i) {
+        if (!idle(i)) continue;
         const hyperburn::RamPlace& p = ex.ram.places[i];
-        if (p.bytes != bytes || p.copying || p.reading > 0) continue;
-        if (i < w.ram_copy.size() && w.ram_copy[i] > ended) continue;
         if (p.key == hyperburn::RamPlace::kEmpty) return static_cast<int>(i);
         const int owner_layer = static_cast<int>(p.key / kNExp);
         if (owner_layer == layer) continue;
@@ -327,7 +336,21 @@ int ram_place(Q4Engine& e, int layer, uint64_t bytes) {
         }
     }
     if (best_dup >= 0) return best_dup;
-    return best_past;
+    if (best_past >= 0) return best_past;
+    int best_later = -1;
+    std::tuple<bool, int, float> lowest;
+    for (size_t i = 0; i < ex.ram.places.size(); ++i) {
+        if (!idle(i)) continue;
+        const hyperburn::RamPlace& p = ex.ram.places[i];
+        const int owner_layer = static_cast<int>(p.key / kNExp);
+        if (owner_layer <= layer || owner_layer >= e.m.cfg.n_layers) continue;  // the draft layer's stay
+        const std::tuple<bool, int, float> rank(p.last > 0, -owner_layer, w.worth[p.key]);
+        if (best_later < 0 || rank < lowest) {
+            lowest = rank;
+            best_later = static_cast<int>(i);
+        }
+    }
+    return best_later;
 }
 
 // The next staging slot that no copy reads.
