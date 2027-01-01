@@ -66,9 +66,10 @@ pub struct ReadQueue {
 
 /// What reads the files of a queue.
 trait Backend: Send + Sync {
-    /// Called with the state locked, after a change to it: a request more is waiting, `waiting` in all,
-    /// or (`all`) any number of them may be started, or the queue is cancelling or closing.
-    fn wake(&self, all: bool, waiting: usize) -> io::Result<()>;
+    /// Called with the state locked, after a change to it: a request more is waiting, or (`all`) any
+    /// number of them may be started, or the queue is cancelling or closing. An error means that the
+    /// requests might not be read, or with `all` that a thread might not hear of it.
+    fn wake(&self, st: &State, all: bool) -> io::Result<()>;
     /// Returns once the threads have ended. The queue is closing and has no requests.
     fn join(&mut self);
 }
@@ -277,7 +278,7 @@ impl ReadQueue {
         let mut st = self.shared.lock();
         if r.len > 0 && inside {
             st.waiting.push_back(r);
-            if let Err(e) = self.backend.wake(false, st.waiting.len()) {
+            if let Err(e) = self.backend.wake(&st, false) {
                 st.waiting.pop_back();
                 return Err(e);
             }
@@ -330,7 +331,7 @@ impl ReadQueue {
             }));
         if st.running > 0 {
             // Without it the reads under way end by themselves.
-            let _ = self.backend.wake(true, 0);
+            let _ = self.backend.wake(&st, true);
         }
         while st.running > 0 {
             st = self.shared.wait(st);
@@ -338,15 +339,15 @@ impl ReadQueue {
         st.cancelling -= 1;
         if st.cancelling == 0 && !st.waiting.is_empty() {
             // Submitted by other threads meanwhile, and left alone.
-            self.wake_surely();
+            self.wake_surely(&st);
         }
         drop(st);
         self.shared.ended.notify_all();
     }
 
     /// Wakes the backend's threads where a wake-up that fails would never be made up for.
-    fn wake_surely(&self) {
-        while self.backend.wake(true, 0).is_err() {
+    fn wake_surely(&self, st: &State) {
+        while self.backend.wake(st, true).is_err() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -359,7 +360,7 @@ impl Drop for ReadQueue {
         {
             let mut st = self.shared.lock();
             st.closing = true;
-            self.wake_surely();
+            self.wake_surely(&st);
             drop(st);
         }
         self.backend.join();

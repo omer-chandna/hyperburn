@@ -10,7 +10,8 @@
 //! are never more than `depth` of them in flight.
 
 use super::{
-    AbortOnPanic, Backend, Completion, PIECE, Request, Shared, Started, cancelled, past_the_end,
+    AbortOnPanic, Backend, Completion, PIECE, Request, SHORT, Shared, Started, State, cancelled,
+    past_the_end,
 };
 use crate::{AlignedBuf, DIRECT_ALIGN};
 use std::fs::{File, OpenOptions};
@@ -41,7 +42,7 @@ const BATCH: usize = 32;
 /// all the drive can do, with 7. But they take time from the CPU's experts.
 const HELPERS: usize = 3;
 
-/// The helpers are woken when more requests than this wait. The first thread alone reads so many short
+/// The helpers are woken when more requests than this wait and the next one is theirs. The first thread alone reads so many short
 /// ones in under 2 ms. A decoding step never asks for more n-gram rows, so it keeps its cores.
 pub(super) const BACKLOG: usize = 256;
 
@@ -96,6 +97,18 @@ impl Port {
     }
 }
 
+/// Whether the helpers have enough to do to be woken.
+fn wants_help(st: &State) -> bool {
+    st.waiting.len() > BACKLOG && st.waiting[0].len <= SHORT
+}
+
+/// A helper that cannot be woken is done without: the first thread reads everything by itself.
+fn wake_helpers(ports: &[Arc<Port>]) {
+    for p in ports {
+        let _ = p.wake();
+    }
+}
+
 struct Readers {
     /// One for each thread. The first is that of the thread that takes every request.
     ports: Vec<Arc<Port>>,
@@ -103,13 +116,15 @@ struct Readers {
 }
 
 impl Backend for Readers {
-    fn wake(&self, all: bool, waiting: usize) -> io::Result<()> {
-        let n = if all || waiting > BACKLOG {
-            self.ports.len()
-        } else {
-            1
-        };
-        self.ports[..n].iter().try_for_each(|p| p.wake())
+    fn wake(&self, st: &State, all: bool) -> io::Result<()> {
+        if all {
+            return self.ports.iter().try_for_each(|p| p.wake());
+        }
+        self.ports[0].wake()?;
+        if wants_help(st) {
+            wake_helpers(&self.ports[1..]);
+        }
+        Ok(())
     }
 
     fn join(&mut self) {
@@ -139,8 +154,10 @@ pub(super) fn start(paths: &[PathBuf], depth: usize, shared: &Arc<Shared>) -> io
         ports: Vec::new(),
         threads: Vec::new(),
     };
+    let helpers: Vec<_> = opened[1..].iter().map(|(port, _)| port.clone()).collect();
     for (port, files) in opened {
         let helps = !readers.ports.is_empty();
+        let helpers = if helps { Vec::new() } else { helpers.clone() };
         let (their_port, their_shared) = (port.clone(), shared.clone());
         let thread = std::thread::Builder::new()
             .name("hyperburn-read".into())
@@ -151,6 +168,7 @@ pub(super) fn start(paths: &[PathBuf], depth: usize, shared: &Arc<Shared>) -> io
                     shared: their_shared,
                     files,
                     helps,
+                    helpers,
                     slots: Vec::with_capacity(depth),
                     free: Vec::with_capacity(depth),
                     depth,
@@ -299,6 +317,8 @@ struct Loop {
     files: Vec<Source>,
     /// Takes short requests only.
     helps: bool,
+    /// The first thread's: the ports of the others.
+    helpers: Vec<Arc<Port>>,
     /// Up to `depth`, made as they are needed. Those not in `free` have a read under way whenever the
     /// thread waits.
     slots: Vec<Slot>,
@@ -333,6 +353,10 @@ impl Loop {
                     }
                 };
                 taken.extend(std::iter::from_fn(next).take(room));
+                // With a long request in front the helpers went to sleep.
+                if taken.iter().any(|r| r.len > SHORT) && wants_help(&st) {
+                    wake_helpers(&self.helpers);
+                }
                 (st.cancelling > 0, st.closing)
             };
             if cancelling {
@@ -541,5 +565,73 @@ impl Loop {
             // read has already ended.
             unsafe { CancelIoEx(s.handle, s.op.cast()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(n: usize, len: usize) -> State {
+        let r = Request {
+            file: 0,
+            offset: 0,
+            len,
+            dst: ptr::null_mut(),
+            tag: 0,
+        };
+        State {
+            waiting: vec![r; n].into(),
+            ..State::default()
+        }
+    }
+
+    /// A port that takes no wake-up: its handle is that of a file.
+    fn broken(dir: &Path) -> Arc<Port> {
+        Arc::new(Port {
+            handle: File::create(dir.join("no-port")).unwrap().into(),
+            signalled: AtomicBool::new(false),
+        })
+    }
+
+    fn readers(ports: Vec<Arc<Port>>) -> Readers {
+        Readers {
+            ports,
+            threads: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn helpers_are_woken_only_for_a_long_line_with_a_short_request_in_front() {
+        for (what, st, all, want) in [
+            ("a few", line(BACKLOG, 72), false, false),
+            ("many", line(BACKLOG + 1, 72), false, true),
+            ("many long ones", line(1000, SHORT + 1), false, false),
+            ("cancel or drop", line(0, 0), true, true),
+        ] {
+            let r = readers((0..3).map(|_| Arc::new(Port::new().unwrap())).collect());
+            r.wake(&st, all).unwrap();
+            let woken: Vec<_> = r
+                .ports
+                .iter()
+                .map(|p| p.signalled.load(Ordering::Relaxed))
+                .collect();
+            assert_eq!(woken, [true, want, want], "{what}");
+        }
+    }
+
+    /// The first thread reads everything by itself. But a helper that does not hear of `cancel` or of
+    /// the end of the queue would keep it waiting.
+    #[test]
+    fn a_helper_that_cannot_be_woken_fails_no_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = || Arc::new(Port::new().unwrap());
+        let many = line(BACKLOG + 1, 72);
+        let r = readers(vec![good(), broken(dir.path()), good()]);
+        r.wake(&many, false).expect("the first thread is awake");
+        assert!(r.ports[2].signalled.load(Ordering::Relaxed));
+        assert!(r.wake(&many, true).is_err());
+        let r = readers(vec![broken(dir.path()), good(), good()]);
+        assert!(r.wake(&many, false).is_err());
     }
 }

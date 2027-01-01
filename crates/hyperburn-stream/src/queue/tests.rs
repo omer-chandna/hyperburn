@@ -329,7 +329,7 @@ fn release(q: &ReadQueue, helpers_only: bool) {
     }
     #[cfg(not(windows))]
     assert!(!helpers_only);
-    q.backend.wake(true, 0).unwrap();
+    q.backend.wake(&st, true).unwrap();
 }
 
 /// How many requests the helpers have taken.
@@ -364,7 +364,7 @@ fn helpers_read_many_short_requests_and_leave_a_few_alone() {
             let mut st = q.shared.lock();
             st.start_at_most = None;
             st.helpers_only = helpers_only;
-            q.backend.wake(false, st.waiting.len()).unwrap();
+            q.backend.wake(&st, false).unwrap();
         }
         let got = collect(&q, n);
         for (i, (dst, offset)) in reads.iter().enumerate() {
@@ -373,6 +373,39 @@ fn helpers_read_many_short_requests_and_leave_a_few_alone() {
         }
         assert_eq!(helped(&q), if helpers_only { n } else { 0 });
     }
+}
+
+/// The helpers go back to sleep while a long request is in front. Once the first thread has taken it,
+/// the many short ones behind it are theirs, without another `submit` to wake them.
+#[cfg(windows)]
+#[test]
+fn helpers_read_the_short_requests_behind_long_ones() {
+    const LONGS: usize = 40;
+    const SHORTS: usize = 1000;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = file(dir.path(), "f.bin", 4 << 20);
+    let q = ReadQueue::new(&[path], 8).unwrap();
+    let longs: Vec<_> = (0..LONGS).map(|_| Dst::new(PIECE)).collect();
+    let shorts = short_reads(SHORTS, &data);
+    submit_held(
+        &q,
+        longs
+            .iter()
+            .map(|dst| dst.request(0, 99, u64::MAX))
+            .chain(requests(&shorts))
+            .enumerate()
+            .map(|(i, r)| Request { tag: i as u64, ..r }),
+    );
+    release(&q, true);
+    let got = collect(&q, LONGS + SHORTS);
+    assert!(got.values().all(|r| r.is_ok()));
+    for dst in &longs {
+        dst.check(&data[99..][..PIECE], "long");
+    }
+    for (dst, offset) in &shorts {
+        dst.check(&data[*offset..offset + 72], "short");
+    }
+    assert_eq!(helped(&q), SHORTS);
 }
 
 /// Experts are long requests and n-gram rows short ones. Everything is taken in the order it came in, so
