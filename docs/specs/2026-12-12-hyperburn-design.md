@@ -306,7 +306,8 @@ Rules:
 2. Non-expert weights (attention / DeltaNet, shared expert, routers, norms, lm_head) go to VRAM. The token embedding
    stays in pinned RAM (one row per token is copied), as in qwen-coder-kernel.
 3. Remaining VRAM becomes the **expert cache**: fixed-size slots, empty at first and filled on demand with the experts
-   that are used (LFU with aging). If every expert fits, all are loaded at the start and stay.
+   that are used (LFU with aging). If every expert fits, all are loaded at the start and stay. Memory of the KV cache that
+   the conversation has not reached holds experts too (6.8).
 4. Remaining RAM holds experts from the start: the most used ones of each layer by the usage profile (5.), without one
    those with the lowest numbers (pinned up to the OS's limit, so copies are DMA; ordinary memory beyond it). The rest
    stay on SSD.
@@ -436,6 +437,15 @@ unpooled indexer keys live in a fixed 32-entry ring buffer rather than growing w
   non-bitwise changes; `kv8` passes `0.3778 <= 0.3886` against `llama.cpp` and 4/4 retrieval through 256K while
   fitting 256K in 8 GB VRAM, so the author approved switching `qwen4exp`'s default `kv_mode` to `kv8` (with
   `serve.kv = "auto"` leaving each engine at its own default and `--kv fp16|kv8|k8v4` overriding explicitly).
+
+**Unused KV memory holds experts** (since 2026-12-31). The KV cache is allocated for the whole context, but its arrays are
+indexed by position, so everything behind the longest sequence is free. `qwen4exp` cuts that part into expert slots, packed
+from the far end of each array. `ExpertManager::kv_limit` divides the two: positions below it belong to the KV cache, a slot
+that covers one of them is not used. Whatever writes a KV entry must call `reserve_kv` first, which raises the limit in
+steps of 256 positions, empties the slots it reaches and waits for copies under way into them; both writers check it and
+fail otherwise. The limit falls only when a prompt rewrites the sequence. No bit of the output and no figure of the planner
+changes. At 256K (`kv8`) this gives 1,276 slots beside 464 of the experts' own pool; they go back as the context fills.
+Nothing is lent with KV in RAM (below) or when all experts are in VRAM.
 
 **Indexer-guided KV tiering** (built in Task 12, `kv_vram_mib`): Qwen4's sparse attention selects the 512 most
 relevant 4-token blocks (2,048 tokens) once `seq > 2,048` (no separate "recent tail" beyond the currently open

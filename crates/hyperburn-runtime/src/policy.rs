@@ -31,7 +31,7 @@ pub const K_GATE_SKIP: f32 = 0.9;
 pub const DRAFT_VOCAB: i32 = 65536;
 /// Shortest suffix prompt lookup matches.
 pub const NGRAM_MIN: usize = 2;
-/// Longest suffix prompt lookup tries first.
+/// Longest suffix prompt lookup tries first. The learned policy goes further back.
 pub const NGRAM_MAX: usize = 6;
 
 /// Match-length bucket of a lookup that matched `n` tokens.

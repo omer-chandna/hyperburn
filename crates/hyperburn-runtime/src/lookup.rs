@@ -24,8 +24,37 @@ pub fn lookup(h: &[i32], n_min: usize, n_max: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// Finds what [`lookup`] does, in one pass over the history whatever `n_max` is, for matches of many tokens. At worst,
+/// in a long run of one token, it compares `n_max` tokens at every place.
+pub fn lookup_long(h: &[i32], n_min: usize, n_max: usize) -> Option<(usize, usize)> {
+    let last = h.len().checked_sub(1)?;
+    // The longest match so far: the token after it, and its length.
+    let (mut at, mut n) = (0, n_min.max(1) - 1);
+    // Where the matches not yet looked at end: before this. The most recent comes first, so of matches of one length
+    // the first one found stays.
+    let mut end = last;
+    while n < n_max && n < end {
+        // A longer match ends likewise and also has the token that the last one lacked. Few places pass this, and to
+        // look at both at once is one branch that is nearly always right.
+        let (ends, lacked) = (h[last], h[last - n]);
+        let mut places = h[n..end].iter().zip(&h[..end - n]);
+        let Some(place) = places.rposition(|(a, b)| (a ^ ends) | (b ^ lacked) == 0) else {
+            break;
+        };
+        end = place + n;
+        let pairs = h[..=end].iter().rev().zip(h.iter().rev());
+        let same = pairs.take(n_max).take_while(|(a, b)| a == b).count();
+        if same > n {
+            (at, n) = (end + 1, same);
+        }
+    }
+    (at > 0).then_some((at, n))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     /// The source's loop, written out as it is in C++, for comparing on many histories.
@@ -71,6 +100,64 @@ mod tests {
                     "{h:?} [{n_min}, {n_max}]"
                 );
             }
+            for (n_min, n_max) in [(2, 6), (1, 3), (3, 3), (2, 1), (0, 32), (2, 32)] {
+                assert_eq!(
+                    lookup_long(&h, n_min, n_max),
+                    lookup(&h, n_min, n_max),
+                    "{h:?} [{n_min}, {n_max}]"
+                );
+            }
+        }
+    }
+
+    /// A copy goes on from where all that was copied so far stands, not from the last place that ends likewise. Of
+    /// places that match equally far, the last one counts.
+    #[test]
+    fn the_longest_match_wins_over_the_latest() {
+        let long: Vec<i32> = (1..=12).collect();
+        let h = [&long[..], &[50, 51], &long[5..], &[60, 61], &long[..]].concat();
+        assert_eq!(lookup(&h, 2, 6), Some((21, 6)));
+        assert_eq!(lookup_long(&h, 2, 32), Some((12, 12)));
+        assert_eq!(h[12], 50);
+        // Both match as far as it looks.
+        assert_eq!(lookup_long(&h, 2, 7), Some((21, 7)));
+        assert_eq!(lookup_long(&h, 13, 32), None);
+    }
+
+    /// Every round searches the whole context. The last token of these histories is as frequent as the most frequent
+    /// ones in code.
+    #[test]
+    #[ignore = "measures a time: run it in an optimized build"]
+    fn a_long_history_is_searched_quickly() {
+        const LEN: usize = 260_000;
+        let mut x = 0x2545_f491u32;
+        let mut text: Vec<i32> = (0..LEN)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if x % 100 < 5 { 7 } else { (x % 50_000) as i32 }
+            })
+            .collect();
+        text[LEN - 1] = 7;
+        let mut copied = text.clone();
+        copied.copy_within(LEN - 40.., 100);
+        let mut unknown = text.clone();
+        unknown[LEN - 1] = 60_000;
+        for (what, h, found) in [
+            ("a match of any length", &text, None),
+            ("a copy of the start", &copied, Some(Some((140, 32)))),
+            ("no match", &unknown, Some(None)),
+        ] {
+            let mut least = Duration::MAX;
+            for _ in 0..50 {
+                let t = Instant::now();
+                let got = std::hint::black_box(lookup_long(std::hint::black_box(h), 2, 32));
+                least = least.min(t.elapsed());
+                assert!(found.is_none_or(|f| f == got), "{what}: {got:?}");
+            }
+            println!("{what}: {least:?}");
+            assert!(least < Duration::from_micros(200), "{what}: {least:?}");
         }
     }
 }
