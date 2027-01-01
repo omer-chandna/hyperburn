@@ -5752,9 +5752,9 @@ impl Saved {
     }
 }
 
-/// What an engine that holds `seq` but for its last token does for 64 more: the logits after that token, a long chain of
-/// drafts and how sure the draft layer is of them, the tokens, and the logits at the end. The first pass completes the
-/// block of 4 positions that is open.
+/// What an engine that holds `seq` but for its last token does for 64 more: the logits after that token, a long chain
+/// of drafts and how sure the draft layer is of them, the tokens, and the logits at the end. The first pass completes
+/// the block of 4 positions that is open.
 #[cfg(feature = "cuda")]
 fn goes_on(
     e: &mut NativeEngine,
