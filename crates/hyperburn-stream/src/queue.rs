@@ -102,14 +102,39 @@ struct State {
     /// The backend gets so many requests more, the others wait. `None`: no limit.
     #[cfg(test)]
     start_at_most: Option<usize>,
-    /// Requests taken by the threads that help with short ones.
+    /// Only the threads that help with short requests get those, so that a test is sure of them.
+    #[cfg(all(test, windows))]
+    helpers_only: bool,
+    /// What the backend did with which tag, in this order.
     #[cfg(test)]
-    helped: usize,
+    log: Vec<(Step, u64)>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    /// Taken by a thread that takes any request.
+    Taken,
+    /// Taken by one that helps with short ones.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Helped,
+    Ended,
 }
 
 impl State {
     /// The next request to read, if one may be started now.
     fn take(&mut self) -> Option<Request> {
+        #[cfg(all(test, windows))]
+        if self.helpers_only && self.waiting.front()?.len <= SHORT {
+            return None;
+        }
+        let r = self.start_next()?;
+        #[cfg(test)]
+        self.log.push((Step::Taken, r.tag));
+        Some(r)
+    }
+
+    fn start_next(&mut self) -> Option<Request> {
         if self.cancelling > 0 {
             return None;
         }
@@ -132,11 +157,9 @@ impl State {
         if self.waiting.front()?.len > SHORT {
             return None;
         }
-        let r = self.take()?;
+        let r = self.start_next()?;
         #[cfg(test)]
-        {
-            self.helped += 1;
-        }
+        self.log.push((Step::Helped, r.tag));
         Some(r)
     }
 }
@@ -156,6 +179,15 @@ impl Shared {
         let mut st = self.lock();
         let before = st.done.len();
         st.done.extend(ended);
+        #[cfg(test)]
+        {
+            let tags: Vec<_> = st
+                .done
+                .range(before..)
+                .map(|c| (Step::Ended, c.tag))
+                .collect();
+            st.log.extend(tags);
+        }
         st.running -= st.done.len() - before;
         drop(st);
         self.ended.notify_all();

@@ -306,38 +306,121 @@ fn no_more_than_depth_run_and_the_rest_need_no_poll() {
     }
 }
 
-/// Submits `n` reads of `len` bytes, polls their ends and checks the bytes. Returns how many of them
-/// were taken by the threads that help with short ones.
-fn read_many(q: &ReadQueue, data: &[u8], n: usize, len: usize, what: &str) -> usize {
-    let before = q.shared.lock().helped;
-    let mut rng = Rng(n as u64);
-    let reads: Vec<_> = (0..n)
-        .map(|_| (Dst::new(len), rng.below(data.len() - len)))
-        .collect();
-    for (i, (dst, offset)) in reads.iter().enumerate() {
-        submit(q, dst.request(0, *offset, i as u64));
-    }
-    let got = collect(q, n);
-    for (i, (dst, offset)) in reads.iter().enumerate() {
-        assert!(got[&(i as u64)].is_ok(), "{what}: read {i}");
-        dst.check(&data[*offset..offset + len], what);
-    }
-    q.shared.lock().helped - before
+/// Whether a queue of [`STARTS`] has threads that help with short requests.
+fn has_helpers(name: &str) -> bool {
+    cfg!(windows) && name == "default"
 }
 
-/// Only a long line of short requests is shared. A few are not worth waking threads for, and long ones
-/// stay with the first thread, which keeps their order and their number in flight.
+/// Submits requests while none may be started. Their line is complete when [`release`] opens it.
+fn submit_held(q: &ReadQueue, requests: impl IntoIterator<Item = Request>) {
+    q.shared.lock().start_at_most = Some(0);
+    for r in requests {
+        submit(q, r);
+    }
+}
+
+/// Lets the requests held start. helpers_only: short ones are for the helpers alone.
+fn release(q: &ReadQueue, helpers_only: bool) {
+    let mut st = q.shared.lock();
+    st.start_at_most = None;
+    #[cfg(windows)]
+    {
+        st.helpers_only = helpers_only;
+    }
+    #[cfg(not(windows))]
+    assert!(!helpers_only);
+    q.backend.wake(true, 0).unwrap();
+}
+
+/// How many requests the helpers have taken.
+fn helped(q: &ReadQueue) -> usize {
+    let st = q.shared.lock();
+    st.log.iter().filter(|s| s.0 == Step::Helped).count()
+}
+
+/// `n` short reads spread over `data`, and where each starts.
+fn short_reads(n: usize, data: &[u8]) -> Vec<(Dst, usize)> {
+    (0..n)
+        .map(|i| (Dst::new(72), i * 777 % (data.len() - 72)))
+        .collect()
+}
+
+fn requests(reads: &[(Dst, usize)]) -> impl Iterator<Item = Request> {
+    let of = |(i, (dst, offset)): (usize, &(Dst, usize))| dst.request(0, *offset, i as u64);
+    reads.iter().enumerate().map(of)
+}
+
 #[cfg(windows)]
 #[test]
-fn several_threads_read_many_short_requests() {
+fn helpers_read_many_short_requests_and_leave_a_few_alone() {
     let dir = tempfile::tempdir().unwrap();
     let (path, data) = file(dir.path(), "f.bin", 4 << 20);
-    let q = ReadQueue::new(&[path], 8).unwrap();
-    assert_eq!(read_many(&q, &data, overlapped::BACKLOG, 72, "few"), 0);
-    assert_eq!(read_many(&q, &data, 1000, SHORT + 1, "long"), 0);
-    let t0 = Instant::now();
-    while read_many(&q, &data, 5000, 72, "many") == 0 {
-        assert!(t0.elapsed() < LONG, "one thread reads them all");
+    for (n, helpers_only) in [(overlapped::BACKLOG, false), (5000, true)] {
+        let q = ReadQueue::new(std::slice::from_ref(&path), 8).unwrap();
+        let reads = short_reads(n, &data);
+        submit_held(&q, requests(&reads));
+        {
+            // As the next `submit` would, and not as `release`, which wakes them all.
+            let mut st = q.shared.lock();
+            st.start_at_most = None;
+            st.helpers_only = helpers_only;
+            q.backend.wake(false, st.waiting.len()).unwrap();
+        }
+        let got = collect(&q, n);
+        for (i, (dst, offset)) in reads.iter().enumerate() {
+            assert!(got[&(i as u64)].is_ok(), "{n}: read {i}");
+            dst.check(&data[*offset..offset + 72], "short");
+        }
+        assert_eq!(helped(&q), if helpers_only { n } else { 0 });
+    }
+}
+
+/// Experts are long requests and n-gram rows short ones. Everything is taken in the order it came in, so
+/// no row passes an expert, and the helpers add nothing to the experts in flight.
+#[test]
+fn long_requests_keep_their_order_and_their_share_among_short_ones() {
+    const DEPTH: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = file(dir.path(), "f.bin", 4 << 20);
+    for (name, start) in STARTS {
+        let q = start(std::slice::from_ref(&path), DEPTH).unwrap();
+        // 20 long ones after every 1000 short ones, and short ones last.
+        let is_long = |i: usize| i % 1020 >= 1000;
+        let reads: Vec<_> = (0..4000)
+            .map(|i| (Dst::new(if is_long(i) { 300_000 } else { 72 }), i * 777))
+            .collect();
+        submit_held(&q, requests(&reads));
+        // The helpers get the first ones for certain. What follows is for whoever comes first.
+        release(&q, has_helpers(name));
+        let t0 = Instant::now();
+        while has_helpers(name) && helped(&q) == 0 {
+            assert!(t0.elapsed() < LONG, "{name}: no help");
+            std::thread::yield_now();
+        }
+        release(&q, false);
+        let got = collect(&q, reads.len());
+        for (i, (dst, offset)) in reads.iter().enumerate() {
+            assert!(got[&(i as u64)].is_ok(), "{name}: read {i}");
+            dst.check(&data[*offset..offset + dst.len], name);
+        }
+        let st = q.shared.lock();
+        let (mut next, mut longs) = (0, 0);
+        for &(step, tag) in &st.log {
+            let long = usize::from(is_long(tag as usize));
+            if step == Step::Ended {
+                longs -= long;
+                continue;
+            }
+            assert_eq!(tag, next, "{name}: taken out of turn");
+            next += 1;
+            assert!(
+                long == 0 || step == Step::Taken,
+                "{name}: {tag} by a helper"
+            );
+            longs += long;
+            assert!(longs <= DEPTH, "{name}: {longs} long ones at once");
+        }
+        assert_eq!(next, reads.len() as u64, "{name}");
     }
 }
 
@@ -355,10 +438,9 @@ fn a_short_read_that_fails_among_many_fails_alone() {
             .unwrap()
             .set_len(cut as u64)
             .unwrap();
-        let reads: Vec<_> = (0..5000).map(|i| (Dst::new(72), i * 777)).collect();
-        for (i, (dst, offset)) in reads.iter().enumerate() {
-            submit(&q, dst.request(0, *offset, i as u64));
-        }
+        let reads = short_reads(5000, &data);
+        submit_held(&q, requests(&reads));
+        release(&q, has_helpers(name));
         let got = collect(&q, reads.len());
         for (i, (dst, offset)) in reads.iter().enumerate() {
             match &got[&(i as u64)] {
@@ -372,45 +454,83 @@ fn a_short_read_that_fails_among_many_fails_alone() {
                 }
             }
         }
+        if has_helpers(name) {
+            assert_eq!(helped(&q), reads.len());
+        }
     }
 }
 
-/// Thousands of short requests, which several threads read: each ends once, and nothing is written to
-/// its buffer afterwards.
+/// Thousands of short requests: each ends once, and nothing is written to its buffer afterwards. Once
+/// with every read in flight a helper's, once with all threads at work.
 #[test]
 fn many_short_requests_end_with_cancel_and_drop() {
     let dir = tempfile::tempdir().unwrap();
     let (path, data) = file(dir.path(), "f.bin", 4 << 20);
     for (name, start) in STARTS {
-        for (polled, cancels) in [(1, true), (1000, true), (1, false), (1000, false)] {
-            let q = start(std::slice::from_ref(&path), 8).unwrap();
-            let dsts: Vec<_> = (0..5000).map(|_| Dst::new(72)).collect();
-            for (i, dst) in dsts.iter().enumerate() {
-                submit(&q, dst.request(0, i * 777, i as u64));
-            }
-            let mut out = Vec::new();
-            while out.len() < polled {
-                assert!(q.poll(&mut out, polled, LONG) > 0, "{name}");
-            }
-            if !cancels {
-                drop(q);
-                assert_quiet(&dsts, name);
+        for helpers_only in [false, true] {
+            if helpers_only && !has_helpers(name) {
                 continue;
             }
-            q.cancel();
-            assert_quiet(&dsts, name);
-            q.poll(&mut out, usize::MAX, Duration::ZERO);
-            let mut tags: Vec<_> = out.iter().map(|c| c.tag).collect();
-            tags.sort_unstable();
-            assert!(tags.iter().copied().eq(0..5000), "{name}: not once each");
-            for c in out.iter().filter(|c| c.result.is_ok()) {
-                let i = c.tag as usize;
-                dsts[i].check(&data[i * 777..][..72], name);
+            for (polled, cancels) in [(1, true), (1000, true), (1, false), (1000, false)] {
+                let q = start(std::slice::from_ref(&path), 8).unwrap();
+                let reads = short_reads(5000, &data);
+                submit_held(&q, requests(&reads));
+                release(&q, helpers_only);
+                let mut out = Vec::new();
+                while out.len() < polled {
+                    assert!(q.poll(&mut out, polled, LONG) > 0, "{name}");
+                }
+                if helpers_only {
+                    assert!(helped(&q) >= polled, "no help");
+                }
+                let dsts = || reads.iter().map(|(dst, _)| dst);
+                if !cancels {
+                    drop(q);
+                    assert_quiet(dsts(), name);
+                    continue;
+                }
+                q.cancel();
+                assert_quiet(dsts(), name);
+                q.poll(&mut out, usize::MAX, Duration::ZERO);
+                let mut tags: Vec<_> = out.iter().map(|c| c.tag).collect();
+                tags.sort_unstable();
+                assert!(tags.iter().copied().eq(0..5000), "{name}: not once each");
+                for c in out.iter().filter(|c| c.result.is_ok()) {
+                    let (dst, offset) = &reads[c.tag as usize];
+                    dst.check(&data[*offset..offset + 72], name);
+                }
+                // The queue goes on.
+                let more = short_reads(1000, &data);
+                submit_held(&q, requests(&more));
+                release(&q, helpers_only);
+                assert!(collect(&q, 1000).values().all(|r| r.is_ok()), "{name}");
+                for (dst, offset) in &more {
+                    dst.check(&data[*offset..offset + 72], name);
+                }
             }
-            // The queue goes on.
-            read_many(&q, &data, 1000, 72, name);
         }
     }
+}
+
+/// Each thread has its own handles, and its own way back to buffered reads.
+#[cfg(windows)]
+#[test]
+fn a_helper_reads_buffered_what_it_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = file(dir.path(), "f.bin", 4 << 20);
+    let q = ReadQueue::new(&[path], 8).unwrap();
+    q.shared.lock().refuse_direct = 5;
+    let reads = short_reads(1000, &data);
+    submit_held(&q, requests(&reads));
+    release(&q, true);
+    let got = collect(&q, reads.len());
+    for (i, (dst, offset)) in reads.iter().enumerate() {
+        let r = &got[&(i as u64)];
+        assert!(r.is_ok(), "read {i}: {r:?}");
+        dst.check(&data[*offset..offset + 72], "refused");
+    }
+    assert_eq!(helped(&q), reads.len());
+    assert!(q.shared.lock().refuse_direct < 5, "not injected");
 }
 
 #[test]
@@ -499,8 +619,9 @@ fn threads_share_a_queue() {
 }
 
 /// Copies of the buffers now and a little later: whether anything still writes to them.
-fn assert_quiet(dsts: &[Dst], what: &str) {
-    let before: Vec<_> = dsts.iter().map(Dst::all).collect();
+fn assert_quiet<'a>(dsts: impl IntoIterator<Item = &'a Dst>, what: &str) {
+    let dsts: Vec<_> = dsts.into_iter().collect();
+    let before: Vec<_> = dsts.iter().map(|d| d.all()).collect();
     std::thread::sleep(Duration::from_millis(30));
     for (dst, before) in dsts.iter().zip(before) {
         assert!(dst.all() == before, "{what}: written to afterwards");
