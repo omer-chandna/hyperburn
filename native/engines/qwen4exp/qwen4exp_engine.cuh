@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -43,6 +44,7 @@ constexpr int kCpuUses = 4096;       // outputs one half of h_out holds
 constexpr int kCpuEarly = kCpuUses / 2;  // of these, what cpu_early may fill: the rest is split_missing's
 constexpr int kCpuJobs = 64;         // jobs of one batch: few experts, so that their weights stay in the L3 cache
 constexpr double kCpuBatchMs = 1.0;  // work for less than kCpuJobs jobs that is a batch as well (cpu_early)
+constexpr int kRoutersAhead = 2;     // copy_early plans up to the end of the router after the next, at most
 constexpr double kFirstMsPerCol = 0.02;  // GPU time of a column in one layer, until it is measured
 constexpr float kWorthShare = 8.f;   // uses of an expert that all columns of a prompt chose, besides its count
 
@@ -122,7 +124,9 @@ struct Wide {
     std::vector<float> worth;            // [n_layers * kNExp], in the unit of ExpertManager::freq
     double ms_per_byte = 0;  // of a copy to VRAM, measured when the engine is created
     // Measured, as moving averages.
-    double ms_per_col = kFirstMsPerCol;  // of a layer's trunk and experts on the GPU
+    // By Layer::linear, per column: from the router of a block to that of the next. In between the GPU computes that
+    // block's experts of the layer before, and its trunk.
+    std::array<double, 2> ms_per_col = {kFirstMsPerCol, kFirstMsPerCol};
     double cpu_guess = 0;    // cpu_ms_for of the jobs queued
     double cpu_scale = 1;    // time of the CPU's part over cpu_ms_for's guess
     double link_free = 0;    // when the copies queued so far will have ended, by now_ms
@@ -131,7 +135,7 @@ struct Wide {
     void forget() {
         std::fill(on_loan.begin(), on_loan.end(), uint8_t{0});
         std::fill(worth.begin(), worth.end(), 0.f);
-        ms_per_col = kFirstMsPerCol;
+        ms_per_col.fill(kFirstMsPerCol);
         cpu_guess = 0;
         cpu_scale = 1;
         link_free = 0;

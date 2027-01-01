@@ -1947,10 +1947,8 @@ ak_status take_routes(Q4Engine& e, WidePass& wp, int b) {
     TRY(ck(cudaEventSynchronize(w.ev_routed[b])));
     const double t1 = now_ms();
     const int c0 = wp.blocks[b].c0, T = wp.blocks[b].n;
-    // Between two routers the host has waited for, the GPU has computed one block.
     const bool waited = t1 - t0 > 0.05;
-    if (waited && at.routed_ms > 0) w.ms_per_col += 0.1 * ((t1 - at.routed_ms) / T - w.ms_per_col);
-    at.routed_ms = waited ? t1 : 0;
+    note_router(e, wp, b, waited ? t1 : at.running_ms, t1);
 
     const int* ids = e.h_ids + static_cast<size_t>(c0) * kNUsed;
     const int n = T * kNUsed;
@@ -2012,7 +2010,6 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
     at.rounds = false;
     at.half = -1;
     at.in_half = 0;
-    at.routed_ms = 0;
     at.deferred.clear();
     if (ex.stall_next + 2 * n_blocks > static_cast<int>(ex.ev_stall.size()) && !ex.stall_pairs.empty()) {
         TRY(ck(cudaEventSynchronize(ex.ev_stall[ex.stall_pairs.back().second])));

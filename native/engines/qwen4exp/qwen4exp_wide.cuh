@@ -47,6 +47,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -121,7 +122,9 @@ struct WideLayer {
     bool rounds = false;
     int half = -1;    // -1: none taken yet
     int in_half = 0;  // places taken
-    double routed_ms = 0;  // when the last router was seen to end, 0 = not known
+    double routed_ms = 0;   // when the last router that is known to have run ended, as far as the host can tell
+    bool timed = false;     // the host was waiting when the first one ended, so the time until the next can be measured
+    double running_ms = 0;  // when the router the host is at was last seen not to have run
     std::vector<int> deferred;  // experts chosen for VRAM whose staging/read was not ready in split_missing
 };
 
@@ -421,13 +424,36 @@ std::vector<Missing> missing_by_use(const WideLayer& at, int blocks) {
     return missing;
 }
 
+// Notes that the router of block b has run: after `from`, when it was last seen not to have, and before `to`. When in
+// between is guessed from how long such blocks take, which is learned here.
+void note_router(Q4Engine& e, WidePass& wp, int b, double from, double to) {
+    WideLayer& at = wp.at;
+    double& per_col = e.wide.ms_per_col[e.m.layers[at.layer].linear];
+    if (b == 0) {
+        at.routed_ms = to;
+        at.timed = from == to;
+        return;
+    }
+    const int T = wp.blocks[b].n;
+    from = std::max(from, at.routed_ms);
+    const double ended = std::clamp(at.routed_ms + T * per_col, from, std::max(from, to));
+    // A block that waited for a read says little about the next: it counts as twice as long at most.
+    if (at.timed) per_col += 0.3 * (std::min((ended - at.routed_ms) / T, 2 * per_col) - per_col);
+    at.routed_ms = ended;
+}
+
 // While the router of block `seen` has yet to run: copies the most used of the missing experts, as far as that needs no
-// waiting and the link will have done it when the last router has run. Later there is no time to spare.
+// waiting and the link will have done it when the last router has run. Later there is no time to spare: the first block
+// would wait for the last of these copies, whatever it needs itself. The time counts from the end of the router before,
+// not from now: this is called again and again until the router has run. In a pass of many blocks the copies for the
+// time after the next few routers are left to the calls that will know their choices.
 ak_status copy_early(Q4Engine& e, WidePass& wp, int seen) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
-    double until = now_ms();
-    for (size_t k = static_cast<size_t>(seen); k < wp.blocks.size(); ++k) until += wp.blocks[k].n * w.ms_per_col;
+    const double per_col = w.ms_per_col[e.m.layers[wp.at.layer].linear];
+    const int end = std::min(seen + kRoutersAhead, static_cast<int>(wp.blocks.size()));
+    double until = wp.at.routed_ms;
+    for (int k = seen; k < end; ++k) until += wp.blocks[k].n * per_col;
     const double each = static_cast<double>(layer_expert_bytes(e.m.layers[wp.at.layer])) * w.ms_per_byte;
     bool copied = false;
     for (const auto [x, left] : missing_by_use(wp.at, seen)) {
@@ -750,16 +776,19 @@ ak_status cpu_early(Q4Engine& e, WidePass& wp, int seen, bool* any) {
     return AK_OK;
 }
 
-// What the link and the CPU can do for the layer until the router of block `seen` has run.
+// What the link and the CPU can do for the layer until the router of block `seen` has run. It goes on looking when the
+// CPU has nothing left: a copy may have to wait for a staging slot, for a read or for a slot that is still in use.
 ak_status work_ahead(Q4Engine& e, WidePass& wp, int seen) {
-    bool any = true;
-    while (any && cudaEventQuery(e.wide.ev_routed[seen]) != cudaSuccess) {
+    for (;;) {
+        const cudaError_t routed = cudaEventQuery(e.wide.ev_routed[seen]);
+        if (routed != cudaErrorNotReady) return ck(routed);
+        wp.at.running_ms = now_ms();
         if (e.reads.under_way()) TRY(take_reads(e, 0));
         TRY(copy_early(e, wp, seen));
-        any = false;
+        bool any = false;
         if (wp.cpu) TRY(cpu_early(e, wp, seen, &any));
+        if (!any) std::this_thread::yield();
     }
-    return AK_OK;
 }
 
 // Computes what the layer, or in rounds block b, still needs of the CPU, and launches the fetch of block b's outputs
