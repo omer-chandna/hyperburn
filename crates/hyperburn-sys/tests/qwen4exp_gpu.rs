@@ -5836,6 +5836,11 @@ fn a_conversation_taken_back_equals_one_that_stayed() {
                 .expect("kv_load");
             eng.slot_load(3, Saved::AMID, &s.amid).expect("slot_load");
             eng.restore(3).expect("restore");
+            // All of the conversation is still held, and can be saved, until something is written there.
+            assert!(
+                part_of(&mut eng, 0, Saved::END) == s.whole,
+                "{at}: from amid"
+            );
             assert!(
                 logits_from(&mut eng, &next, Saved::AMID) == fresh,
                 "{at}: amid"
