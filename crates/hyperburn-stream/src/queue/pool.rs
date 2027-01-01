@@ -16,7 +16,7 @@ struct Pool {
 }
 
 impl Backend for Pool {
-    fn wake(&self, all: bool) -> io::Result<()> {
+    fn wake(&self, all: bool, _waiting: usize) -> io::Result<()> {
         if all {
             self.work.notify_all();
         } else {

@@ -2,6 +2,12 @@
 //! port. It alone touches the [`OVERLAPPED`]s and bounce buffers, so a request needs no lock while it
 //! runs. It also does the starting, because Windows may finish a read inside `ReadFile` (compressed
 //! files, some buffered reads), and `submit` must not wait for that.
+//!
+//! Starting a read and taking its end costs the thread about 6 us, however short the read is: far more
+//! than a drive needs for a short one when it has many. So [`HELPERS`] more threads, each with a port
+//! and slots of its own, take short requests while many wait, and sleep otherwise. They take the
+//! next request in line or none, so the order stays. Long requests are the first thread's alone: there
+//! are never more than `depth` of them in flight.
 
 use super::{
     AbortOnPanic, Backend, Completion, PIECE, Request, Shared, Started, cancelled, past_the_end,
@@ -30,6 +36,14 @@ use windows_sys::Win32::System::IO::{
 
 /// Ends taken from the port at once.
 const BATCH: usize = 32;
+
+/// Threads besides the first. 59,000 short reads took 351 ms without them, 123 ms with 3, and 85 ms,
+/// all the drive can do, with 7. But they take time from the CPU's experts.
+const HELPERS: usize = 3;
+
+/// The helpers are woken when more requests than this wait. The first thread alone reads so many short
+/// ones in under 2 ms. A decoding step never asks for more n-gram rows, so it keeps its cores.
+pub(super) const BACKLOG: usize = 256;
 
 /// A wait without a limit.
 const INFINITE: u32 = u32::MAX;
@@ -65,67 +79,95 @@ impl Port {
         }
         Ok(())
     }
-}
 
-struct Reader {
-    port: Arc<Port>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Backend for Reader {
-    fn wake(&self, _all: bool) -> io::Result<()> {
-        if self.port.signalled.load(Ordering::Relaxed) {
+    /// Wakes the thread that waits at the port. Only with the shared state locked.
+    fn wake(&self) -> io::Result<()> {
+        if self.signalled.load(Ordering::Relaxed) {
             return Ok(());
         }
         // SAFETY: the port is open. A packet without an OVERLAPPED is the wake-up.
-        let ok = unsafe {
-            PostQueuedCompletionStatus(self.port.handle.as_raw_handle(), 0, 0, ptr::null())
-        };
+        let ok =
+            unsafe { PostQueuedCompletionStatus(self.handle.as_raw_handle(), 0, 0, ptr::null()) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        self.port.signalled.store(true, Ordering::Relaxed);
+        self.signalled.store(true, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+struct Readers {
+    /// One for each thread. The first is that of the thread that takes every request.
+    ports: Vec<Arc<Port>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Backend for Readers {
+    fn wake(&self, all: bool, waiting: usize) -> io::Result<()> {
+        let n = if all || waiting > BACKLOG {
+            self.ports.len()
+        } else {
+            1
+        };
+        self.ports[..n].iter().try_for_each(|p| p.wake())
     }
 
     fn join(&mut self) {
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
 }
 
 pub(super) fn start(paths: &[PathBuf], depth: usize, shared: &Arc<Shared>) -> io::Result<Started> {
-    let port = Arc::new(Port::new()?);
-    let mut files = Vec::with_capacity(paths.len());
-    let mut lens = Vec::with_capacity(paths.len());
-    for path in paths {
-        let (file, len) = Source::open(path, &port)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        files.push(file);
-        lens.push(len);
+    let mut lens = Vec::new();
+    let mut opened = Vec::new();
+    for _ in 0..=HELPERS {
+        let port = Arc::new(Port::new()?);
+        // For each thread handles of its own: the reads of a handle end at one port.
+        let files: Vec<Source>;
+        (files, lens) = paths
+            .iter()
+            .map(|path| {
+                Source::open(path, &port)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+            })
+            .collect::<io::Result<_>>()?;
+        opened.push((port, files));
     }
-    let (their_port, their_shared) = (port.clone(), shared.clone());
-    let thread = std::thread::Builder::new()
-        .name("hyperburn-read".into())
-        .spawn(move || {
-            let _guard = AbortOnPanic;
-            Loop {
-                port: their_port,
-                shared: their_shared,
-                files,
-                slots: Vec::with_capacity(depth),
-                free: Vec::with_capacity(depth),
-                depth,
-                ended: Vec::new(),
-            }
-            .run();
-        })?;
-    let reader = Reader {
-        port,
-        thread: Some(thread),
+    let mut readers = Readers {
+        ports: Vec::new(),
+        threads: Vec::new(),
     };
-    Ok((Box::new(reader), lens))
+    for (port, files) in opened {
+        let helps = !readers.ports.is_empty();
+        let (their_port, their_shared) = (port.clone(), shared.clone());
+        let thread = std::thread::Builder::new()
+            .name("hyperburn-read".into())
+            .spawn(move || {
+                let _guard = AbortOnPanic;
+                Loop {
+                    port: their_port,
+                    shared: their_shared,
+                    files,
+                    helps,
+                    slots: Vec::with_capacity(depth),
+                    free: Vec::with_capacity(depth),
+                    depth,
+                    ended: Vec::new(),
+                }
+                .run();
+            });
+        match thread {
+            Ok(t) => {
+                readers.ports.push(port);
+                readers.threads.push(t);
+            }
+            Err(_) if helps => break, // the first thread does without help
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((Box::new(readers), lens))
 }
 
 /// A file, opened for direct reads if the file system allows them.
@@ -250,11 +292,13 @@ fn piece(r: &Request, done: usize) -> Piece {
     }
 }
 
-/// The thread's state.
+/// A thread's state.
 struct Loop {
     port: Arc<Port>,
     shared: Arc<Shared>,
     files: Vec<Source>,
+    /// Takes short requests only.
+    helps: bool,
     /// Up to `depth`, made as they are needed. Those not in `free` have a read under way whenever the
     /// thread waits.
     slots: Vec<Slot>,
@@ -269,6 +313,9 @@ impl Loop {
     fn run(mut self) {
         let mut taken = Vec::with_capacity(self.depth);
         let mut entries = [OVERLAPPED_ENTRY::default(); BATCH];
+        if self.helps {
+            self.wait(&mut entries); // for the first wake-up: it helps only when it is asked to
+        }
         loop {
             if !self.ended.is_empty() {
                 self.shared.finish(self.ended.drain(..));
@@ -278,7 +325,14 @@ impl Loop {
                 // Whoever changes the state after this look at it wakes us again.
                 self.port.signalled.store(false, Ordering::Relaxed);
                 let room = self.depth - (self.slots.len() - self.free.len());
-                taken.extend(std::iter::from_fn(|| st.take()).take(room));
+                let next = || {
+                    if self.helps {
+                        st.take_short()
+                    } else {
+                        st.take()
+                    }
+                };
+                taken.extend(std::iter::from_fn(next).take(room));
                 (st.cancelling > 0, st.closing)
             };
             if cancelling {

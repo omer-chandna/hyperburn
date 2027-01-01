@@ -44,7 +44,7 @@ pub trait HostIo: Send + Sync {
 }
 
 /// Reads [`ShardIo`]'s queue keeps in flight. An NVMe drive answers random 4 KiB reads hardly faster
-/// with more.
+/// with more. (The queue adds some by itself while hundreds of short reads wait.)
 const QUEUE_DEPTH: usize = 32;
 
 /// Largest piece read through one bounce buffer; longer reads go piece by piece.

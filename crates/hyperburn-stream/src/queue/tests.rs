@@ -306,6 +306,113 @@ fn no_more_than_depth_run_and_the_rest_need_no_poll() {
     }
 }
 
+/// Submits `n` reads of `len` bytes, polls their ends and checks the bytes. Returns how many of them
+/// were taken by the threads that help with short ones.
+fn read_many(q: &ReadQueue, data: &[u8], n: usize, len: usize, what: &str) -> usize {
+    let before = q.shared.lock().helped;
+    let mut rng = Rng(n as u64);
+    let reads: Vec<_> = (0..n)
+        .map(|_| (Dst::new(len), rng.below(data.len() - len)))
+        .collect();
+    for (i, (dst, offset)) in reads.iter().enumerate() {
+        submit(q, dst.request(0, *offset, i as u64));
+    }
+    let got = collect(q, n);
+    for (i, (dst, offset)) in reads.iter().enumerate() {
+        assert!(got[&(i as u64)].is_ok(), "{what}: read {i}");
+        dst.check(&data[*offset..offset + len], what);
+    }
+    q.shared.lock().helped - before
+}
+
+/// Only a long line of short requests is shared. A few are not worth waking threads for, and long ones
+/// stay with the first thread, which keeps their order and their number in flight.
+#[cfg(windows)]
+#[test]
+fn several_threads_read_many_short_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = file(dir.path(), "f.bin", 4 << 20);
+    let q = ReadQueue::new(&[path], 8).unwrap();
+    assert_eq!(read_many(&q, &data, overlapped::BACKLOG, 72, "few"), 0);
+    assert_eq!(read_many(&q, &data, 1000, SHORT + 1, "long"), 0);
+    let t0 = Instant::now();
+    while read_many(&q, &data, 5000, 72, "many") == 0 {
+        assert!(t0.elapsed() < LONG, "one thread reads them all");
+    }
+}
+
+/// The same whichever thread reads it: the file has become shorter since the queue opened it.
+#[test]
+fn a_short_read_that_fails_among_many_fails_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, start) in STARTS {
+        let (path, data) = file(dir.path(), "f.bin", 4 << 20);
+        let q = start(std::slice::from_ref(&path), 8).unwrap();
+        let cut = 2 << 20;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(cut as u64)
+            .unwrap();
+        let reads: Vec<_> = (0..5000).map(|i| (Dst::new(72), i * 777)).collect();
+        for (i, (dst, offset)) in reads.iter().enumerate() {
+            submit(&q, dst.request(0, *offset, i as u64));
+        }
+        let got = collect(&q, reads.len());
+        for (i, (dst, offset)) in reads.iter().enumerate() {
+            match &got[&(i as u64)] {
+                Ok(()) => {
+                    assert!(offset + 72 <= cut, "{name}: read {i}");
+                    dst.check(&data[*offset..offset + 72], name);
+                }
+                Err(e) => {
+                    assert!(offset + 72 > cut, "{name}: read {i}: {e}");
+                    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{name}: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Thousands of short requests, which several threads read: each ends once, and nothing is written to
+/// its buffer afterwards.
+#[test]
+fn many_short_requests_end_with_cancel_and_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = file(dir.path(), "f.bin", 4 << 20);
+    for (name, start) in STARTS {
+        for (polled, cancels) in [(1, true), (1000, true), (1, false), (1000, false)] {
+            let q = start(std::slice::from_ref(&path), 8).unwrap();
+            let dsts: Vec<_> = (0..5000).map(|_| Dst::new(72)).collect();
+            for (i, dst) in dsts.iter().enumerate() {
+                submit(&q, dst.request(0, i * 777, i as u64));
+            }
+            let mut out = Vec::new();
+            while out.len() < polled {
+                assert!(q.poll(&mut out, polled, LONG) > 0, "{name}");
+            }
+            if !cancels {
+                drop(q);
+                assert_quiet(&dsts, name);
+                continue;
+            }
+            q.cancel();
+            assert_quiet(&dsts, name);
+            q.poll(&mut out, usize::MAX, Duration::ZERO);
+            let mut tags: Vec<_> = out.iter().map(|c| c.tag).collect();
+            tags.sort_unstable();
+            assert!(tags.iter().copied().eq(0..5000), "{name}: not once each");
+            for c in out.iter().filter(|c| c.result.is_ok()) {
+                let i = c.tag as usize;
+                dsts[i].check(&data[i * 777..][..72], name);
+            }
+            // The queue goes on.
+            read_many(&q, &data, 1000, 72, name);
+        }
+    }
+}
+
 #[test]
 fn poll_waits_only_for_what_can_come() {
     let dir = tempfile::tempdir().unwrap();
