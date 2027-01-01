@@ -15,7 +15,9 @@
 //     are needed allows;
 //   - on the CPU otherwise: few uses, 8 KB of output for each to copy instead of the 2 MB of the expert.
 // From the first router of a layer to its last, the link takes the most used of the missing experts and the CPU the
-// least used ones; what is left then is split so that both finish together.
+// least used ones; what is left then is split so that both finish together. Until then the CPU fills half of its output
+// buffer at most, or there would be no place left for its part of that split. The outputs are work of the link too, and
+// the split counts those of the first block, which go along with the copies it waits for.
 // Where, changes no bit: the kernels are equal, and the outputs of a column's 8 experts are added in its router's
 // order.
 //

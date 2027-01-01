@@ -102,8 +102,12 @@ results (about 35 KB per column) are kept for all columns.
   later blocks, the host already knows what the first ones chose.
 - **Split** (`pf_split` 1). An expert in VRAM is computed there. Of the missing ones the link takes the most used and
   the CPU the least used, both from the first router of a layer on. What is left after the last router is divided so
-  that both finish together, from the time of a copy (measured at create) and of the CPU (an average while running). An
-  output of the CPU is 8 KB. `pf_split` 0 copies all, 2 computes all missing ones on the CPU, for tests.
+  that both finish together, from the time of a copy (measured at create) and of the CPU (an average while running).
+  `pf_split` 0 copies all, 2 computes all missing ones on the CPU, for tests.
+- **The CPU's outputs.** An output is 8 KB, and a buffer holds 4,096 of them for a layer. Before the last router the CPU
+  fills half of it at most: with no place left, the link would have to take all that is still missing while the CPU has
+  nothing to do (6,144 tokens took 16 % longer). The link carries the outputs too, so the split counts those of the
+  first block, which go along with the copies that block waits for.
 - **Slots.** There is no ring of its own. Copies go through the 256 slots of the VRAM cache that are worth least,
   reckoned again after each layer. An expert's worth is its count as if the prompt had been decoded token by token, plus
   its share of the whole prompt. When the same text was read once more, the tokens decoded next found more experts in
