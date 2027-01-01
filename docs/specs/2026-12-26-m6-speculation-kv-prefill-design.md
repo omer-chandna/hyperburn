@@ -128,6 +128,12 @@ results (about 35 KB per column) are kept for all columns.
 Tried and slower: copies for the next layer before its router has run, four or more blocks for a short prompt, and
 hybrid passes of 16 columns for prompts of 48 columns or more (up to 32 there is no difference).
 
+Tried without gain (2027-01): reading experts from the SSD a layer before their router has run. The read queue already
+fetches them while the GPU is busy with other blocks, so from 750 tokens on the GPU hardly waits for the SSD. With 26 %
+of the experts there, prompts of 750 tokens and more took as long as before, even when the engine was told which
+experts the next layer would use. Short prompts do wait: 150 and 300 tokens took 2 % less time, and with 42 % on the
+SSD 9 and 4 % less.
+
 ### 4.4 Saved state
 
 - **Commit.** Passes of a round leave the recurrent state as it was and save their inputs: GDN convolution inputs, normalized
