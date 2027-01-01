@@ -424,18 +424,19 @@ std::vector<Missing> missing_by_use(const WideLayer& at, int blocks) {
     return missing;
 }
 
-// Notes that the router of block b has run: after `from`, when it was last seen not to have, and before `to`. When in
-// between is guessed from how long such blocks take, which is learned here.
-void note_router(Q4Engine& e, WidePass& wp, int b, double from, double to) {
+// Notes that the router of block b has run. waited: the host was waiting for that, and it ended at `to`. Else it ended
+// between when it was last seen not to have and `to`; when in between is guessed from how long such blocks take, which
+// is learned here.
+void note_router(Q4Engine& e, WidePass& wp, int b, bool waited, double to) {
     WideLayer& at = wp.at;
     double& per_col = e.wide.ms_per_col[e.m.layers[at.layer].linear];
     if (b == 0) {
         at.routed_ms = to;
-        at.timed = from == to;
+        at.timed = waited;
         return;
     }
     const int T = wp.blocks[b].n;
-    from = std::max(from, at.routed_ms);
+    const double from = std::max(waited ? to : at.running_ms, at.routed_ms);
     const double ended = std::clamp(at.routed_ms + T * per_col, from, std::max(from, to));
     // A block that waited for a read says little about the next: it counts as twice as long at most.
     if (at.timed) per_col += 0.3 * (std::min((ended - at.routed_ms) / T, 2 * per_col) - per_col);

@@ -1946,7 +1946,7 @@ ak_status take_routes(Q4Engine& e, WidePass& wp, int b) {
     const double t1 = now_ms();
     const int c0 = wp.blocks[b].c0, T = wp.blocks[b].n;
     const bool waited = t1 - t0 > 0.05;
-    note_router(e, wp, b, waited ? t1 : at.running_ms, t1);
+    note_router(e, wp, b, waited, t1);
 
     const int* ids = e.h_ids + static_cast<size_t>(c0) * kNUsed;
     const int n = T * kNUsed;
