@@ -28,9 +28,9 @@
 // kernel still to run holds up the experts' copies behind it. So what else every layer exchanges with the host goes by
 // kernels that access pinned memory (move_words). The CPU's outputs need not wait: the last router of a layer runs
 // after the last E of the layer before, whose outputs have left the buffer in VRAM by then, and before that the host
-// looks (send_outputs). Three copies do wait: the embedding rows of a block, in layer 0, its n-gram rows, in the layer
-// that takes them, and an expert's whose slot a wave still reads. Before a layer's last router has run, no such slot is
-// taken (copy_early).
+// looks (send_outputs). Four copies do wait: the embedding rows of a block, in layer 0, its n-gram rows, in the layer
+// that takes them, an expert's whose slot a wave still reads, and the CPU's outputs between the rounds of a layer that
+// has more of them than fit. Before a layer's last router has run, no such slot is taken (copy_early).
 //
 // Slots. Copies go to the slots of the VRAM cache that are empty or on loan. On loan are the kLoan slots worth least to
 // the decoding that follows. That is reckoned again after each layer, whose uses by the prompt are then known: an
