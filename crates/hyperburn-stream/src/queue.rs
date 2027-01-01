@@ -220,7 +220,8 @@ impl Drop for AbortOnPanic {
 
 impl ReadQueue {
     /// Opens `files` and starts the threads that read them. `depth` (at least 1) is the number of
-    /// reads in flight at most; each may take a buffer of about 1 MiB.
+    /// reads in flight at most, apart from the short ones that Windows adds while hundreds wait. Each
+    /// may take a buffer of about 1 MiB, a short one of 8 KiB.
     pub fn new(files: &[PathBuf], depth: usize) -> io::Result<Self> {
         #[cfg(windows)]
         return Self::start(files, depth, overlapped::start);
@@ -253,7 +254,8 @@ impl ReadQueue {
         })
     }
 
-    /// Accepts a request; it is read as soon as fewer than `depth` others are. Does no I/O itself.
+    /// Accepts a request; it is read as soon as fewer than `depth` others are, a short one behind
+    /// hundreds maybe before. Does no I/O itself.
     /// An error means that the request was not accepted (no such file, or the system is out of
     /// resources) and no completion will come. A range past the end of the file is accepted and
     /// completes with an error.

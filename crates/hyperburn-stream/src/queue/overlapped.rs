@@ -42,8 +42,9 @@ const BATCH: usize = 32;
 /// all the drive can do, with 7. But they take time from the CPU's experts.
 const HELPERS: usize = 3;
 
-/// The helpers are woken when more requests than this wait and the next one is theirs. The first thread alone reads so many short
-/// ones in under 2 ms. A decoding step never asks for more n-gram rows, so it keeps its cores.
+/// The helpers are woken when more requests than this wait and the next one is short. The first thread
+/// alone reads so many short ones in under 2 ms. A decoding step never asks for more n-gram rows, so it
+/// keeps its cores.
 pub(super) const BACKLOG: usize = 256;
 
 /// A wait without a limit.
