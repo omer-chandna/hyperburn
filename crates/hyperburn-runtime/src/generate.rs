@@ -94,8 +94,8 @@ pub struct GenOutput {
     pub decode_ms: f64,
     pub stats: SpecStats,
     /// How many tokens of prompt + output a snapshot into [`Reuse::end`] holds if it is taken now: all of them after
-    /// [`Finish::Stop`] (the stop token is not among them), one less otherwise, as the engine has not read the last one.
-    /// `None` if there is none to take: it was not asked for, or nothing was generated.
+    /// [`Finish::Stop`] (the stop token is not among them), one less otherwise, as the engine has not read the last
+    /// one. `None` if there is none to take: it was not asked for, or nothing was generated.
     pub kept: Option<usize>,
 }
 
