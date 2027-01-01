@@ -2969,6 +2969,12 @@ hyperburn_status check_committed(const Q4Engine& e, const char* fn) {
     return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: the previous round has not been committed (call commit)", fn);
 }
 
+// How many of seq_tokens can be gone back to or handed out. Not the columns of a round that waits for its commit: only
+// that fills the draft layer's caches for them.
+size_t held_tokens(const Q4Engine& e) {
+    return e.round > 0 ? std::min(e.seq_tokens.size(), static_cast<size_t>(e.p)) : e.seq_tokens.size();
+}
+
 hyperburn_status check_slot(const Q4Engine& e, int32_t slot, const char* fn) {
     if (slot >= 0 && slot < e.slots.count()) return HYPERBURN_OK;
     return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: slot %d outside 0..%d", fn, slot, e.slots.count() - 1);
@@ -3234,7 +3240,11 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
         // attribute its GPU time to first_ms (the fill cost) rather than verify_ms.
         float fill = 0.f;
         if (e.fill_recorded) {
-            TRY(ck(cudaEventElapsedTime(&fill, e.ev_fill[0], e.ev_fill[1])));
+            const ak_status st = ck(cudaEventElapsedTime(&fill, e.ev_fill[0], e.ev_fill[1]));
+            if (st != AK_OK) {
+                e.seq_tokens.resize(static_cast<size_t>(e.p));  // there is no round to commit
+                return st;
+            }
             e.fill_recorded = false;
         }
 
@@ -3310,7 +3320,8 @@ hyperburn_status q_restore(hyperburn_engine* eng, int32_t slot) {
         Q4Engine& e = *E(eng);
         const std::vector<int32_t>& prefix = e.slots.prefix[slot];
         if (prefix.empty()) return hyperburn_fail(HYPERBURN_ERR_INVALID, "restore: slot %d is empty", slot);
-        if (e.seq_tokens.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), e.seq_tokens.begin())) {
+        const size_t held = held_tokens(e);
+        if (held < prefix.size() || !std::equal(prefix.begin(), prefix.end(), e.seq_tokens.begin())) {
             return hyperburn_fail(HYPERBURN_ERR_INVALID,
                                 "restore: the KV cache no longer holds the %zu tokens of slot %d (prefill them again)",
                                 prefix.size(), slot);
@@ -3318,6 +3329,7 @@ hyperburn_status q_restore(hyperburn_engine* eng, int32_t slot) {
         TRY(use_device(e));
         e.ready = false;
         Call call(e);
+        e.seq_tokens.resize(held);  // only now: a round stays as it was if the slot is refused
         TRY(load_states(e, slot, static_cast<int>(prefix.size())));
         TRY(ck(cudaStreamSynchronize(e.stream)));
         call.ok = true;

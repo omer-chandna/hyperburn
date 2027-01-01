@@ -279,8 +279,9 @@ typedef struct hyperburn_engine_desc {
      * engine may need a target pass to rebuild its draft state.
      * A slot need not hold the attention KV cache, so restore fails with HYPERBURN_ERR_INVALID once
      * the KV cache no longer holds the slot's prefix: a later pass (prefill, forward or round) that
-     * began before the prefix's end wrote other tokens there or stopped short of it. Passes that
-     * begin at or after the prefix's end leave the slot restorable. */
+     * began before the prefix's end wrote other tokens there or stopped short of it. An engine may
+     * count only the committed columns of a round. Passes that begin at or after the prefix's end
+     * leave the slot restorable. */
     hyperburn_status (*restore)(hyperburn_engine *, int32_t slot);
     hyperburn_status (*drop_slot)(hyperburn_engine *, int32_t slot);
     /* Fills ms_by_kind / count_by_kind for the first n_kinds kinds (unused kinds read 0). */

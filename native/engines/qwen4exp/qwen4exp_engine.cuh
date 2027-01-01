@@ -387,8 +387,8 @@ struct Q4Engine {
     int prof_n[kProfileKinds] = {};      // rounds, drafts after a round's first, rounds
     Due due;
     // The tokens whose keys and values the attention caches hold: those of the committed positions, which PLE's n-gram
-    // hashing reads too, and of such a round. After a restore, also the later ones, until a pass or a draft writes
-    // there. Never more than ExpertManager::kv_limit.
+    // hashing reads too, and of such a round (but see held_tokens). After a restore, also the later committed ones,
+    // until a pass or a draft writes there. Never more than ExpertManager::kv_limit.
     std::vector<int32_t> seq_tokens;
     bool ready = false;
     Slots slots;

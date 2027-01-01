@@ -6010,6 +6010,28 @@ fn state_that_does_not_fit_is_refused() {
     invalid(eng.slot_load(2, N, &state));
     eng.commit(1).expect("commit");
     invalid(eng.kv_save(0, N + 3, &mut vec![0; eng.kv_bytes(0, N + 3).unwrap()])); // rejected
+    eng.snapshot(2).expect("snapshot");
+
+    // The drafts of a round that was never committed are not held once it is taken back. What was committed is.
+    let past = eng.kv_bytes(0, N + 3).expect("kv_bytes");
+    let held = part_of(&mut eng, 0, N + 2);
+    round(&mut eng, text[7], &text[..5]).expect("round");
+    eng.restore(0).expect("restore");
+    invalid(eng.kv_save(0, N + 3, &mut vec![0; past]));
+    assert!(part_of(&mut eng, 0, N + 2) == held);
+    eng.restore(2).expect("restore");
+    // Nor do they give a longer snapshot its prefix back. The round can still be committed after that.
+    eng.restore(0).expect("restore");
+    eng.forward(&text[N..N + 1], N).expect("forward");
+    round(&mut eng, g, &text[..3]).expect("round");
+    invalid(eng.restore(2));
+    eng.commit(1).expect("commit");
+    let seq = [&text[..N + 1], &[g], &text[TAIL_FROM..TAIL_FROM + 40]].concat();
+    let got = logits_from(&mut eng, &seq, N + 2);
+    assert!(got == logits_from(&mut eng, &seq, 0));
+
+    eng.prefill(tokens, 0, &snap, false).expect("prefill");
+    eng.snapshot(0).expect("snapshot");
     eng.restore(1).expect("restore");
     eng.restore(0).expect("restore");
     let next = branch(&text, N, TAIL_FROM, 40);
