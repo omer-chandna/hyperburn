@@ -34,6 +34,7 @@ const WARMUP_NEW: usize = 8;
 const AGENT_FIRST_TOKENS: usize = 6144;
 const AGENT_FOLLOWUP_150: usize = 150;
 const AGENT_FOLLOWUP_750: usize = 750;
+const AGENT_TOKENS: usize = AGENT_FIRST_TOKENS + AGENT_FOLLOWUP_150 + AGENT_FOLLOWUP_750;
 const AGENT_N_GEN: usize = 128;
 const LONG_N_GEN: usize = 128;
 /// The `edit` suite: the coding prompts whose reply repeats much of the prompt, and how long it may get.
@@ -362,21 +363,54 @@ fn cut_prompt(full: &[i32], suffix: usize, target: usize) -> Result<Vec<i32>> {
     Ok([&full[..target - suffix], &full[full.len() - suffix..]].concat())
 }
 
+/// The `--text` file as the one message of a prompt, and the prompt of an empty message.
+struct TextTokens {
+    full: Vec<i32>,
+    empty: Vec<i32>,
+}
+
+impl TextTokens {
+    fn encode(gguf: &Path, text: &str) -> Result<Self> {
+        let [full, empty] = [text, ""].map(|t| [json!({"role": "user", "content": t})]);
+        let messages = [("text", full.as_slice()), ("empty", empty.as_slice())];
+        let encoded = commands::encode(gguf, messages.into_iter(), &json!({}))?;
+        let [full, empty] = <[_; 2]>::try_from(encoded)
+            .map_err(|e| anyhow::anyhow!("two prompts gave {} encodings", e.len()))?;
+        Ok(Self { full, empty })
+    }
+
+    fn cut(&self, target: usize) -> Result<Vec<i32>> {
+        let suffix = template_end(&self.empty, &self.full, target);
+        cut_prompt(&self.full, suffix, target)
+    }
+}
+
+/// The length of the `long` suite's prompt in a context of `max_seq` tokens.
+fn long_target(max_seq: usize) -> usize {
+    if max_seq >= 262_144 {
+        260_000
+    } else if max_seq >= 32_768 {
+        32_000
+    } else {
+        max_seq.saturating_sub(LONG_N_GEN + 64).max(64)
+    }
+}
+
+/// The prompt tokens that `suite`, one of those `--text` works with, takes in a context of `max_seq` tokens.
+fn tokens_needed(suite: &str, max_seq: usize) -> usize {
+    match suite {
+        "agent" => AGENT_TOKENS,
+        "session" => session::SESSION_TOKENS,
+        _ => long_target(max_seq),
+    }
+}
+
 /// The prompt tokens a suite is cut from: `target` of the text given, or of the built-in one.
-fn encode_prompt_tokens(gguf: &Path, text: Option<&str>, target: usize) -> Result<Vec<i32>> {
-    let Some(text) = text else {
-        return encode_haystack_tokens(gguf, target);
-    };
-    let [empty, full] = ["", text].map(|t| [json!({"role": "user", "content": t})]);
-    let encoded = commands::encode(
-        gguf,
-        [("empty", empty.as_slice()), ("text", full.as_slice())].into_iter(),
-        &json!({}),
-    )?;
-    let [empty, full] = encoded.as_slice() else {
-        bail!("two prompts gave {} encodings", encoded.len());
-    };
-    cut_prompt(full, template_end(empty, full, target), target)
+fn prompt_tokens(gguf: &Path, text: Option<&TextTokens>, target: usize) -> Result<Vec<i32>> {
+    match text {
+        Some(text) => text.cut(target),
+        None => encode_haystack_tokens(gguf, target),
+    }
 }
 
 /// Encodes deterministic technical prose from `bench/data/kv_quality.json` as a single user
@@ -572,6 +606,16 @@ pub fn run(args: Args) -> Result<()> {
         },
     )
     .map_err(|e| anyhow::anyhow!("cannot load `{}`: {e}", spec.name))?;
+    let text = match text {
+        Some(text) => {
+            let text = TextTokens::encode(&spec.gguf, &text)?;
+            // To say so now if it is too short: loading the model takes its time.
+            let ctx = placed.as_ref().map_or(args.ctx, |p| p.plan.ctx as usize);
+            text.cut(tokens_needed(&args.suite, ctx))?;
+            Some(text)
+        }
+        None => None,
+    };
     // What the machine has free for this model, and how long loading takes.
     let before = hyperburn_hw::detect();
     let free_ram_mib = before.ram.available_bytes >> 20;
@@ -704,16 +748,11 @@ pub fn run(args: Args) -> Result<()> {
         }
         "agent" => {
             let max_seq = engine.info().max_seq;
-            let need_min =
-                AGENT_FIRST_TOKENS + AGENT_FOLLOWUP_150 + AGENT_FOLLOWUP_750 + AGENT_N_GEN;
+            let need_min = AGENT_TOKENS + AGENT_N_GEN;
             if max_seq < need_min {
                 bail!("agent suite needs ctx >= {need_min}, engine loaded with {max_seq}");
             }
-            let toks = encode_prompt_tokens(
-                &spec.gguf,
-                text.as_deref(),
-                AGENT_FIRST_TOKENS + AGENT_FOLLOWUP_150 + AGENT_FOLLOWUP_750,
-            )?;
+            let toks = prompt_tokens(&spec.gguf, text.as_ref(), AGENT_TOKENS)?;
             let first = &toks[..AGENT_FIRST_TOKENS];
             let d150 = &toks[AGENT_FIRST_TOKENS..AGENT_FIRST_TOKENS + AGENT_FOLLOWUP_150];
             let d750 = &toks[AGENT_FIRST_TOKENS + AGENT_FOLLOWUP_150..];
@@ -754,7 +793,7 @@ pub fn run(args: Args) -> Result<()> {
         }
         "session" => {
             let max_seq = engine.info().max_seq;
-            let toks = encode_prompt_tokens(&spec.gguf, text.as_deref(), session::SESSION_TOKENS)?;
+            let toks = prompt_tokens(&spec.gguf, text.as_ref(), session::SESSION_TOKENS)?;
             let (first, deltas) = session_prompts(&toks)?;
             // The longest prompt is the one conversation's fourth, and its reply follows it.
             let need_min = first.len()
@@ -795,20 +834,14 @@ pub fn run(args: Args) -> Result<()> {
         }
         "long" => {
             let max_seq = engine.info().max_seq;
-            let target = if max_seq >= 262_144 {
-                260_000
-            } else if max_seq >= 32_768 {
-                32_000
-            } else {
-                max_seq.saturating_sub(LONG_N_GEN + 64).max(64)
-            };
+            let target = long_target(max_seq);
             if target + LONG_N_GEN > max_seq {
                 bail!(
                     "long suite needs ctx >= {}, engine loaded with {max_seq}",
                     target + LONG_N_GEN
                 );
             }
-            let prompt = encode_prompt_tokens(&spec.gguf, text.as_deref(), target)?;
+            let prompt = prompt_tokens(&spec.gguf, text.as_ref(), target)?;
             let rep = run_long_suite(&mut engine, &prompt, LONG_N_GEN, args.reps)?;
             let doc = json!({
                 "model": spec.name,

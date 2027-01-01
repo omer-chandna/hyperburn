@@ -888,6 +888,63 @@ fn bench_reads_a_text_only_where_the_prompts_come_from_one() {
     for suite in ["agent", "session", "long"] {
         run(suite).stderr(predicate::str::contains("unknown model"));
     }
+    fs::write(&text, b"not UTF-8: \xff").unwrap();
+    run("agent")
+        .stderr(predicate::str::contains("notes.txt"))
+        .stderr(predicate::str::contains("valid UTF-8"));
+}
+
+/// Loading a model may take long, and its tokenizer alone tells how many tokens a text has.
+#[test]
+fn bench_says_that_a_text_is_too_short_before_it_loads_the_model() {
+    let e = Env::new();
+    e.isolate_model_roots("");
+    let gguf = e.empty_dir("toy").join("toy.gguf");
+    // Two special tokens, and one for each byte: the character that stands for it in such a vocabulary.
+    let bytes = ('!'..='~')
+        .chain('\u{a1}'..='\u{ac}')
+        .chain('\u{ae}'..='\u{143}');
+    let tokens: Vec<_> = ["<|im_start|>", "<|im_end|>"]
+        .map(String::from)
+        .into_iter()
+        .chain(bytes.map(String::from))
+        .map(Value::String)
+        .collect();
+    let types = (0..tokens.len()).map(|i| Value::I32(if i < 2 { 3 } else { 1 }));
+    let template =
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}";
+    let toy = GgufBuilder::new()
+        .kv("general.architecture", Value::String("toy".into()))
+        .kv("tokenizer.ggml.model", Value::String("gpt2".into()))
+        .kv("tokenizer.ggml.pre", Value::String("qwen35".into()))
+        .kv("tokenizer.ggml.token_type", Value::Array(types.collect()))
+        .kv("tokenizer.ggml.tokens", Value::Array(tokens))
+        .kv("tokenizer.ggml.merges", Value::Array(vec![]))
+        .kv("tokenizer.ggml.eos_token_id", Value::U32(1))
+        .kv("tokenizer.chat_template", Value::String(template.into()));
+    fs::write(&gguf, toy.build()).unwrap();
+    let text = e.empty_dir("texts").join("notes.txt");
+    fs::write(&text, "a text").unwrap();
+    // `<|im_start|>user`, a newline, the text, `<|im_end|>` and a newline: 14 tokens. `long` takes what the context
+    // has room for.
+    for (suite, ctx, needed) in [
+        ("agent", "8192", 7044),
+        ("session", "32768", 17198),
+        ("long", "512", 320),
+        ("long", "32768", 32000),
+    ] {
+        e.cmd()
+            .arg("bench")
+            .arg(&gguf)
+            .args(["--suite", suite, "--ctx", ctx, "--text"])
+            .arg(&text)
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("loaded in").not())
+            .stderr(predicate::str::contains(format!(
+                "the text has 14 tokens, and the suite needs {needed}"
+            )));
+    }
 }
 
 /// An engine that has nothing to tune: the command says so, succeeds, and stores nothing.

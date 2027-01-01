@@ -123,8 +123,8 @@ impl SessionReport {
             return times;
         }
         times
-            + "\nThe decode speeds above are higher than in real use: this suite's text repeats itself, so more drafts are \
-               right. Compare the prompt times."
+            + "\nThe decode speeds above are higher than in real use: this suite's text repeats itself, so more \
+               drafts are right. Compare the prompt times."
     }
 }
 
