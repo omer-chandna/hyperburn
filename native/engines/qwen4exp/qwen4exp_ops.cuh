@@ -1286,13 +1286,11 @@ __global__ void __launch_bounds__(256) k_move_words(const int* from, int* to, in
     if (i < n) to[i] = static_cast<const volatile int*>(from)[i];
 }
 
-// Takes outputs the CPU computed: place from[i].x of `out`, in host memory, is use from[i].y. grid (kD / 256, n), 256
-// threads.
+// Takes outputs the CPU computed: place from[i].x of `out` is use from[i].y. grid (kD / 256, n), 256 threads.
 __global__ void __launch_bounds__(256) k_cpu_outputs(const float* out, const int2* from, float* ybuf) {
     const int2 at = from[blockIdx.y];
     const int i = blockIdx.x * 256 + threadIdx.x;
-    const volatile float* from_host = out + static_cast<size_t>(at.x) * kD;
-    ybuf[static_cast<size_t>(at.y) * kD + i] = from_host[i];
+    ybuf[static_cast<size_t>(at.y) * kD + i] = out[static_cast<size_t>(at.x) * kD + i];
 }
 
 template <int code, int NC>

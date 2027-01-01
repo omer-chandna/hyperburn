@@ -245,9 +245,10 @@ int kv_write_capacity(int bc) { return std::min<int>(bc / kIdxPool + 2, kKvMinDy
 
 // Carves pass-temporary scratch buffers for `tc` pass columns and `bc` block columns.
 // When `narrow_only` is true (`tc == kMaxCols && bc == kMaxCols`), wave/indexer scratch is sized for narrow passes
-// only (~9-13 MiB total), allowing wide-pass scratch (~439-453 MiB) to overlay borrowable VRAM expert slots during
+// only (~9-13 MiB total), allowing wide-pass scratch (~471-485 MiB) to overlay borrowable VRAM expert slots during
 // wide passes while staying available for decode/verify expert caching outside wide passes.
-void carve_scratch(Arena& a, const Model& m, int tc, int bc, int max_seq, bool narrow_only, Bufs* b) {
+// cpu: the CPU may compute experts of a wide pass.
+void carve_scratch(Arena& a, const Model& m, int tc, int bc, int max_seq, bool narrow_only, bool cpu, Bufs* b) {
     // What AtColumn moves: kept for all columns of a pass.
     const uint64_t P = tc;
     b->R = a.take<float>(P * kDH);
@@ -312,6 +313,7 @@ void carve_scratch(Arena& a, const Model& m, int tc, int bc, int max_seq, bool n
     b->ple_nv = b->conv;
     const uint64_t idx_cols = narrow_only ? kMaxCols : kIdxBatch;
     b->idx_scores = a.take<float>(idx_cols * (max_seq / kIdxPool));
+    b->outs = narrow_only || !cpu ? nullptr : a.take<float>(std::min<uint64_t>(kCpuUses, P * kNUsed) * kD);
 }
 
 // Carves persistent buffers, states, KV caches, and shared small metadata (identical in b_narrow and b_wide).
@@ -386,11 +388,11 @@ void carve_permanent(Arena& a, const Model& m, int bc, int max_seq, int kv_mode,
     }
 }
 
-uint64_t wide_scratch_size(const Model& m, int tc, int bc, int max_seq) {
+uint64_t wide_scratch_size(const Model& m, int tc, int bc, int max_seq, bool cpu) {
     if (tc <= kMaxCols) return 0;
     Arena a;
     Bufs b{};
-    carve_scratch(a, m, tc, bc, max_seq, false, &b);
+    carve_scratch(a, m, tc, bc, max_seq, false, cpu, &b);
     return align256(a.off);
 }
 
@@ -399,13 +401,15 @@ uint64_t perm_arena_bytes(const Model& m, int bc, int max_seq, int kv_mode, bool
     Bufs b{};
     std::vector<Layer> layers = m.layers;
     carve_permanent(a, m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots, &b, &layers);
-    carve_scratch(a, m, kMaxCols, kMaxCols, max_seq, true, &b);
+    carve_scratch(a, m, kMaxCols, kMaxCols, max_seq, true, false, &b);
     return align256(a.off);
 }
 
-uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots) {
+uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots,
+                      bool cpu) {
     if (tc <= kMaxCols) return perm_arena_bytes(m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots);
-    return perm_arena_bytes(m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots) + wide_scratch_size(m, tc, bc, max_seq);
+    return perm_arena_bytes(m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots) +
+           wide_scratch_size(m, tc, bc, max_seq, cpu);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2008,6 +2012,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
     at.rounds = false;
     at.half = -1;
     at.in_half = 0;
+    at.sent = 0;
     at.deferred.clear();
     if (ex.stall_next + 2 * n_blocks > static_cast<int>(ex.ev_stall.size()) && !ex.stall_pairs.empty()) {
         TRY(ck(cudaEventSynchronize(ex.ev_stall[ex.stall_pairs.back().second])));
@@ -2042,7 +2047,31 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
         for (int x = 0; x < kNExp && !waits; ++x) waits = uses_expert(at, b, x) && !launched[x];
         int gap = -1;
         if (waits) TRY(stall_mark(e, &gap));
-        if (wp.cpu) TRY(cpu_experts(e, wp, b));
+        // Launches `experts` for when their copies have ended.
+        auto launch_arriving = [&]() -> ak_status {
+            if (!ex.full_preload) TRY(await_copies(e, wp, experts));
+            if (gap >= 0) {
+                int ready = -1;
+                TRY(stall_mark(e, &ready));
+                ex.stall_pairs.emplace_back(gap, ready);
+                gap = -1;
+            }
+            return launch_wave(e, wp, b, experts);
+        };
+        if (wp.cpu) {
+            // The experts on their way to VRAM first: the GPU computes them while the CPU is at the rest.
+            experts.clear();
+            for (int x = 0; x < kNExp; ++x) {
+                if (at.at[x] != At::kVram || launched[x] || !uses_expert(at, b, x)) continue;
+                experts.push_back(x);
+                launched[x] = true;
+            }
+            if (!experts.empty()) {
+                TRY(launch_arriving());
+                TRY(flush(e, e.stream));
+            }
+            TRY(cpu_experts(e, wp, b));
+        }
         if (!ex.full_preload) TRY(finish_deferred_copies(e, wp));
         while (waits) {
             waits = false;
@@ -2068,14 +2097,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
             if (waits && experts.empty()) {
                 return hyperburn_fail(HYPERBURN_ERR_OOM, "qwen4exp: no VRAM slot for an expert of layer %d", layer);
             }
-            if (!ex.full_preload) TRY(await_copies(e, wp, experts));
-            if (gap >= 0) {
-                int ready = -1;
-                TRY(stall_mark(e, &ready));
-                ex.stall_pairs.emplace_back(gap, ready);
-                gap = -1;
-            }
-            TRY(launch_wave(e, wp, b, experts));
+            TRY(launch_arriving());
             for (const int x : experts) {
                 if (!ex.full_preload) ex.slot_pinned[ex.slot_of[ExpertManager::key(layer, x)]] = 0;
             }
@@ -2142,7 +2164,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
     if (ex.wide_scratch_bytes > 0) {
         e.b_wide = e.b_narrow;
         Arena wa{reinterpret_cast<char*>(ex.vram_blob + ex.wide_scratch_off), 0};
-        carve_scratch(wa, e.m, T, max_bn, e.max_seq, false, &e.b_wide);
+        carve_scratch(wa, e.m, T, max_bn, e.max_seq, false, w.h_out != nullptr, &e.b_wide);
         const uint64_t needed = align256(wa.off);
         if (needed > ex.wide_scratch_bytes) {
             return hyperburn_fail(HYPERBURN_ERR_DEVICE,
@@ -2440,7 +2462,9 @@ ak_status init_wide(Q4Engine& e, bool cpu) {
     }
     w.ms_per_byte = (now_ms() - began) / static_cast<double>(bytes);
     if (!cpu) return AK_OK;
-    for (cudaEvent_t& ev : w.ev_half) TRY(ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)));
+    for (cudaEvent_t* ev : {&w.ev_half[0], &w.ev_half[1], &w.ev_sent}) {
+        TRY(ck(cudaEventCreateWithFlags(ev, cudaEventDisableTiming)));
+    }
     TRY(pin(static_cast<uint64_t>(e.tc) * kD, "the experts' inputs", &q));
     w.h_xq = static_cast<int8_t*>(q);
     TRY(pin(sizeof(float) * e.tc * (kD / 32), "the experts' inputs", &q));
@@ -2589,7 +2613,8 @@ hyperburn_status plan(const char* gguf, int32_t max_seq, const std::array<int32_
     TRY(parse_all(gguf, placement, &pl->h));
     TRY(describe(pl->h, &pl->m, &pl->wp));
     TRY(kv_tier_plan(pl->m, max_seq, t[kTKvMode], t[kTKvVramMib], &pl->kv_tiered, &pl->kv_n_slots));
-    pl->buffers = buffer_bytes(pl->m, pass_cols(t), block_cols(t), max_seq, t[kTKvMode], pl->kv_tiered, pl->kv_n_slots);
+    pl->buffers = buffer_bytes(pl->m, pass_cols(t), block_cols(t), max_seq, t[kTKvMode], pl->kv_tiered, pl->kv_n_slots,
+                               t[kTExpertCompute] != 0);
     pl->total = pl->wp.bytes + pl->buffers + kReserve;
     return HYPERBURN_OK;
 }
@@ -2783,7 +2808,8 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
     // Buffers, caches, states. When dynamic expert caching has at least one full layer of VRAM
     // (every planned placement) and wide passes are enabled (tc > kMaxCols), wide-pass scratch overlays
     // borrowable decode-only expert slots at the tail of vram_blob instead of sitting idle in arena.
-    const uint64_t ws_bytes = wide_scratch_size(e->m, e->tc, e->bc, max_seq);
+    const bool cpu = t[kTExpertCompute] != 0;
+    const uint64_t ws_bytes = wide_scratch_size(e->m, e->tc, e->bc, max_seq, cpu);
     const size_t total_ex = static_cast<size_t>(e->m.expert_layers()) * kNExp;
     bool all_preloaded = false;
     if (placement->expert_tier && placement->n_moe_layers == e->m.expert_layers() && placement->n_experts == kNExp) {
@@ -2796,11 +2822,11 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
     TRY(alloc_vram(arena_bb, &e->arena, t[kTRefuseVram] == 2));
     Arena a{e->arena, 0};
     carve_permanent(a, e->m, e->bc, max_seq, e->kv_mode, e->kv_tiered, e->kv_n_slots, &e->b_narrow, &e->m.layers);
-    carve_scratch(a, e->m, kMaxCols, kMaxCols, max_seq, true, &e->b_narrow);
+    carve_scratch(a, e->m, kMaxCols, kMaxCols, max_seq, true, false, &e->b_narrow);
     e->b_wide = e->b_narrow;
     if (ws_bytes > 0 && !overlap_wide) {
         a.off = align256(a.off);
-        carve_scratch(a, e->m, e->tc, e->bc, max_seq, false, &e->b_wide);
+        carve_scratch(a, e->m, e->tc, e->bc, max_seq, false, cpu, &e->b_wide);
     }
     e->b = e->b_narrow;
     TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
@@ -2830,11 +2856,11 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
                      overlap_wide ? ws_bytes : 0, lent, max_seq));
     if (overlap_wide) {
         Arena wa{reinterpret_cast<char*>(e->ex.vram_blob + e->ex.wide_scratch_off), 0};
-        carve_scratch(wa, e->m, e->tc, e->bc, max_seq, false, &e->b_wide);
+        carve_scratch(wa, e->m, e->tc, e->bc, max_seq, false, cpu, &e->b_wide);
     }
     e->vram = pl->wp.bytes + arena_bb + e->ex.vram_bytes + kReserve;
-    TRY(init_wide(*e, t[kTExpertCompute] != 0));
-    if (t[kTExpertCompute] != 0 && !e->ex.full_preload) {  // a full preload misses nothing
+    TRY(init_wide(*e, cpu));
+    if (cpu && !e->ex.full_preload) {  // a full preload misses nothing
         TRY(pin(sizeof(Handoff), "the experts' handoff", &q));
         std::memset(q, 0, sizeof(Handoff));
         e->hy.h = static_cast<Handoff*>(q);

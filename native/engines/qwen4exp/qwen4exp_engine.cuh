@@ -40,7 +40,7 @@ constexpr int kWideMinBlocks = 2;    // a pass has as many blocks as this, unles
 constexpr int kWideMinCols = 128;    // they would be smaller than this
 constexpr int kWaveUses = 4096;      // uses one wave of launches computes
 constexpr int kWaves = 32;           // waves the host may be ahead of the GPU
-constexpr int kCpuUses = 4096;       // outputs one half of h_out holds
+constexpr int kCpuUses = 4096;       // outputs of the CPU that one half of h_out holds, and Bufs::outs
 constexpr int kCpuEarly = kCpuUses / 2;  // of these, what cpu_early may fill: the rest is split_missing's
 constexpr int kCpuJobs = 64;         // jobs of one batch: few experts, so that their weights stay in the L3 cache
 constexpr double kCpuBatchMs = 1.0;  // work for less than kCpuJobs jobs that is a batch as well (cpu_early)
@@ -64,6 +64,7 @@ struct Bufs {
     ExpertTile* tiles;
     int8_t *swq, *esq;
     float *swd, *esd;
+    float* outs;        // the CPU's outputs for a layer, from h_out [kCpuUses][kD]. Null if there are none
     const uint8_t** pair_ptrs;  // the current group's weights by pair [kMaxPairs]
     VramGroup* vram_groups;     // deduplicated VRAM experts for T <= kFusedMaxCols [kGroupMaxCols * kNUsed]
     int* n_vram_groups;         // device scalar count of vram_groups
@@ -111,7 +112,8 @@ struct Wide {
     float* h_xd = nullptr;           // pinned [tc][kD / 32]
     float* h_out = nullptr;          // pinned [2][kCpuUses][kD], the CPU's outputs, for one layer and the next
     int half = 0;
-    cudaEvent_t ev_half[2] = {};     // the GPU has fetched the last of the outputs from a half
+    cudaEvent_t ev_half[2] = {};     // the GPU has taken the last of a half's outputs from Bufs::outs to ybuf
+    cudaEvent_t ev_sent = nullptr;   // the outputs copied to Bufs::outs so far are there
     cudaEvent_t ev_wave[kWaves] = {};
     std::vector<cudaEvent_t> ev_routed;  // by block: the router's choice is on the host, and its input in h_xq, h_xd
     uint64_t wave = 0, waves_ended = 0;  // numbers of the last wave launched, and of the last known to have ended
@@ -142,7 +144,7 @@ struct Wide {
     }
 
     void release() {
-        for (cudaEvent_t ev : ev_half) {
+        for (cudaEvent_t ev : {ev_half[0], ev_half[1], ev_sent}) {
             if (ev) cudaEventDestroy(ev);
         }
         for (cudaEvent_t ev : ev_wave) {

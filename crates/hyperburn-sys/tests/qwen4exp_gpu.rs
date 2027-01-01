@@ -1152,6 +1152,31 @@ fn vram_missing(before: u64) -> u64 {
     }
 }
 
+/// What the CPU computes for a prompt goes to VRAM through a buffer with room for 4,096 outputs of 8 KB, or
+/// for all of a pass if those are fewer. It is part of the VRAM the engine asks for, unless the GPU computes
+/// all experts.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn qwen4exp_counts_the_buffer_of_the_cpus_outputs() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let files = shard_paths();
+    let placement = Placement::new(files.clone());
+    let vram = |pf_cols: i32, expert_compute: i32| {
+        let set = [("pf_cols", pf_cols), ("expert_compute", expert_compute)];
+        desc.vram_bytes_with(&files[0], MAX_SEQ, &tunables(&desc, &set), Some(&placement))
+            .expect("vram_bytes_with")
+    };
+    for (pf_cols, outputs) in [(8192, 4096), (512, 4096), (64, 64 * 8), (16, 0)] {
+        assert_eq!(
+            vram(pf_cols, 1) - vram(pf_cols, 0),
+            outputs * 8192,
+            "pf_cols {pf_cols}"
+        );
+    }
+}
+
 /// A create that fails for want of host memory right after one of its VRAM allocations frees it: a
 /// server tries again in the same process, on the next request.
 #[cfg(feature = "cuda")]

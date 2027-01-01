@@ -818,24 +818,23 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
             same(tile + " ybuf", y, dwant, ny);
 
             // As if the CPU had computed them: place i of its outputs is use at[n - 1 - i].
-            void* pinned = nullptr;
-            CK(cudaHostAlloc(&pinned, static_cast<size_t>(n) * R::kD * sizeof(float), cudaHostAllocDefault));
             const std::vector<float> out = to_host(y, ny);
+            std::vector<float> by_cpu(static_cast<size_t>(n) * R::kD);
             std::vector<int2> from(n);
             for (int i = 0; i < n; ++i) {
                 from[i] = {i, at[n - 1 - i]};
-                std::memcpy(static_cast<float*>(pinned) + static_cast<size_t>(i) * R::kD,
-                            &out[static_cast<size_t>(from[i].y) * R::kD], R::kD * sizeof(float));
+                std::memcpy(&by_cpu[static_cast<size_t>(i) * R::kD], &out[static_cast<size_t>(from[i].y) * R::kD],
+                            R::kD * sizeof(float));
             }
             int2* dfrom = dev_n<int2>(n);
             CK(cudaMemcpy(dfrom, from.data(), n * sizeof(int2), cudaMemcpyHostToDevice));
-            q4x::k_cpu_outputs<<<dim3(R::kD / 256, n), 256>>>(static_cast<const float*>(pinned), dfrom, y1);
+            float* dby_cpu = to_dev(by_cpu);
+            q4x::k_cpu_outputs<<<dim3(R::kD / 256, n), 256>>>(dby_cpu, dfrom, y1);
             CK(cudaGetLastError());
             same(tile + " from the host", y1, dwant, ny);
-            CK(cudaFreeHost(pinned));
             for (void* p : {static_cast<void*>(g), static_cast<void*>(u), static_cast<void*>(g1),
                             static_cast<void*>(sd), static_cast<void*>(y), static_cast<void*>(y1),
-                            static_cast<void*>(sq), static_cast<void*>(dfrom)}) {
+                            static_cast<void*>(sq), static_cast<void*>(dfrom), static_cast<void*>(dby_cpu)}) {
                 CK(cudaFree(p));
             }
         };

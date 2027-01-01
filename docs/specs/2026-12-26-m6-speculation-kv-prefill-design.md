@@ -106,16 +106,20 @@ results (about 35 KB per column) are kept for all columns.
   `pf_split` 0 copies all, 2 computes all missing ones on the CPU, for tests.
 - **The CPU's outputs.** An output is 8 KB, and a buffer holds 4,096 of them for a layer. Before the last router the CPU
   fills half of it at most: with no place left, the link would have to take all that is still missing while the CPU has
-  nothing to do (6,144 tokens took 16 % longer). The link carries the outputs too, so the split counts those of the
-  first block, which go along with the copies that block waits for.
+  nothing to do (with the limit 6,144 tokens take 16 % less time). The copy engine brings the outputs to a buffer of
+  32 MiB in VRAM, and the split counts them as work of the link. That buffer is part of the scratch memory that a pass
+  borrows from the slots, so decoding has as many slots as without it. It holds one layer's outputs: those of the next
+  are sent once the GPU has taken the last block's. Until 2027-01 a kernel read them over PCIe. The GPU could do
+  nothing else meanwhile, and prompts of 750 tokens and more took 3 to 7 % longer.
 - **Slots.** There is no ring of its own. Copies go through the 256 slots of the VRAM cache that are worth least,
   reckoned again after each layer. An expert's worth is its count as if the prompt had been decoded token by token, plus
   its share of the whole prompt. When the same text was read once more, the tokens decoded next found more experts in
   VRAM than without that. For new text it was not measured.
 - **Copy engine.** It takes commands in the order they were queued, whatever their stream. A queued copy that waits for
-  a kernel holds up all experts behind it. So the router's results and the CPU's inputs and outputs go by kernels that
-  access pinned memory. Three copies still wait for kernels: a block's embedding rows (layer 0), its n-gram rows (layer
-  1), and an expert's whose slot is still read, which is only taken after a layer's last router.
+  a kernel holds up all experts behind it. So the router's results and the CPU's inputs go by kernels that access
+  pinned memory. The CPU's outputs wait for no kernel and go by copies. Three copies still wait for kernels: a block's
+  embedding rows (layer 0), its n-gram rows (layer 1), and an expert's whose slot is still read, which is only taken
+  after a layer's last router.
 - The sum of a column's 8 experts keeps its order, so the bits do not change.
 
 Tried and slower: copies for the next layer before its router has run, four or more blocks for a short prompt, and
