@@ -105,7 +105,7 @@ before Task 3. Each is measured and kept or dropped alone. Prototypes, with equa
 |---|---|---:|---:|---:|
 | 4 | `cpu_early` fills the CPU's output buffer, so the split sends nearly all experts over the link | 0 | -15 % | part of -18 % |
 | 4 | `copy_early` queues copies for longer than the routers take, and block 0 waits for the last of them | -6 to -9 % | -3 % | - |
-| 9 | `k_idx_score` is 25 % of a prompt of 260,000 tokens | 0 | 0 | -8.6 % |
+| 9 | `k_idx_score` is 25 % of a prompt of 260,000 tokens | 0 | 0 | -8.6 % (built: -24 %) |
 | 10 | The GPU waits for n-gram rows that one thread reads (text that does not repeat) | -4 to -6 % | -5 to -8 % | - |
 | 11 | A kernel fetches the CPU's outputs over PCIe | -8.7 % | -3 to -4 % | - |
 
@@ -120,15 +120,16 @@ before Task 3. Each is measured and kept or dropped alone. Prototypes, with equa
 - [ ] Measure the three apart: `agent`, `session`, prompts of 6,144 and 32,000 tokens, `coding`.
 - [ ] Commits: `perf(qwen4exp): leave the split half of the CPU's output buffer`, `perf(qwen4exp): <early copies>`.
 
-### Task 9: Score the index for four columns at once
+### Task 9: Score four keys of the index at once
 
 **Files:** `native/engines/qwen4exp/qwen4exp_ops.cuh` (`k_idx_score`), its launch, `native/tools/qwen4exp_check/check_ops.cu`
 
 - [ ] `check_ops` compares every score with the kernel of today bit for bit, for 1 to `kIdxBatch` columns, every remainder and
   positions from 1 to 262,079. The old kernel stays in the check tool only.
-- [ ] One load of a pooled key serves four columns. 8 and 16 at once were slower (0.35 to 0.8 times).
+- [ ] The prototype served four columns with one load of a key (8 and 16 at once were slower, 0.35 to 0.8 times). Built
+  instead: four keys at once for one column, which is 4.1 to 4.7 times as fast as the old kernel with 64 columns.
 - [ ] Measure `long`, `long --ctx 262144` (1 pair), `agent`, `coding` (narrow passes must not get slower).
-- [ ] Commit: `perf(qwen4exp): score the index for four columns at once`.
+- [ ] Commit: `perf(qwen4exp): score four keys of the index at once`.
 
 ### Task 10: Read n-gram rows with several threads, and wait for them later
 
