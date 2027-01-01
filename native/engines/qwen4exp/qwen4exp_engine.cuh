@@ -40,6 +40,7 @@ constexpr int kWideMinCols = 128;    // they would be smaller than this
 constexpr int kWaveUses = 4096;      // uses one wave of launches computes
 constexpr int kWaves = 32;           // waves the host may be ahead of the GPU
 constexpr int kCpuUses = 4096;       // outputs one half of h_out holds
+constexpr int kCpuEarly = kCpuUses / 2;  // of these, what cpu_early may fill: the rest is split_missing's
 constexpr int kCpuJobs = 64;         // jobs of one batch: few experts, so that their weights stay in the L3 cache
 constexpr double kCpuBatchMs = 1.0;  // work for less than kCpuJobs jobs that is a batch as well (cpu_early)
 constexpr double kFirstMsPerCol = 0.02;  // GPU time of a column in one layer, until it is measured

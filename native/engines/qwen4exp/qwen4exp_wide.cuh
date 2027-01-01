@@ -729,6 +729,8 @@ ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, const Ful
 // two meet in the middle. An expert may still be copied for its uses by later blocks. Goes on until the jobs queued
 // since the last batch come to kCpuBatchMs or no expert is left, 30 ms and more at times, and the host notices only
 // then that a router has run. Stopping after 1 to 8 ms in all was slower at 2,048 tokens and no faster at 750.
+// It leaves half of the places to split_missing. With none left, the link would have to take all that is missing then,
+// while the CPU has nothing to do. An expert with more uses than the share holds waits for the split as well.
 ak_status cpu_early(Q4Engine& e, WidePass& wp, int seen, bool* any) {
     WideLayer& at = wp.at;
     const std::vector<Missing> missing = missing_by_use(at, seen);
@@ -738,7 +740,7 @@ ak_status cpu_early(Q4Engine& e, WidePass& wp, int seen, bool* any) {
         const auto [x, left] = missing[i];
         // Not one that is being read, or has no place in RAM.
         if (left == 0 || !e.ex.ram.find(ExpertManager::key(at.layer, x))) continue;
-        if (at.in_half + left > kCpuUses) break;
+        if (at.in_half + left > kCpuEarly) break;
         if (at.half < 0) TRY(next_half(e, at));
         TRY(queue_cpu_uses(
             e, wp, x, seen, [] { return AK_OK; }, [] { return AK_OK; }));

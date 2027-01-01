@@ -4112,6 +4112,38 @@ fn qwen4exp_prompt_passes_do_not_depend_on_their_shape() {
     }
 }
 
+/// One pass over a long prompt leaves the logits and the state that short passes do. In it the CPU computes experts
+/// while routers have yet to run, up to its share of the output buffer, and more of them after the last router; in the
+/// short ones a layer's outputs never come near that share.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn qwen4exp_a_pass_of_6144_tokens_equals_short_ones() {
+    const N: usize = 6144;
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens: Vec<i32> = all_prompts().into_iter().cycle().take(N).collect();
+    let pl = planned_placement(&desc, 8192, &[], None);
+    let read = |pf_cols: i32| {
+        let set = [("pf_cols", pf_cols)];
+        let mut eng = create_with_placement(&desc, 8192, &set, &pl);
+        let sha = prefill_sha(&mut eng, &tokens);
+        // Once more, now that the engine has measured how fast the link, the CPU and the GPU are.
+        let before = eng.expert_stats().expect("stats").cpu_uses;
+        assert_eq!(prefill_sha(&mut eng, &tokens), sha, "pf_cols {pf_cols}");
+        let on_cpu = eng.expert_stats().expect("stats").cpu_uses - before;
+        eng.snapshot(0).expect("snapshot");
+        let state = (part_of(&mut eng, 0, N), slot_of(&mut eng, 0));
+        println!("pf_cols {pf_cols}: {on_cpu} uses on the CPU");
+        assert!(on_cpu > 0, "pf_cols {pf_cols}");
+        (sha, state)
+    };
+    let (sha, state) = read(256);
+    let (long_sha, long_state) = read(8192);
+    assert_eq!(long_sha, sha, "the logits");
+    assert!(long_state == state, "the state");
+}
+
 /// A VRAM cache with room for a fraction of a layer: blocks take slots from each other, and the CPU computes
 /// more than one buffer of outputs holds.
 #[cfg(feature = "cuda")]
