@@ -312,6 +312,11 @@ typedef struct hyperburn_engine_desc {
      * HYPERBURN_ERR_UNSUPPORTED, or returns that. None of the five takes a round that waits for its commit, except
      * kv_load, which ends it. What is refused with HYPERBURN_ERR_INVALID has changed nothing.
      *
+     * After a device error in kv_save, slot_save or slot_load the engine has no recurrent state, as after kv_load: it
+     * refuses forward, round and snapshot until a restore or a prefill from 0. It keeps its tokens, what attention
+     * keeps of them, and its slots, also the one that slot_load was to fill. `dst` is unspecified. If the device did
+     * not end its work or is lost, every later call that needs it fails too.
+     *
      * Parts. A part begins at a multiple of 4, since an engine may keep something for blocks of 4 positions, and ends
      * anywhere. What it keeps for a block is in the part that holds the whole block. So if a part ends inside a block,
      * the next one, saved when the sequence has grown, begins again at that block: at the end rounded down to a

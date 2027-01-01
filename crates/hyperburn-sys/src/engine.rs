@@ -544,6 +544,10 @@ pub trait Engine {
     }
     /// Copies it to `dst`, which has that many bytes. The engine must hold `[0, to)`, and no round may wait for its
     /// commit. To save a sequence that has grown, go on from `to` rounded down to a multiple of 4.
+    ///
+    /// After `Status::Device` here, in `slot_save` or in `slot_load`, `forward`, `round` and `snapshot` are refused
+    /// until a `restore` or a `prefill` from 0. The tokens held and all slots stay as they were, and `dst` is
+    /// unspecified. If the device is lost, those calls fail too.
     fn kv_save(&mut self, _from: usize, _to: usize, _dst: &mut [u8]) -> Result<(), EngineError> {
         Err(no_state())
     }
@@ -554,12 +558,12 @@ pub trait Engine {
     fn kv_load(&mut self, _tokens: &[i32], _parts: &[KvPart]) -> Result<(), EngineError> {
         Err(no_state())
     }
-    /// Copies a snapshot slot to `dst`, which has [`ModelInfo::slot_bytes`].
+    /// Copies a snapshot slot to `dst`, which has [`ModelInfo::slot_bytes`]. After a device error: see `kv_save`.
     fn slot_save(&mut self, _slot: usize, _dst: &mut [u8]) -> Result<(), EngineError> {
         Err(no_state())
     }
     /// Makes of these bytes the snapshot `slot` of the prefix `[0, pos)`, which the engine must hold and `slot_save`
-    /// must have saved (else `Status::Invalid`).
+    /// must have saved (else `Status::Invalid`). After a device error: see `kv_save`.
     fn slot_load(&mut self, _slot: usize, _pos: usize, _src: &[u8]) -> Result<(), EngineError> {
         Err(no_state())
     }
