@@ -119,8 +119,9 @@ reaches **57.4 tok/s** geomean in default thinking-on mode (76.5 tok/s with thin
 
 - Speculative output that differs from greedy. Speed claims always come with token identity.
 - Recommending a model/quant that then fails to load, runs out of memory, or runs far below its estimate.
-- Writing to the SSD during inference (no swap files, no write-back caches, no KV cache on disk): streaming is
-  read-only.
+- Writing to the SSD during inference (no swap files, no write-back caches): streaming is read-only. Keeping
+  conversations on the SSD (6.7) is opt-in, off by default, and writes only between requests or on unload — never
+  while a reply is generated.
 - Phoning home: no telemetry; network access only for model downloads the user asked for.
 - Requiring a compiler or CUDA toolkit on the user's machine.
 
@@ -401,11 +402,21 @@ commit, prefix cache with snapshots at chat-message boundaries (including inside
 and KV tiering (6.8), split attention.
 
 **Kept conversations** (since 2027-01-01). The engine holds one conversation. When a request is about to rewrite 1,024
-or more of its tokens, and is not just its next turn, the runtime first copies it to ordinary RAM: its KV entries
-in parts of 1,024 tokens, and the recurrent state at its end and after its system prompt. When that saves reading 512 or
-more tokens, a request gets a kept conversation copied back. Conversations that share a beginning share its parts, which
-is decided by comparing the tokens, not hashes. The one used longest ago goes first, and an unload drops all. What a
-kept conversation generates is, bit for bit, what it would have without leaving the engine.
+or more of its tokens, and is not just its next turn, the runtime first copies it out: its KV entries in parts of 1,024
+tokens, and the recurrent state at its end and after its system prompt. When that saves reading 512 or more tokens, a
+request gets a kept conversation copied back. Conversations that share a beginning share its parts in RAM, which is
+decided by comparing the tokens, not hashes. The one used longest ago goes first. What a kept conversation generates is,
+bit for bit, what it would have without leaving the engine.
+
+- **RAM (`serve.keep_ram`, default `auto`):** ordinary memory, up to 2 GiB of what is left once every expert fits in
+  RAM (0 whenever experts stay in files; an explicit size is taken from the experts). Dropped on unload.
+- **SSD (`serve.keep_ssd`, default `off`):** opt-in only; `off` creates no folder and no file. When given a size such as
+  `20GB`, conversations are written unencrypted to a private user-only folder (`conversations/` under the local data
+  directory) only on a switch or a clean unload — never while a reply is generated — writing only new or grown parts via
+  atomic temp-file renames with `index.json` written last. At least 10 GB or 10 % of the drive (whichever is less) stays
+  free; LRU eviction enforces the limit; a full drive or failed write never fails a request. On load, model files (size,
+  mtime, header hash), `state_format`, exact tokens, and SHA-256 checksums of every part and state must match, or the
+  entry is ignored and deleted. `hyperburn conversations` lists count, size and age; `--clear` deletes all.
 
 **Speculative decoding is always on (author's decision).** There is no user-facing plain-decode mode. Plain greedy
 decode exists only inside the test suite and autotuner, as the reference that speculative output must equal.
