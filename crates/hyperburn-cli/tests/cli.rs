@@ -2365,7 +2365,13 @@ fn conversations_command_lists_clears_and_help_warns_unencrypted() {
         16 << 20,
         stamp,
         eng.info().state_format.clone(),
-    );
+    )
+    .with_disk_probe(|_| {
+        Some(hyperburn_runtime::DiskSpace {
+            free_bytes: 100_000_000_000,
+            total_bytes: 500_000_000_000,
+        })
+    });
     let mut cache =
         hyperburn_runtime::PrefixCache::new(eng.info().n_snapshot_slots).with_kept_files(kf);
     let prompt: Vec<i32> = (0..1500).map(|i| (i * 7 + 1) % 64).collect();

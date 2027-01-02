@@ -951,7 +951,7 @@ fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<
         None => cfg.keep_ram.unwrap_or(0),
     };
     let mut cache = PrefixCache::new(info.n_snapshot_slots).with_kept(Kept::new(keep));
-    if keep > 0 && info.state_format.is_empty() {
+    if keep > 0 && (info.state_format.is_empty() || info.n_snapshot_slots == 0) {
         eprintln!(
             "[serve] note: `serve.keep_ram` has no effect: engine `{}` cannot keep conversations",
             spec.engine.name()

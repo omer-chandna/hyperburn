@@ -308,14 +308,19 @@ impl KeptFiles {
         }
     }
 
-    /// Longest kept prefix of `ids` (strictly shorter than `ids`) stored on disk for this model.
-    pub fn best(&self, ids: &[i32]) -> Option<(DiskKeptId, usize)> {
+    /// Longest kept prefix of `ids` (strictly shorter than `ids`) stored on disk for this model that fits in
+    /// `max_seq` tokens.
+    pub fn best(&self, ids: &[i32], max_seq: usize) -> Option<(DiskKeptId, usize)> {
         let mut best: Option<(usize, u64, u64, String)> = None;
         for entry in &self.entries {
             let Some(idx) = &entry.mine else { continue };
             let end = common(&idx.tokens, ids).min(ids.len().saturating_sub(1));
             for st in &idx.states {
-                if st.pos > end {
+                if st.pos == 0 || st.pos > end {
+                    continue;
+                }
+                let part_end = idx.tokens.len().min(st.pos.div_ceil(PART) * PART);
+                if part_end > max_seq {
                     continue;
                 }
                 let cand = (
@@ -762,6 +767,17 @@ impl KeptFiles {
         e: &mut E,
         id: &DiskKeptId,
     ) -> Result<Loaded, EngineError> {
+        self.load_with(e, id, || {})
+    }
+
+    /// Like [`Self::load`], invoking `before_engine_mut` only after all on-disk files have been read and verified,
+    /// immediately before mutating the engine with `kv_load`.
+    pub(crate) fn load_with<E: Engine + ?Sized>(
+        &mut self,
+        e: &mut E,
+        id: &DiskKeptId,
+        before_engine_mut: impl FnOnce(),
+    ) -> Result<Loaded, EngineError> {
         let Some(at) = self
             .entries
             .iter()
@@ -868,6 +884,7 @@ impl KeptFiles {
                 data,
             })
             .collect();
+        before_engine_mut();
         let tokens = &idx.tokens[..end];
         if let Err(err) = e.kv_load(tokens, &kv_parts) {
             if err.status != Status::Device {

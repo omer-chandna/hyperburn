@@ -260,8 +260,8 @@ fn two_conversations_in_turn_are_read_once() {
     }
 }
 
-/// Agents that get the same long instructions and another question each: little of a conversation is not in the next one
-/// too, but there is no state in what they share, so all of it would be read again.
+/// Agents with the same long instructions and another question each: little of a conversation differs from the next,
+/// yet there is no state in what they share, so all of it would be read again.
 #[test]
 fn conversations_that_differ_in_their_last_message_are_kept() {
     let mut s = Served::new(ROOM);

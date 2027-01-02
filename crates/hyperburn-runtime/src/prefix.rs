@@ -277,6 +277,7 @@ impl PrefixCache {
         let mut kept = self.kept.take();
         let mut kept_files = self.kept_files.take();
         let held = self.longest(ids).map_or(0, |(_, len)| len);
+        let max_seq = e.info().max_seq;
 
         enum Next {
             Ram(KeptId),
@@ -291,31 +292,26 @@ impl PrefixCache {
         let disk_best = kept_files
             .as_ref()
             .filter(|k| k.is_active())
-            .and_then(|k| k.best(ids))
+            .and_then(|k| k.best(ids, max_seq))
             .filter(|(_, pos)| *pos >= held + WORTH_LOADING);
 
         // Prefer whichever store has the longer match, breaking ties in favor of RAM.
-        let next = match (ram_best, disk_best) {
+        let next = match (&ram_best, &disk_best) {
             (Some((rid, rpos)), Some((did, dpos))) => {
                 if dpos > rpos {
-                    Some(Next::Disk(did))
+                    Some(Next::Disk(did.clone()))
                 } else {
-                    Some(Next::Ram(rid))
+                    Some(Next::Ram(*rid))
                 }
             }
-            (Some((rid, _)), None) => Some(Next::Ram(rid)),
-            (None, Some((did, _))) => Some(Next::Disk(did)),
+            (Some((rid, _)), None) => Some(Next::Ram(*rid)),
+            (None, Some((did, _))) => Some(Next::Disk(did.clone())),
             (None, None) => None,
         };
 
-        let next_ram = match &next {
-            Some(Next::Ram(id)) => Some(*id),
-            _ => None,
-        };
-        let next_disk = match &next {
-            Some(Next::Disk(id)) => Some(id.dir_name.as_str()),
-            _ => None,
-        };
+        // Protect both candidate stores from eviction while saving the outgoing conversation.
+        let next_ram = ram_best.map(|(id, _)| id);
+        let next_disk = disk_best.as_ref().map(|(id, _)| id.dir_name.as_str());
 
         let mut done = self.keep(
             kept.as_mut(),
@@ -334,26 +330,55 @@ impl PrefixCache {
             done = Ok(());
         }
         if let (Ok(()), Some(which)) = (&done, next) {
-            // Right or wrong, no slot holds what it held.
-            self.clear();
-            let loaded = match which {
-                Next::Ram(id) => kept.as_mut().expect("ram").load(e, id),
-                Next::Disk(id) => kept_files.as_mut().expect("disk").load(e, &id),
-            };
-            match loaded {
-                Ok(loaded) => {
-                    self.kv = loaded.tokens;
-                    for (slot, pos) in loaded.slots {
-                        self.fill(slot, self.kv[..pos].to_vec(), false);
+            match which {
+                Next::Ram(id) => {
+                    self.clear();
+                    match kept.as_mut().expect("ram").load(e, id) {
+                        Ok(loaded) => self.apply_loaded(loaded),
+                        Err(err) if err.status == Status::Device => done = Err(err),
+                        Err(err) => eprintln!("cannot go on with a kept conversation: {err}"),
                     }
                 }
-                Err(err) if err.status == Status::Device => done = Err(err),
-                Err(err) => eprintln!("cannot go on with a kept conversation: {err}"),
+                Next::Disk(id) => {
+                    let mut touched_engine = false;
+                    let res = kept_files.as_mut().expect("disk").load_with(e, &id, || {
+                        touched_engine = true;
+                        self.clear();
+                    });
+                    match res {
+                        Ok(loaded) => self.apply_loaded(loaded),
+                        Err(err) if err.status == Status::Device => done = Err(err),
+                        Err(err) => {
+                            eprintln!("cannot go on with a kept conversation from SSD: {err}");
+                            // Fall back to RAM if it also matched this prompt.
+                            if let Some((rid, _)) = ram_best {
+                                self.clear();
+                                match kept.as_mut().expect("ram").load(e, rid) {
+                                    Ok(loaded) => self.apply_loaded(loaded),
+                                    Err(err) if err.status == Status::Device => done = Err(err),
+                                    Err(err) => {
+                                        eprintln!("cannot go on with a kept conversation: {err}")
+                                    }
+                                }
+                            } else if touched_engine {
+                                // Engine was cleared when `kv_load`/`slot_load` failed mid-load.
+                                self.clear();
+                            }
+                        }
+                    }
+                }
             }
         }
         self.kept = kept;
         self.kept_files = kept_files;
         done
+    }
+
+    fn apply_loaded(&mut self, loaded: crate::kept::Loaded) {
+        self.kv = loaded.tokens;
+        for (slot, pos) in loaded.slots {
+            self.fill(slot, self.kv[..pos].to_vec(), false);
+        }
     }
 
     /// Keeps the conversation the engine holds, as far as a state can bring it back, if the prompt `ids` is about to

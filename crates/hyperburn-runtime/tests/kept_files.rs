@@ -754,3 +754,117 @@ fn full_drive_preserves_existing_and_external_clear_recovers() {
     let a3 = cat(&[&a2, &toks(5, 20), &reply_a2, &toks(6, 20)]);
     assert_eq!(s2.ask(&a3, &[]).1, a2.len() + 20 + NEW - 1);
 }
+
+/// Regression: if a matching SSD conversation fails checksum verification before touching the engine, `PrefixCache`
+/// falls back to RAM when RAM also has a match, or preserves the engine's intact slots when RAM has none. And a
+/// conversation saved under a larger context is skipped without deleting it when resumed under a smaller `max_seq`.
+#[test]
+fn corrupt_ssd_falls_back_to_ram_and_smaller_ctx_preserves_disk_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let model = fake_model_file(tmp.path(), "model.gguf", b"GGUF-model-v1");
+    let conv_dir = tmp.path().join("conversations");
+    let system = toks(1, 1500);
+    let a = cat(&[&system, &toks(2, 2000)]);
+    let b = cat(&[&system, &toks(3, 2000)]);
+
+    // 1. Corrupt SSD while RAM holds a shorter valid prefix -> falls back to RAM.
+    let mut s = DiskServed::open_with(&conv_dir, ROOM, ROOM, &model, plenty_of_disk);
+    let (reply_a, _) = s.ask(&a, &[system.len(), a.len() - 4]);
+    let a2 = cat(&[&a, &reply_a, &toks(4, 1500)]);
+    // Keep A (at 3515) in RAM via another turn, then grow A2 (at 5031) onto SSD only.
+    s.ask(&b, &[system.len(), b.len() - 4]);
+    assert_eq!(s.cache.kept().unwrap().count(), 1);
+    let mut s_ssd = DiskServed::open(&conv_dir, ROOM, &model);
+    let (reply_a2, _) = s_ssd.ask(&a2, &[system.len(), a2.len() - 4]);
+    s_ssd.cache.save_current(&mut s_ssd.e).unwrap();
+    // Reload `s` with fresh KeptFiles seeing the longer A2 on disk while RAM still holds A (3515).
+    let stamp = ModelStamp::from_files(std::slice::from_ref(&model)).unwrap();
+    let kf = KeptFiles::open(
+        conv_dir.clone(),
+        ROOM,
+        stamp.clone(),
+        s.e.info.state_format.clone(),
+    )
+    .with_disk_probe(plenty_of_disk);
+    s.cache = s.cache.with_kept_files(kf);
+
+    // Corrupt A2's last part on disk (1 bit flip -> same length, bad SHA-256).
+    let summary = list_dir(&conv_dir).unwrap();
+    let a2_entry = summary
+        .conversations
+        .iter()
+        .find(|c| c.tokens > 4000)
+        .unwrap();
+    let part = fs::read_dir(conv_dir.join(&a2_entry.id))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("part-")
+        })
+        .unwrap();
+    let mut data = fs::read(&part).unwrap();
+    data[0] ^= 0x80;
+    fs::write(&part, &data).unwrap();
+
+    // Asking A3 tries longer SSD (fails checksum before touching engine) and falls back cleanly to RAM (A at 3515)!
+    let a3 = cat(&[&a2, &reply_a2, &toks(5, 20)]);
+    let (_, cached) = s.ask(&a3, &[system.len(), a3.len() - 4]);
+    assert_eq!(cached, a.len() + NEW - 1);
+
+    // 2. Corrupt SSD with no RAM match leaves the engine's intact `held` system-prompt slot usable.
+    let conv_dir2 = tmp.path().join("conversations2");
+    let mut s2 = DiskServed::open(&conv_dir2, ROOM, &model);
+    let (ra, _) = s2.ask(&a, &[system.len(), a.len() - 4]);
+    s2.ask(&b, &[system.len(), b.len() - 4]);
+    let entry = &list_dir(&conv_dir2).unwrap().conversations[0];
+    let pfile = fs::read_dir(conv_dir2.join(&entry.id))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("part-")
+        })
+        .unwrap();
+    let mut bytes = fs::read(&pfile).unwrap();
+    bytes[0] ^= 0x40;
+    fs::write(&pfile, &bytes).unwrap();
+    // Engine still holds B's system-prompt slot at `system.len()` (1500); corrupt A on SSD must not wipe it!
+    let a_next = cat(&[&a, &ra, &toks(6, 20)]);
+    assert_eq!(
+        s2.ask(&a_next, &[system.len(), a_next.len() - 4]).1,
+        system.len()
+    );
+
+    // 3. Conversation saved under large ctx is skipped (not deleted!) when opened under smaller max_seq.
+    let conv_dir3 = tmp.path().join("conversations3");
+    {
+        let mut big = DiskServed::open(&conv_dir3, ROOM, &model);
+        let p = toks(9, 4500);
+        big.ask(&p, &[2500, p.len() - 4]);
+        big.cache.save_current(&mut big.e).unwrap();
+        assert_eq!(list_dir(&conv_dir3).unwrap().conversations.len(), 1);
+    }
+    let kf_small = KeptFiles::open(
+        conv_dir3.clone(),
+        ROOM,
+        stamp,
+        s.e.info.state_format.clone(),
+    )
+    .with_disk_probe(plenty_of_disk);
+    let p = toks(9, 4500);
+    // At max_seq = 4000, end = 5120 > 4000 for state 4515, but state 2500 (end = 3072 <= 4000) fits;
+    // at max_seq = 2000, neither state fits, so best returns None without deleting the folder.
+    assert_eq!(
+        kf_small.best(&cat(&[&p, &[1]]), 4000).map(|(_, pos)| pos),
+        Some(2500)
+    );
+    assert_eq!(kf_small.best(&cat(&[&p, &[1]]), 2000), None);
+    assert_eq!(list_dir(&conv_dir3).unwrap().conversations.len(), 1);
+}
