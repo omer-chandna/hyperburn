@@ -27,12 +27,14 @@
 
 ---
 
-## 2. Current Status Snapshot (2026-12-31, M6 + Hyperburn Rename + C5 Merged, Engine Speed Round 2 Under Way)
+## 2. Current Status Snapshot (2027-01-01, M6 + Hyperburn Rename + C5 Merged, Engine Speed Round 2 Under Way)
 
 - **Engine speed, round 2** (plan `docs/plans/2026-12-30-engine-speed-round-2.md`, results
-  `docs/perf/2026-12-30-engine-speed-round-2.md`): phase A is done. A1–A4 are in `main` (PR #25, `6701e17`), A5 and A7 come with
-  the pull request of `perf/speed2-part-2`. `coding` 67.5 -> 72.2 tok/s, with sampling 60.5 -> 66.9, at 256K 56.9 -> 68.7, the
-  next turn after a reply 834 -> 391 ms. Next: phase B (`docs/plans/2026-12-31-engine-speed-round-2-phase-b.md`).
+  `docs/perf/2026-12-30-engine-speed-round-2.md`): phase A is in `main` (PR #25, `6701e17`, and
+  PR #26, `718c4f7`). `coding` 67.5 -> 72.2 tok/s, with sampling 60.5 -> 66.9, at 256K 56.9 -> 68.7, the
+  next turn after a reply 834 -> 391 ms. Phase B (`docs/plans/2026-12-31-engine-speed-round-2-phase-b.md`): the prompt work
+  (Tasks 1-5, 9-11) comes with the pull request of `perf/speed2-decode`: 6,144 tokens 5.95 -> 4.41 s, 750 tokens 1.00 ->
+  0.87 s, 260,000 tokens 356 -> 216 s. Next: Tasks 6 and 7, conversations kept in RAM and, if turned on, on the SSD.
 - **State:** M6 (PR #15, `b292970`), `perf/v1-targets` (PR #16, `86d1526`), Hyperburn rename (PR #17, `ed21735`),
   docs rename (PR #18, `c3f18ff`), Claude Code Remote Control warning + C5 plan (PR #19, `84fb153`), `hyperburn service`
   background login daemon (PR #20, `8385d82`), `perf/m6-finish` (PR #21, `78b566d`), C5.0 orchestrator spike findings
@@ -200,12 +202,17 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   suspected. Such jumps no longer end a wait and are logged. Headless `opencode run --standalone` v2.3.2 hung in its own
   Windows `serve --stdio` startup (though `opencode run --pure` and `opencode acp` both passed live RTX 4060 runs in
   C5), so interactive primary-frontier delegation for OpenCode C1 remains on the manual checklist alongside C2–C5.
-- **Since round 2 (2026-12-31):** the engine ABI is 6 (`keep_above`, `draft_p`). Memory of the KV cache that no sequence has
-  reached holds experts: whatever writes a KV entry must call `reserve_kv` first (`qwen4exp_serve.cuh`), or it fails in
-  `check_reserved`. `lend_kv` is a test hook, no setting for users. A snapshot is also taken at the end of a reply, except on
-  `qwen35` (`ModelInfo::decodes_as_prefill`).
-- **Open since round 2:** `Done` is sent only after that snapshot (21 ms), and a device error in it shows up only in the next
-  request; phase B's Task 1 changes both.
+- **Since round 2 (2026-12-31):** the engine ABI is 7 (6: `keep_above`, `draft_p`; 7: a conversation's state as bytes,
+  `kv_save` to `slot_load`; the engine checks sizes and positions, not contents). Memory of the KV cache that no
+  sequence has reached holds experts: whatever writes a KV entry must call `reserve_kv` first (`qwen4exp_serve.cuh`), or
+  it fails in `check_reserved`. `lend_kv` is a test hook, no setting for users. A snapshot is also taken at the end of a
+  reply, except on `qwen35` (`ModelInfo::decodes_as_prefill`).
+- **Prompts since phase B:** `hyperburn bench --text FILE` takes prompts from a file. Measure with real text: the built-in
+  prompts repeat themselves and hide the cost of the n-gram table. On Windows three more threads read short requests
+  while many wait; experts are read by the first thread only. Compare speeds in alternating old/new pairs, and settle
+  differences below 2 % with counters: the draft policy makes single runs of 128 tokens vary by 3 to 7 %.
+- **Order at the end of a reply:** the server sends `Done`, then calls `PrefixCache::finish`, which takes the snapshot. A device
+  error there unloads the engine. A reply cut by a stop string takes none.
 - **For `git bisect`:** `04af0e7`, `84e2ba6`, `cf60a64` and `f87f9aa` do not build alone; `d3f808b` repairs them.
 - **After M6 (completed & merged):** `perf/v1-targets` (PR #16, `kv8` default), full Hyperburn rename (PR #17–#18),
   `perf/m6-finish` (PR #21, `66.9 tok/s` coding / `83.1 tok/s` 8K server think=off), and C5 (`hyperburn service` +
@@ -325,3 +332,9 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - Planned engine speed round 2 and built its phase A, each task with a review and its measurements, then a review of the
     whole. Merged PR #25 (A1–A4, `6701e17`). Built A5 (experts in unused KV memory) and longer lookup matches; rejected A6 (another
     choice of cached experts), two slot sizes at 256K and fused passes of 7 to 12 columns.
+- **2026-12-31 / 2027-01-01:**
+  - Merged PR #26 (A5, longer lookup matches, `718c4f7`) after the full GPU suites. Built the prompt work of phase B, each part with a
+    review and its measurements: the reply ends before its snapshot, ABI 7, a better split of a prompt's experts between CPU
+    and GPU, outputs by the copy engine, an index four times as fast, n-gram rows read by four threads. Dropped reading
+    experts ahead of their layer: with the usual RAM the
+    GPU hardly waits for the SSD from 750 tokens on.

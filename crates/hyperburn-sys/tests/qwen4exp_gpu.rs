@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
 use hyperburn_sys::engine::{
-    Engine, EngineDesc, EngineError, NativeEngine, RoundIn, RoundKind, RoundOut, Sampling, Snap,
-    Status,
+    Engine, EngineDesc, EngineError, ExpertStats, KvPart, NativeEngine, RoundIn, RoundKind,
+    RoundOut, Sampling, Snap, Status,
 };
 #[cfg(feature = "cuda")]
 use hyperburn_sys::io::{
@@ -435,6 +435,14 @@ impl FailingIo {
 
     fn disarm(&self) {
         self.armed.store(false, Ordering::SeqCst);
+    }
+
+    /// Runs `f` and counts the expert matrices it reads directly, past the queue.
+    fn direct_reads(&self, f: impl FnOnce()) -> i64 {
+        self.arm(i64::MAX);
+        f();
+        self.disarm();
+        i64::MAX - self.countdown.load(Ordering::SeqCst)
     }
 
     /// The queue's `nth` request from now on fails, and all completions come `delay` late.
@@ -941,13 +949,12 @@ fn qwen4exp_pin_refusal_demotes_to_the_file_tier() {
         let sha = prefill_sha(&mut eng, prompt);
         (sha, eng.expert_stats().expect("expert_stats"))
     };
-    // As planned (no limit): RAM-tier hits in the first and the last layer.
+    // As planned (no limit): RAM-tier hits in the first layer of each expert size. A prompt takes places from the later
+    // ones when it has none of their size behind it.
+    let in_every_size = |st: &ExpertStats| [0, 8, 32].iter().all(|&l| st.layer_hits[l][1] > 0);
     let (sha, planned) = run(0);
     assert_eq!(sha, want, "planned placement");
-    assert!(
-        planned.layer_hits[0][1] > 0 && planned.layer_hits[39][1] > 0,
-        "{planned:?}"
-    );
+    assert!(in_every_size(&planned), "{planned:?}");
     assert_eq!(
         (planned.ram_pinned_bytes, planned.ram_pageable_bytes),
         (pl.ram_expert_bytes, 0)
@@ -956,10 +963,7 @@ fn qwen4exp_pin_refusal_demotes_to_the_file_tier() {
     // succeeds, no bit changes.
     let (sha, part) = run(1024);
     assert_eq!(sha, want, "1 GiB pinned");
-    assert!(
-        part.layer_hits[0][1] > 0 && part.layer_hits[39][1] > 0,
-        "{part:?}"
-    );
+    assert!(in_every_size(&part), "{part:?}");
     assert!(part.hits[1] < planned.hits[1], "{part:?} vs {planned:?}");
     assert!(part.hits[2] > planned.hits[2], "{part:?} vs {planned:?}");
     assert!(
@@ -1098,6 +1102,8 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
             want,
             "{fits} MiB"
         );
+        // Before a token is decoded: it may find in RAM what the prompt has read.
+        let after_prompt = eng.expert_stats().expect("expert_stats").layer_hits;
         let next = eng
             .forward(&task.greedy_tokens[..1], task.prompt_tokens.len())
             .expect("forward");
@@ -1111,9 +1117,15 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
         assert!(got <= room, "{fits} MiB: {st:?}");
         assert!(got + LARGEST_EXPERT > room, "{fits} MiB: {st:?}");
         assert_eq!(st.ram_pageable_bytes > 0, fits > 2048, "{fits} MiB: {st:?}");
-        // What is left of the tier is spread over the layers.
-        assert_eq!(st.layer_hits[0][1] > 0, fits > 0, "{fits} MiB: {st:?}");
-        assert_eq!(st.layer_hits[39][1] > 0, fits > 0, "{fits} MiB: {st:?}");
+        // What is left of the tier is spread over the layers. Seen in the first layer of each expert size: a prompt
+        // takes places from the later ones when it has none of their size behind it.
+        for l in [0, 8, 32] {
+            assert_eq!(
+                after_prompt[l][1] > 0,
+                fits > 0,
+                "{fits} MiB, layer {l}: {after_prompt:?}"
+            );
+        }
     }
 }
 
@@ -1149,6 +1161,31 @@ fn vram_missing(before: u64) -> u64 {
             return missing;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// What the CPU computes for a prompt goes to VRAM through a buffer with room for 4,096 outputs of 8 KB, or
+/// for all of a pass if those are fewer. It is part of the VRAM the engine asks for, unless the GPU computes
+/// all experts.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn qwen4exp_counts_the_buffer_of_the_cpus_outputs() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let files = shard_paths();
+    let placement = Placement::new(files.clone());
+    let vram = |pf_cols: i32, expert_compute: i32| {
+        let set = [("pf_cols", pf_cols), ("expert_compute", expert_compute)];
+        desc.vram_bytes_with(&files[0], MAX_SEQ, &tunables(&desc, &set), Some(&placement))
+            .expect("vram_bytes_with")
+    };
+    for (pf_cols, outputs) in [(8192, 4096), (512, 4096), (64, 64 * 8), (16, 0)] {
+        assert_eq!(
+            vram(pf_cols, 1) - vram(pf_cols, 0),
+            outputs * 8192,
+            "pf_cols {pf_cols}"
+        );
     }
 }
 
@@ -4112,6 +4149,46 @@ fn qwen4exp_prompt_passes_do_not_depend_on_their_shape() {
     }
 }
 
+/// One pass over a long prompt leaves the logits and the state that short passes do. In it the CPU computes experts
+/// while routers have yet to run, up to its share of the output buffer, and more of them after the last router: its
+/// layers have more uses on the CPU than that share holds, on average. In the short ones a layer never comes near it.
+///
+/// How many uses the CPU gets depends on the machine. The size of the VRAM cache is therefore fixed, but the speed of
+/// the link and of the CPU is not: where the link is much faster, the count may be lower although nothing is wrong.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn qwen4exp_a_pass_of_6144_tokens_equals_short_ones() {
+    const N: usize = 6144;
+    const EARLY_SHARE: u64 = 2048; // kCpuEarly of the engine
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens: Vec<i32> = all_prompts().into_iter().cycle().take(N).collect();
+    let mut pl = planned_placement(&desc, 8192, &[], None);
+    pl.vram_expert_bytes = pl.vram_expert_bytes.min(3 << 30);
+    let read = |pf_cols: i32, more_than: u64| {
+        let set = [("pf_cols", pf_cols)];
+        let mut eng = create_with_placement(&desc, 8192, &set, &pl);
+        let sha = prefill_sha(&mut eng, &tokens);
+        // Once more, now that the engine has measured how fast the link, the CPU and the GPU are.
+        let before = eng.expert_stats().expect("stats").cpu_uses;
+        assert_eq!(prefill_sha(&mut eng, &tokens), sha, "pf_cols {pf_cols}");
+        let on_cpu = eng.expert_stats().expect("stats").cpu_uses - before;
+        eng.snapshot(0).expect("snapshot");
+        let state = (part_of(&mut eng, 0, N), slot_of(&mut eng, 0));
+        println!("pf_cols {pf_cols}: {on_cpu} uses on the CPU");
+        assert!(
+            on_cpu > more_than,
+            "pf_cols {pf_cols}: {on_cpu} uses on the CPU, not more than {more_than}. With a fast link that may be right"
+        );
+        (sha, state)
+    };
+    let (sha, state) = read(256, 0);
+    let (long_sha, long_state) = read(8192, 40 * EARLY_SHARE);
+    assert_eq!(long_sha, sha, "the logits");
+    assert!(long_state == state, "the state");
+}
+
 /// A VRAM cache with room for a fraction of a layer: blocks take slots from each other, and the CPU computes
 /// more than one buffer of outputs holds.
 #[cfg(feature = "cuda")]
@@ -4137,6 +4214,47 @@ fn qwen4exp_prompt_passes_make_do_with_few_slots() {
                 "{n} tokens at pf_split {pf_split}"
             );
         }
+    }
+}
+
+/// With almost 40 % of the experts on the SSD, a prompt reads them through the queue, into the RAM tier: for the first
+/// layer of each size too, which finds no place of its size among the layers before it. Read directly, they would
+/// come one by one while the GPU waits.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn qwen4exp_prompts_read_no_expert_directly() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let tokens = all_prompts();
+    let set = [("kv_mode", 0)];
+    let pl = planned_placement(&desc, 8192, &set, Some(12 << 30));
+    let on_ssd = pl.expert_tier.iter().filter(|&&t| t == TIER_FILE).count();
+    assert!(
+        on_ssd > 2500,
+        "{on_ssd} experts on the SSD: this test needs a GPU that cannot hold them all"
+    );
+    let io = FailingIo::open(&pl.files);
+    let mut eng = desc
+        .create_with(
+            &pl.files[0],
+            8192,
+            &tunables(&desc, &set),
+            Some(&pl),
+            Some(io.clone()),
+        )
+        .expect("create");
+    // Each prompt leaves other experts in RAM than it found, and so does decoding, whose experts keep their places.
+    for (n, want) in [PROMPT_SHAS[3], PROMPT_SHAS[2], PROMPT_SHAS[3]] {
+        let before = eng.expert_stats().expect("stats").hits[2];
+        let direct = io.direct_reads(|| {
+            assert_eq!(prefill_sha(&mut eng, &tokens[..n]), want, "{n} tokens");
+        });
+        let from_files = eng.expert_stats().expect("stats").hits[2] - before;
+        println!("{n} tokens: {from_files} uses from the files, {direct} matrices read directly");
+        assert!(from_files > 0, "{n} tokens");
+        assert_eq!(direct, 0, "{n} tokens");
+        greedy(&mut eng, &tokens[..n], 128);
     }
 }
 
@@ -5659,6 +5777,400 @@ fn an_end_snapshot_survives_the_eviction_of_its_block() {
         );
         assert_eq!(tiered, untiered, "kv_mode {mode}: not as without tiers");
     }
+}
+
+/// The state of `e` for positions `[from, to)`, as bytes.
+#[cfg(feature = "cuda")]
+fn part_of(e: &mut NativeEngine, from: usize, to: usize) -> Vec<u8> {
+    let mut part = vec![0; e.kv_bytes(from, to).expect("kv_bytes")];
+    e.kv_save(from, to, &mut part).expect("kv_save");
+    part
+}
+
+/// A snapshot slot of `e`, as bytes.
+#[cfg(feature = "cuda")]
+fn slot_of(e: &mut NativeEngine, slot: usize) -> Vec<u8> {
+    let mut state = vec![0; e.info().slot_bytes];
+    e.slot_save(slot, &mut state).expect("slot_save");
+    state
+}
+
+/// A conversation as it was saved: a prompt read and 300 tokens decoded after it.
+#[cfg(feature = "cuda")]
+struct Saved {
+    /// Its tokens, and the one chosen last, which was not fed.
+    seq: Vec<i32>,
+    /// What attention keeps, saved at once at the end, and in parts as the conversation grew.
+    whole: Vec<u8>,
+    parts: Vec<(usize, usize, Vec<u8>)>,
+    /// The state at its end, and a snapshot amid the prompt.
+    end: Vec<u8>,
+    amid: Vec<u8>,
+}
+
+#[cfg(feature = "cuda")]
+impl Saved {
+    const PROMPT: usize = 6003;
+    const END: usize = Self::PROMPT + 300;
+    const AMID: usize = 2102;
+
+    fn of(e: &mut NativeEngine, text: &[i32]) -> Self {
+        // Parts end inside a block of 4 positions, after the prompt and between two rounds, and so does the whole.
+        const LATER: usize = Saved::PROMPT + 147;
+        const _: () = assert!(Saved::PROMPT % 4 == 3 && LATER % 4 == 2 && Saved::END % 4 == 3);
+        const _: () = assert!(Saved::AMID % 4 == 2);
+        let snap = Snap {
+            pos: Self::AMID,
+            slot: 1,
+        };
+        let prompt = &text[..Self::PROMPT];
+        let first = e.prefill(prompt, 0, &[snap], false).expect("prefill").first;
+        let mut seq = [prompt, &[first]].concat();
+        let mut parts = vec![(0, Self::PROMPT, part_of(e, 0, Self::PROMPT))];
+        for end in [LATER, Self::END] {
+            decode_by_turns(e, &mut seq, end);
+            let from = parts[parts.len() - 1].1 / 4 * 4;
+            parts.push((from, end, part_of(e, from, end)));
+        }
+        e.snapshot(0).expect("snapshot");
+        Self {
+            seq,
+            whole: part_of(e, 0, Self::END),
+            parts,
+            end: slot_of(e, 0),
+            amid: slot_of(e, 1),
+        }
+    }
+
+    fn whole(&self) -> Vec<KvPart<'_>> {
+        vec![KvPart {
+            from: 0,
+            to: Self::END,
+            data: &self.whole,
+        }]
+    }
+
+    fn parts(&self) -> Vec<KvPart<'_>> {
+        self.parts
+            .iter()
+            .map(|(from, to, data)| KvPart {
+                from: *from,
+                to: *to,
+                data,
+            })
+            .collect()
+    }
+
+    /// Gives `e` the conversation back.
+    fn take_back(&self, e: &mut NativeEngine, parts: &[KvPart]) {
+        e.kv_load(&self.seq[..Self::END], parts).expect("kv_load");
+        // Not the slot it came from.
+        e.slot_load(2, Self::END, &self.end).expect("slot_load");
+        e.restore(2).expect("restore");
+    }
+}
+
+/// What an engine that holds `seq` but for its last token does for 64 more: the logits after that token, a long chain
+/// of drafts and how sure the draft layer is of them, the tokens, and the logits at the end. The first pass completes
+/// the block of 4 positions that is open.
+#[cfg(feature = "cuda")]
+fn goes_on(
+    e: &mut NativeEngine,
+    seq: &[i32],
+    start: usize,
+) -> (String, Vec<i32>, Vec<u32>, Vec<i32>, String) {
+    let pf = e.prefill(seq, start, &[], true).expect("prefill");
+    let out = mtp_round(e, pf.first, DRAFTS).expect("round");
+    let n = right_columns(&out);
+    e.commit(n).expect("commit");
+    let mut seq = [seq, &[pf.first], &out.target[..n]].concat();
+    let end = seq.len() + 64;
+    decode_by_turns(e, &mut seq, end);
+    let last = e.prefill(&seq, end, &[], true).expect("prefill");
+    (
+        sha_logits(&pf.logits.expect("logits")),
+        out.draft,
+        out.draft_p.iter().map(|p| p.to_bits()).collect(),
+        seq,
+        sha_logits(&last.logits.expect("logits")),
+    )
+}
+
+/// A conversation that was saved, pushed out by others and taken back goes on with the bits of one that stayed: its
+/// logits, its drafts and its tokens, whether it comes in one part or in those saved while it grew. That goes for every
+/// format of the KV cache, with the cache in RAM as without, and from one engine to the next.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn a_conversation_taken_back_equals_one_that_stayed() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    const MAX_SEQ: usize = 6800;
+    let other: Vec<i32> = text[OTHER_FROM..]
+        .iter()
+        .cycle()
+        .take(6600)
+        .copied()
+        .collect();
+    // kv_mode, and the least kv_vram_mib that the engine takes.
+    for (mode, mib) in [(0, 89), (1, 45), (2, 36)] {
+        let mut before: Option<(Saved, _, String)> = None;
+        for kv_vram_mib in [0, mib] {
+            let at = format!("kv_mode {mode}, kv_vram_mib {kv_vram_mib}");
+            let set = [("kv_mode", mode), ("kv_vram_mib", kv_vram_mib)];
+            let pl = planned_placement(&desc, MAX_SEQ, &set, Some(8 << 30));
+            let mut eng = create_with_placement(&desc, MAX_SEQ, &set, &pl);
+            let format = eng.info().state_format.clone();
+            let s = Saved::of(&mut eng, &text);
+            let want = goes_on(&mut eng, &s.seq, Saved::END);
+
+            eng.prefill(&other, 0, &[], false).expect("another one");
+            s.take_back(&mut eng, &s.whole());
+            assert!(
+                part_of(&mut eng, 0, Saved::END) == s.whole,
+                "{at}: as loaded"
+            );
+            assert_eq!(goes_on(&mut eng, &s.seq, Saved::END), want, "{at}: whole");
+
+            // After a short one, experts lie where the KV entries go.
+            greedy(&mut eng, &text[TAIL_FROM..TAIL_FROM + 200], 48);
+            s.take_back(&mut eng, &s.parts());
+            assert!(
+                part_of(&mut eng, 0, Saved::END) == s.whole,
+                "{at}: in parts"
+            );
+            assert_eq!(
+                goes_on(&mut eng, &s.seq, Saved::END),
+                want,
+                "{at}: in parts"
+            );
+
+            // The state amid the prompt goes with the same KV entries.
+            let next = branch(&text, Saved::AMID, TAIL_FROM, READ_ON);
+            let fresh = logits_from(&mut eng, &next, 0);
+            eng.prefill(&other, 0, &[], false).expect("another one");
+            eng.kv_load(&s.seq[..Saved::END], &s.whole())
+                .expect("kv_load");
+            eng.slot_load(3, Saved::AMID, &s.amid).expect("slot_load");
+            eng.restore(3).expect("restore");
+            // All of the conversation is still held, and can be saved, until something is written there.
+            assert!(
+                part_of(&mut eng, 0, Saved::END) == s.whole,
+                "{at}: from amid"
+            );
+            assert!(
+                logits_from(&mut eng, &next, Saved::AMID) == fresh,
+                "{at}: amid"
+            );
+
+            // What the engine before has saved, which had no KV in RAM.
+            if let Some((s, want, its_format)) = &before {
+                assert_eq!(&format, its_format);
+                s.take_back(&mut eng, &s.parts());
+                assert_eq!(
+                    &goes_on(&mut eng, &s.seq, Saved::END),
+                    want,
+                    "{at}: not its own"
+                );
+            }
+            println!("{at}: {} MiB as {format}", s.whole.len() >> 20);
+            before = Some((s, want, format));
+        }
+    }
+}
+
+/// After `kv_load` the engine holds the tokens and no slot, and goes on from nothing but a slot that is loaded, or from
+/// the beginning.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn kv_load_drops_all_slots() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    const N: usize = 101;
+    let snaps = [Snap { pos: 30, slot: 0 }, Snap { pos: 60, slot: 1 }];
+    eng.prefill(&text[..N], 0, &snaps, false).expect("prefill");
+    eng.snapshot(2).expect("snapshot");
+    let (kv, state) = (part_of(&mut eng, 0, N), slot_of(&mut eng, 2));
+    let want = logits_from(&mut eng, &text[..N + 1], N);
+    eng.restore(2).expect("restore");
+    eng.forward(&text[N..N + 1], N).expect("forward");
+    round(&mut eng, text[N + 1], &text[N + 2..N + 5]).expect("round"); // kv_load ends it
+    let whole = KvPart {
+        from: 0,
+        to: N,
+        data: &kv,
+    };
+    eng.kv_load(&text[..N], &[whole]).expect("kv_load");
+    for slot in 0..3 {
+        invalid(eng.restore(slot));
+        invalid(eng.slot_save(slot, &mut vec![0; state.len()]));
+    }
+    invalid(eng.forward(&text[N..N + 1], N).map(drop));
+    invalid(round(&mut eng, text[N], &[]).map(drop));
+    invalid(eng.commit(1));
+    invalid(eng.snapshot(0));
+    invalid(eng.prefill(&text[..N + 1], N, &[], false).map(drop));
+    assert!(part_of(&mut eng, 0, N) == kv, "what it holds can be saved");
+    eng.slot_load(0, N, &state).expect("slot_load");
+    eng.restore(0).expect("restore");
+    invalid(round(&mut eng, text[N], &[]).map(drop)); // as after any restore
+    assert!(logits_from(&mut eng, &text[..N + 1], N) == want);
+    eng.kv_load(&text[..N], &[whole]).expect("kv_load");
+    assert!(logits_from(&mut eng, &text[..N + 1], 0) == want, "from 0");
+}
+
+/// A conversation comes back into memory that holds experts, or that background copies are still bringing them to. No
+/// copy ends up over its keys and values, and nobody computes with what is left of the experts there.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn kv_load_takes_lent_memory_back() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    // As in a_copy_under_way_never_lands_in_the_kv_cache: a step after a short prompt fills all slots.
+    let max_seq = 256 + LENT_POSITIONS;
+    let set = [("promote_max", 256), ("pf_split", 2)];
+    let mut eng = create_lending(&desc, max_seq, 96, &set);
+    let n = max_seq - 51;
+    eng.prefill(&text[..n], 0, &[], false).expect("prefill");
+    eng.snapshot(0).expect("snapshot");
+    let (kv, state) = (part_of(&mut eng, 0, n), slot_of(&mut eng, 0));
+    let want = logits_from(&mut eng, &text[..n + 30], n);
+
+    eng.set_tunables(&tunables(&desc, &set))
+        .expect("empty slots");
+    let short = &text[TAIL_FROM..TAIL_FROM + 251];
+    let step = |eng: &mut NativeEngine| {
+        eng.prefill(&short[..250], 0, &[], false).expect("prefill");
+        let before = eng.expert_stats().expect("stats").promoted;
+        let logits = logits_from(eng, short, 250);
+        (logits, eng.expert_stats().expect("stats").promoted - before)
+    };
+    let (want_short, promoted) = step(&mut eng);
+    assert!(promoted > 118, "{promoted} copies");
+    let whole = [KvPart {
+        from: 0,
+        to: n,
+        data: &kv,
+    }];
+    eng.kv_load(&text[..n], &whole).expect("kv_load");
+    // The same step again leaves the memory behind it to its experts.
+    assert!(step(&mut eng).0 == want_short, "a short text");
+    eng.kv_load(&text[..n], &whole).expect("kv_load");
+    eng.slot_load(0, n, &state).expect("slot_load");
+    eng.restore(0).expect("restore");
+    assert!(logits_from(&mut eng, &text[..n + 30], n) == want);
+    eng.restore(0).expect("restore");
+    assert!(part_of(&mut eng, 0, n) == kv);
+}
+
+/// State that does not fit is refused, and the engine goes on as if nobody had asked.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+fn state_that_does_not_fit_is_refused() {
+    let _g = gpu();
+    let desc = qwen4exp();
+    let text = all_prompts();
+    let pl = planned_placement(&desc, MAX_SEQ, &[], Some(4 << 30));
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[], &pl);
+    let invalid = |r: Result<(), EngineError>| assert_eq!(r.unwrap_err().status, Status::Invalid);
+    const N: usize = 101;
+    let tokens = &text[..N];
+    let snap = [Snap { pos: 30, slot: 1 }];
+    eng.prefill(tokens, 0, &snap, false).expect("prefill");
+    eng.snapshot(0).expect("snapshot");
+    let (a, b) = (part_of(&mut eng, 0, 50), part_of(&mut eng, 48, N));
+    let state = slot_of(&mut eng, 0);
+
+    for (from, to) in [(1, 9), (2, N), (8, 8), (12, 8), (0, MAX_SEQ + 1)] {
+        invalid(eng.kv_bytes(from, to).map(drop));
+        invalid(eng.kv_save(from, to, &mut [0; 64]));
+    }
+    let more = eng.kv_bytes(0, N + 1).expect("kv_bytes");
+    invalid(eng.kv_save(0, N + 1, &mut vec![0; more])); // it holds N
+    invalid(eng.kv_save(0, N, &mut vec![0; more]));
+    invalid(eng.slot_save(0, &mut vec![0; state.len() - 1]));
+    invalid(eng.slot_save(2, &mut vec![0; state.len()])); // empty
+    invalid(eng.slot_save(99, &mut vec![0; state.len()]));
+    invalid(eng.slot_load(2, N, &state[1..]));
+    invalid(eng.slot_load(99, N, &state));
+    for pos in [0, 30, N - 1, N + 1] {
+        invalid(eng.slot_load(2, pos, &state)); // it is the state after N
+    }
+
+    let part = |from, to, data| KvPart { from, to, data };
+    let (a, b) = (part(0, 50, &a[..]), part(48, N, &b[..]));
+    let outside = [&tokens[..N - 1], &[eng.info().vocab as i32]].concat();
+    for (tokens, parts) in [
+        (tokens, &[][..]),
+        (tokens, &[a]),
+        (tokens, &[b]),
+        (tokens, &[b, a]),
+        (tokens, &[a, b, b]),
+        (tokens, &[a, part(48, N, &b.data[1..])]),
+        (tokens, &[a, part(52, N, b.data)]),
+        (tokens, &[a, part(50, N, b.data)]),
+        (&tokens[..N - 1], &[a, b]),
+        (&text[..N + 1], &[a, b]),
+        (&outside, &[a, b]),
+        (&[], &[]),
+    ] {
+        invalid(eng.kv_load(tokens, parts));
+    }
+
+    // Nothing of this touched the sequence or a slot, nor does a round that waits for its commit allow any of it.
+    let g = eng.forward(&text[N..N + 1], N).expect("forward")[0];
+    round(&mut eng, g, &text[OTHER_FROM..OTHER_FROM + 5]).expect("round");
+    invalid(eng.kv_save(48, N, &mut vec![0; b.data.len()]));
+    invalid(eng.slot_load(2, N, &state));
+    eng.commit(1).expect("commit");
+    invalid(eng.kv_save(0, N + 3, &mut vec![0; eng.kv_bytes(0, N + 3).unwrap()])); // rejected
+    eng.snapshot(2).expect("snapshot");
+
+    // The drafts of a round that was never committed are not held once it is taken back. What was committed is.
+    let past = eng.kv_bytes(0, N + 3).expect("kv_bytes");
+    let held = part_of(&mut eng, 0, N + 2);
+    round(&mut eng, text[7], &text[..5]).expect("round");
+    eng.restore(0).expect("restore");
+    invalid(eng.kv_save(0, N + 3, &mut vec![0; past]));
+    assert!(part_of(&mut eng, 0, N + 2) == held);
+    eng.restore(2).expect("restore");
+    // Nor do they give a longer snapshot its prefix back. The round can still be committed after that.
+    eng.restore(0).expect("restore");
+    eng.forward(&text[N..N + 1], N).expect("forward");
+    round(&mut eng, g, &text[..3]).expect("round");
+    invalid(eng.restore(2));
+    eng.commit(1).expect("commit");
+    let seq = [&text[..N + 1], &[g], &text[TAIL_FROM..TAIL_FROM + 40]].concat();
+    let got = logits_from(&mut eng, &seq, N + 2);
+    assert!(got == logits_from(&mut eng, &seq, 0));
+
+    eng.prefill(tokens, 0, &snap, false).expect("prefill");
+    eng.snapshot(0).expect("snapshot");
+    eng.restore(1).expect("restore");
+    eng.restore(0).expect("restore");
+    let next = branch(&text, N, TAIL_FROM, 40);
+    let got = logits_from(&mut eng, &next, N);
+    assert!(got == logits_from(&mut eng, &next, 0));
+
+    // Without a slot nothing could go on from a loaded KV cache.
+    drop(eng);
+    let mut eng = create_with_placement(&desc, MAX_SEQ, &[("snapshot_slots", 0)], &pl);
+    assert_eq!(
+        (eng.info().slot_bytes, eng.info().state_format.as_str()),
+        (0, "")
+    );
+    eng.prefill(tokens, 0, &[], false).expect("prefill");
+    let e = eng.kv_bytes(0, N).expect_err("no slots");
+    assert_eq!(e.status, Status::Unsupported, "{e}");
 }
 
 /// Task 12: measure decode speed at 32K vs 256K with RAM-tiered fp16 KV cache.

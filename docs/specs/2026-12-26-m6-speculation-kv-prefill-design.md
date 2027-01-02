@@ -102,20 +102,40 @@ results (about 35 KB per column) are kept for all columns.
   later blocks, the host already knows what the first ones chose.
 - **Split** (`pf_split` 1). An expert in VRAM is computed there. Of the missing ones the link takes the most used and
   the CPU the least used, both from the first router of a layer on. What is left after the last router is divided so
-  that both finish together, from the time of a copy (measured at create) and of the CPU (an average while running). An
-  output of the CPU is 8 KB. `pf_split` 0 copies all, 2 computes all missing ones on the CPU, for tests.
+  that both finish together, from the time of a copy (measured at create) and of the CPU (an average while running).
+  `pf_split` 0 copies all, 2 computes all missing ones on the CPU, for tests.
+- **The CPU's outputs.** An output is 8 KB, and a buffer holds 4,096 of them for a layer. Before the last router the CPU
+  fills half of it at most: with no place left, the link would have to take all that is still missing while the CPU has
+  nothing to do (with the limit 6,144 tokens take 16 % less time). The copy engine brings the outputs to a buffer of
+  32 MiB in VRAM, and the split counts them as work of the link. That buffer is part of the scratch memory that a pass
+  borrows from the slots, so decoding has as many slots as without it. There are two exceptions, where the scratch has
+  memory of its own: with a cache of fewer than 256 slots the 32 MiB are missing from it for good (some 17 slots), and
+  with every expert in VRAM they are allocated but never used. It holds one layer's outputs: those of the next are sent
+  once the GPU has taken the last block's. Until 2027-01 a kernel read them over PCIe. The GPU could do nothing else
+  meanwhile, and prompts of 750 tokens and more took 1 to 7 % longer.
 - **Slots.** There is no ring of its own. Copies go through the 256 slots of the VRAM cache that are worth least,
   reckoned again after each layer. An expert's worth is its count as if the prompt had been decoded token by token, plus
   its share of the whole prompt. When the same text was read once more, the tokens decoded next found more experts in
   VRAM than without that. For new text it was not measured.
 - **Copy engine.** It takes commands in the order they were queued, whatever their stream. A queued copy that waits for
-  a kernel holds up all experts behind it. So the router's results and the CPU's inputs and outputs go by kernels that
-  access pinned memory. Three copies still wait for kernels: a block's embedding rows (layer 0), its n-gram rows (layer
-  1), and an expert's whose slot is still read, which is only taken after a layer's last router.
+  a kernel holds up all experts behind it. So the router's results and the CPU's inputs go by kernels that access
+  pinned memory. The CPU's outputs go by copies. Four copies still wait for kernels: a block's embedding rows (layer 0),
+  its n-gram rows (layer 1), an expert's whose slot is still read, which is only taken after a layer's last router, and
+  the CPU's outputs of a layer that has more than 4,096. Those are computed in rounds, and a round's wait until the GPU
+  has taken those of the round before.
 - The sum of a column's 8 experts keeps its order, so the bits do not change.
 
 Tried and slower: copies for the next layer before its router has run, four or more blocks for a short prompt, and
 hybrid passes of 16 columns for prompts of 48 columns or more (up to 32 there is no difference).
+
+Tried and not built (2027-01): reading experts from the SSD a layer before their router has run. The read queue already
+fetches them while the GPU is busy with other blocks.
+- **26 % of the experts on the SSD:** prompts of 750, 1,500 and 6,144 tokens took as long as before, those of 150 and
+  300 tokens 2 % less.
+- **42 %:** 150, 300 and 750 tokens took 9, 4 and 2 % less time, 1,500 and 6,144 tokens less than 1 %.
+- **A perfect guess** of the next layer's experts saved nothing from 750 tokens on, at either share. But only two tokens
+  were decoded between those prompts. After 128 decoded tokens a prompt of 750 waits some 40 ms for reads with 42 % on the
+  SSD, and there a good guess may save more.
 
 ### 4.4 Saved state
 

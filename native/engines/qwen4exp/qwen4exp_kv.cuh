@@ -68,6 +68,36 @@ __host__ __device__ constexpr size_t kv_block_bytes(int mode) {
     return mode == kKvFp16 ? kKvFp16BlockBytes : (mode == kKv8 ? kKv8BlockBytes : kKvK8V4BlockBytes);
 }
 
+// The arrays of a format, in the order they have in a packed block: bytes per position, and where the array begins in
+// the block. `bytes` 0: the format has fewer.
+struct KvField {
+    size_t bytes, in_block;
+};
+constexpr int kKvMaxFields = 4;
+
+constexpr KvField kv_field(int mode, int i) {
+    constexpr size_t half = sizeof(__half);
+    constexpr size_t vq4 = kHkv * kV4WordsPerHead * sizeof(uint32_t), vs4 = kHkv * kV4GroupsPerHead * 2 * half;
+    constexpr size_t bytes[3][kKvMaxFields] = {
+        {kHkv * kHd * half, kHkv * kHd * half, 0, 0},        // kc, vc
+        {kHkv * kHd, kHkv * kHd, kHkv * half, kHkv * half},  // kq, vq, ks, vs
+        {kHkv * kHd, vq4, vs4, kHkv * half},                 // kq, vq4, vs4, ks
+    };
+    size_t at = 0;
+    for (int j = 0; j < i; ++j) at += bytes[mode][j] * kIdxPool;
+    return {bytes[mode][i], at};
+}
+
+constexpr size_t kv_position_bytes(int mode) {
+    size_t n = 0;
+    for (int i = 0; i < kKvMaxFields; ++i) n += kv_field(mode, i).bytes;
+    return n;
+}
+
+static_assert(kv_position_bytes(kKvFp16) * kIdxPool == kKvFp16BlockBytes);
+static_assert(kv_position_bytes(kKv8) * kIdxPool == kKv8BlockBytes);
+static_assert(kv_position_bytes(kKvK8V4) * kIdxPool == kKvK8V4BlockBytes);
+
 struct KvView {
     const __half* kc = nullptr;
     const __half* vc = nullptr;

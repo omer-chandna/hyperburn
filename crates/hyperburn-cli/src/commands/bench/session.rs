@@ -87,6 +87,8 @@ fn ask<E: Engine>(
         sampling: None,
     };
     let got = cache.generate(engine, &req, &snaps, &mut |_| ControlFlow::Continue(()))?;
+    // Part of no turn's time, as in the server, which sends the reply first.
+    cache.finish(engine)?;
     if got.out.tokens.len() < 2 {
         bail!(
             "a session turn produced {} token(s); a speed needs at least 2",
@@ -111,14 +113,18 @@ pub(super) struct SessionReport {
 }
 
 impl SessionReport {
-    /// What is printed after the turns.
-    pub(super) fn summary(&self) -> String {
-        format!(
-            "session summary: follow-up {:.1} ms | switch {:.1} ms\n\
-             The decode speeds above are higher than in real use: this suite's text repeats itself, so more drafts are \
-             right. Compare the prompt times.",
+    /// What is printed after the turns. repeats: they were made of the built-in text.
+    pub(super) fn summary(&self, repeats: bool) -> String {
+        let times = format!(
+            "session summary: follow-up {:.1} ms | switch {:.1} ms",
             self.followup_ms, self.switch_ms
-        )
+        );
+        if !repeats {
+            return times;
+        }
+        times
+            + "\nThe decode speeds above are higher than in real use: this suite's text repeats itself, so more \
+               drafts are right. Compare the prompt times."
     }
 }
 
@@ -270,6 +276,7 @@ pub(super) fn run_agent_suite<E: Engine>(
                 sampling: None,
             };
             let got = cache.generate(engine, &req, snaps, &mut |_| ControlFlow::Continue(()))?;
+            cache.finish(engine)?;
             if got.out.tokens.len() < 2 {
                 bail!(
                     "agent turn `{name}` produced {} token(s); a speed needs at least 2",
@@ -416,8 +423,10 @@ mod tests {
             followup_ms: 409.6,
             switch_ms: 6884.9,
         };
+        let times = "session summary: follow-up 409.6 ms | switch 6884.9 ms";
+        assert_eq!(rep.summary(false), times);
         assert_eq!(
-            rep.summary(),
+            rep.summary(true),
             "session summary: follow-up 409.6 ms | switch 6884.9 ms\n\
              The decode speeds above are higher than in real use: this suite's text repeats itself, so more drafts are \
              right. Compare the prompt times."
@@ -434,6 +443,8 @@ mod tests {
         assert_eq!(one.prompt, first);
         assert_eq!(one.reply, out.tokens);
         assert_eq!(one.reply.len(), 8);
+        // The state at the end of the reply is saved before the next turn's time begins.
+        assert!(cache.slot_lens().contains(&Some(64 + 7)));
         let (two, (_, n_prompt, _)) =
             ask(&mut eng, &mut cache, Some(&one), &new, 8).expect("turn 2");
         assert_eq!(two.prompt, [first, out.tokens, new].concat());

@@ -1,7 +1,8 @@
 //! The portable backend: `depth` threads, each reading one request at a time with [`DirectFile`].
 
 use super::{
-    AbortOnPanic, Backend, Completion, PIECE, Request, Shared, Started, cancelled, past_the_end,
+    AbortOnPanic, Backend, Completion, PIECE, Request, Shared, Started, State, cancelled,
+    past_the_end,
 };
 use crate::{AlignedBuf, DirectFile};
 use std::io;
@@ -16,7 +17,7 @@ struct Pool {
 }
 
 impl Backend for Pool {
-    fn wake(&self, all: bool) -> io::Result<()> {
+    fn wake(&self, _st: &State, all: bool) -> io::Result<()> {
         if all {
             self.work.notify_all();
         } else {

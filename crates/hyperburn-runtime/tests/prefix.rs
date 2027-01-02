@@ -7,7 +7,10 @@ use hyperburn_runtime::{
     CachedGen, Finish, GenOutput, GenRequest, PrefixCache, Reuse, RuntimeError, generate,
     snap_points,
 };
-use hyperburn_sys::engine::{Engine, NativeEngine, Snap, builtin_engines};
+use hyperburn_sys::engine::{
+    Engine, EngineError, ModelInfo, NativeEngine, Prefill, RoundIn, RoundOut, Sampling, Snap,
+    builtin_engines,
+};
 
 mod common;
 
@@ -58,9 +61,11 @@ fn cached(
     prompt: &[i32],
     pts: &[usize],
 ) -> CachedGen {
-    cache
+    let got = cache
         .generate(e, &req(prompt, 16), pts, &mut |_| ControlFlow::Continue(()))
-        .expect("generate through the cache")
+        .expect("generate through the cache");
+    cache.finish(e).expect("the end of the reply");
+    got
 }
 
 /// The tokens a fresh engine generates for `prompt`, with no cache.
@@ -79,6 +84,54 @@ fn ended(prompt: usize, tokens: &[i32]) -> GenOutput {
         stats: Default::default(),
         kept: (!tokens.is_empty()).then_some(prompt + tokens.len()),
     }
+}
+
+/// An engine that does nothing but take snapshots, for plans that none runs.
+struct Saves;
+
+impl Engine for Saves {
+    fn info(&self) -> &ModelInfo {
+        unimplemented!()
+    }
+    fn prefill(
+        &mut self,
+        _: &[i32],
+        _: usize,
+        _: &[Snap],
+        _: bool,
+    ) -> Result<Prefill, EngineError> {
+        unimplemented!()
+    }
+    fn forward(&mut self, _: &[i32], _: usize) -> Result<Vec<i32>, EngineError> {
+        unimplemented!()
+    }
+    fn round(&mut self, _: &RoundIn) -> Result<RoundOut, EngineError> {
+        unimplemented!()
+    }
+    fn commit(&mut self, _: usize) -> Result<(), EngineError> {
+        unimplemented!()
+    }
+    fn snapshot(&mut self, _: usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn restore(&mut self, _: usize) -> Result<(), EngineError> {
+        unimplemented!()
+    }
+    fn drop_slot(&mut self, _: usize) -> Result<(), EngineError> {
+        unimplemented!()
+    }
+    fn profile(&mut self) -> Result<Vec<(f32, i32)>, EngineError> {
+        unimplemented!()
+    }
+    fn set_sampling(&mut self, _: Option<Sampling>) -> Result<(), EngineError> {
+        unimplemented!()
+    }
+}
+
+/// The generation planned as `reuse` succeeded with `out`, and the state at its end is saved.
+fn save(cache: &mut PrefixCache, ids: &[i32], reuse: &Reuse, out: &GenOutput) {
+    cache.committed(ids, reuse, out);
+    cache.finish(&mut Saves).expect("a snapshot");
 }
 
 /// The lengths of the prefixes the slots hold: the points of the prompts, and the end of the last reply.
@@ -181,7 +234,7 @@ fn lru_evicts_oldest() {
     let r1 = cache.plan(&p1, &[3, 6, 9]);
     assert_eq!(r1.restore, None);
     assert_eq!(r1.snaps.len(), 3);
-    cache.committed(&p1, &r1, &ended(p1.len(), &[]));
+    save(&mut cache, &p1, &r1, &ended(p1.len(), &[]));
     assert_eq!(held(&cache), [3, 6, 9]);
 
     // Restores the 9-slot (now the newest) and has to evict for 12: slot 6 is the oldest that is
@@ -197,7 +250,7 @@ fn lru_evicts_oldest() {
         None,
         "the slot is forgotten when it is overwritten"
     );
-    cache.committed(&p2, &r2, &ended(p2.len(), &[]));
+    save(&mut cache, &p2, &r2, &ended(p2.len(), &[]));
     assert_eq!(held(&cache), [3, 9, 12]);
     assert_eq!(
         r1.snaps.iter().find(|s| s.slot == evicted).map(|s| s.pos),
@@ -214,7 +267,7 @@ fn lru_evicts_oldest() {
         r1.snaps.iter().find(|s| s.slot == evicted).map(|s| s.pos),
         Some(3)
     );
-    cache.committed(&p3, &r3, &ended(p3.len(), &[]));
+    save(&mut cache, &p3, &r3, &ended(p3.len(), &[]));
     assert_eq!(held(&cache), [9, 12, 15]);
 }
 
@@ -237,7 +290,7 @@ fn toy_restore_equals_fresh() {
         ..req(&p2, 24)
     };
     let got = generate(&mut e, &planned, &mut |_| ControlFlow::Continue(())).expect("generate");
-    cache.committed(&p2, &reuse, &got);
+    save(&mut cache, &p2, &reuse, &got);
 
     let mut f = toy();
     let want = generate(&mut f, &req(&p2, 24), &mut |_| ControlFlow::Continue(())).expect("fresh");
@@ -329,7 +382,7 @@ fn four_slots_serve_an_agent() {
                 ids.extend(toks(100 + seed, 3));
                 let reuse = cache.plan(&ids, &[system, after_user, prompt]);
                 let reply = toks(200 + seed, 15);
-                cache.committed(&ids, &reuse, &ended(ids.len(), &reply));
+                save(&mut cache, &ids, &reuse, &ended(ids.len(), &reply));
                 found.push((reuse.start, ids.len()));
                 ids.extend(&reply[if same(step) { 0 } else { 9 }..]);
                 ids.extend(toks(400 + seed, 5));
@@ -377,7 +430,7 @@ fn the_end_of_a_reply_takes_a_slot_nothing_needs() {
         ids.extend(toks(2, new));
         let reuse = cache.plan(&ids, points);
         let before = cache.slot_lens();
-        cache.committed(&ids, &reuse, &ended(ids.len(), &toks(3, 10)));
+        save(cache, &ids, &reuse, &ended(ids.len(), &toks(3, 10)));
         ids.extend(toks(3, 10));
         (reuse, before)
     };
@@ -398,11 +451,11 @@ fn the_end_of_a_reply_takes_a_slot_nothing_needs() {
     let mut cache = PrefixCache::new(3);
     let p = toks(5, 60);
     let r = cache.plan(&p[..30], &[10, 20]);
-    cache.committed(&p[..30], &r, &ended(30, &toks(6, 10)));
+    save(&mut cache, &p[..30], &r, &ended(30, &toks(6, 10)));
     let reply = r.end;
     let r = cache.plan(&p[..50], &[20]);
     assert_eq!((r.start, r.end), (20, reply));
-    cache.committed(&p[..50], &r, &ended(50, &p[50..]));
+    save(&mut cache, &p[..50], &r, &ended(50, &p[50..]));
     assert_eq!(held(&cache), [10, 20, 60]);
 
     // All are valid, and the restored one is a point: the one used longest ago goes, or else the restored one if this
@@ -411,7 +464,7 @@ fn the_end_of_a_reply_takes_a_slot_nothing_needs() {
     let mut points = PrefixCache::new(3);
     let r = points.plan(&p, &[10, 20, 30]);
     assert_eq!(r.end, None, "the points come first");
-    points.committed(&p, &r, &ended(60, &[]));
+    save(&mut points, &p, &r, &ended(60, &[]));
     let oldest = points.slot_lens().iter().position(|&n| n == Some(10));
     assert_eq!(points.clone().plan(&same, &[20]).end, oldest);
     let r = points.clone().plan(&same, &[10, 20]);
@@ -421,7 +474,7 @@ fn the_end_of_a_reply_takes_a_slot_nothing_needs() {
     // The same for a restored end of a reply: it stays if it is one of this request's points.
     let mut one = PrefixCache::new(1);
     let r = one.plan(&p[..30], &[]);
-    one.committed(&p[..30], &r, &ended(30, &p[30..40]));
+    save(&mut one, &p[..30], &r, &ended(30, &p[30..40]));
     let r = one.clone().plan(&p, &[]);
     assert_eq!((r.start, r.end), (40, Some(0)));
     assert_eq!(one.clone().plan(&p, &[40]).end, None);
@@ -726,7 +779,7 @@ fn prefix_cache_points_survive_followups() {
         if let Some(slot) = reuse.restore {
             assert!(cache.slot_lens()[slot] == Some(reuse.start));
         }
-        cache.committed(a, &reuse, &ended(a.len(), &[]));
+        save(&mut cache, a, &reuse, &ended(a.len(), &[]));
     }
     assert!(held(&cache).iter().all(|&l| l > 0));
 }

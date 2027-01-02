@@ -23,7 +23,8 @@ pub struct Reuse {
     pub start: usize,
     /// Snapshots the prefill takes, strictly inside `(start, prompt.len())`, increasing.
     pub snaps: Vec<Snap>,
-    /// Slot for the state at the end of the generation (see [`GenOutput::kept`]).
+    /// Slot for the state at the end of the generation. The generation does not wait for that snapshot: whoever asked
+    /// for it takes it afterwards, if [`GenOutput::kept`] says that there is something to keep.
     pub end: Option<usize>,
 }
 
@@ -89,12 +90,12 @@ pub struct GenOutput {
     pub finish: Finish,
     /// Restore plus prefill, up to the first token.
     pub prompt_ms: f64,
-    /// From the first token to the last, `on_tokens` included, the snapshot of [`Reuse::end`] not.
+    /// From the first token to the last, `on_tokens` included.
     pub decode_ms: f64,
     pub stats: SpecStats,
-    /// How many tokens of prompt + output the slot [`Reuse::end`] now holds: all of them after [`Finish::Stop`] (the
-    /// stop token is not among them), one less otherwise, as the engine has not read the last one. `None` if no
-    /// snapshot was taken: none was asked for, nothing was generated, or it failed.
+    /// How many tokens of prompt + output a snapshot into [`Reuse::end`] holds if it is taken now: all of them after
+    /// [`Finish::Stop`] (the stop token is not among them), one less otherwise, as the engine has not read the last
+    /// one. `None` if there is none to take: it was not asked for, or nothing was generated.
     pub kept: Option<usize>,
 }
 
@@ -203,8 +204,9 @@ fn check_round(plan: &Plan, out: &RoundOut) -> Result<(), RuntimeError> {
 /// already committed, so the engine is ready for the next request.
 ///
 /// Of the last round only the columns up to the last token of the output are committed, so that the engine's sequence
-/// then is the start of a prompt that repeats prompt and output. [`Reuse::end`] saves its state for such a prompt.
-pub fn generate<E: Engine>(
+/// then is the start of a prompt that repeats prompt and output. A snapshot taken before the next engine call saves its
+/// state for such a prompt (see [`Reuse::end`]).
+pub fn generate<E: Engine + ?Sized>(
     e: &mut E,
     req: &GenRequest,
     on_tokens: &mut dyn FnMut(&[i32]) -> ControlFlow<()>,
@@ -214,7 +216,7 @@ pub fn generate<E: Engine>(
 
 /// [`generate`] that starts from what earlier requests on this engine have learned about the time of its rounds, and
 /// adds what this one learns. It changes the speed only.
-pub fn generate_with<E: Engine>(
+pub fn generate_with<E: Engine + ?Sized>(
     e: &mut E,
     req: &GenRequest,
     costs: &mut Costs,
@@ -227,20 +229,8 @@ pub fn generate_with<E: Engine>(
     out
 }
 
-/// Takes the snapshot of [`Reuse::end`], of a sequence of `len` tokens. The reply is complete without it, so a failure
-/// is only reported.
-fn keep_end<E: Engine>(e: &mut E, slot: usize, len: usize) -> Option<usize> {
-    match e.snapshot(slot) {
-        Ok(()) => Some(len),
-        Err(err) => {
-            eprintln!("cannot keep the state at the end of the reply: {err}");
-            None
-        }
-    }
-}
-
 /// A plan without drafts for an engine that has no MTP head: a `forward`, reported as a round.
-fn step<E: Engine>(e: &mut E, g: i32, pos: usize) -> Result<RoundOut, RuntimeError> {
+fn step<E: Engine + ?Sized>(e: &mut E, g: i32, pos: usize) -> Result<RoundOut, RuntimeError> {
     let t = Instant::now();
     let target = e.forward(&[g], pos)?;
     if target.len() != 1 {
@@ -261,7 +251,7 @@ fn step<E: Engine>(e: &mut E, g: i32, pos: usize) -> Result<RoundOut, RuntimeErr
     })
 }
 
-fn decode<E: Engine>(
+fn decode<E: Engine + ?Sized>(
     e: &mut E,
     req: &GenRequest,
     policy: &mut Policy,
@@ -272,8 +262,8 @@ fn decode<E: Engine>(
     let has_mtp = e.info().has_mtp;
     let max_k = K_MAX_COLS.min(e.info().max_cols).max(1) - 1;
     let (restore, start, snaps, end) = match &req.reuse {
-        Some(r) => (r.restore, r.start, r.snaps.as_slice(), r.end),
-        None => (None, 0, &[][..], None),
+        Some(r) => (r.restore, r.start, r.snaps.as_slice(), r.end.is_some()),
+        None => (None, 0, &[][..], false),
     };
 
     let t0 = Instant::now();
@@ -384,14 +374,9 @@ fn decode<E: Engine>(
         Finish::Length
     };
     let decode_ms = ms_since(t1);
-    let kept = match end {
-        Some(slot) if !tokens.is_empty() => {
-            // After a stop token the engine has read the whole output, else all but its last token.
-            let unread = usize::from(finish != Finish::Stop);
-            keep_end(e, slot, req.prompt.len() + tokens.len() - unread)
-        }
-        _ => None,
-    };
+    // After a stop token the engine has read the whole output, else all but its last token.
+    let unread = usize::from(finish != Finish::Stop);
+    let kept = (end && !tokens.is_empty()).then(|| req.prompt.len() + tokens.len() - unread);
 
     if stats.drafted > 0 {
         stats.acceptance = stats.accepted as f32 / stats.drafted as f32;
@@ -412,7 +397,7 @@ fn decode<E: Engine>(
 
 /// Plain greedy decoding, one `forward` column at a time: the reference speculative output must
 /// equal. A test oracle only; user-facing paths always decode speculatively.
-pub fn greedy_reference<E: Engine>(
+pub fn greedy_reference<E: Engine + ?Sized>(
     e: &mut E,
     prompt: &[i32],
     n: usize,

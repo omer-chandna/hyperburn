@@ -818,24 +818,23 @@ static void check_expert_group(const char* name, std::mt19937& rng) {
             same(tile + " ybuf", y, dwant, ny);
 
             // As if the CPU had computed them: place i of its outputs is use at[n - 1 - i].
-            void* pinned = nullptr;
-            CK(cudaHostAlloc(&pinned, static_cast<size_t>(n) * R::kD * sizeof(float), cudaHostAllocDefault));
             const std::vector<float> out = to_host(y, ny);
+            std::vector<float> by_cpu(static_cast<size_t>(n) * R::kD);
             std::vector<int2> from(n);
             for (int i = 0; i < n; ++i) {
                 from[i] = {i, at[n - 1 - i]};
-                std::memcpy(static_cast<float*>(pinned) + static_cast<size_t>(i) * R::kD,
-                            &out[static_cast<size_t>(from[i].y) * R::kD], R::kD * sizeof(float));
+                std::memcpy(&by_cpu[static_cast<size_t>(i) * R::kD], &out[static_cast<size_t>(from[i].y) * R::kD],
+                            R::kD * sizeof(float));
             }
             int2* dfrom = dev_n<int2>(n);
             CK(cudaMemcpy(dfrom, from.data(), n * sizeof(int2), cudaMemcpyHostToDevice));
-            q4x::k_cpu_outputs<<<dim3(R::kD / 256, n), 256>>>(static_cast<const float*>(pinned), dfrom, y1);
+            float* dby_cpu = to_dev(by_cpu);
+            q4x::k_cpu_outputs<<<dim3(R::kD / 256, n), 256>>>(dby_cpu, dfrom, y1);
             CK(cudaGetLastError());
             same(tile + " from the host", y1, dwant, ny);
-            CK(cudaFreeHost(pinned));
             for (void* p : {static_cast<void*>(g), static_cast<void*>(u), static_cast<void*>(g1),
                             static_cast<void*>(sd), static_cast<void*>(y), static_cast<void*>(y1),
-                            static_cast<void*>(sq), static_cast<void*>(dfrom)}) {
+                            static_cast<void*>(sq), static_cast<void*>(dfrom), static_cast<void*>(dby_cpu)}) {
                 CK(cudaFree(p));
             }
         };
@@ -1814,7 +1813,7 @@ static void check_qsa(std::mt19937& rng) {
                 q4x::k_idx_q_prep<<<dim3(R::kIdxHq, 1), 32>>>(diq, dqn, rank, eps, theta_scale);
                 float* dsc = dev_n<float>(n_vis);
                 int* dsel = dev_n<int>(R::kIdxTopBlocks);
-                q4x::k_idx_score<<<dim3((n_vis + 7) / 8, 1), 256>>>(diq, dpool1, dsc, n_vis, rank, inv_sqrt_hd);
+                q4x::launch_idx_score(diq, dpool1, dsc, n_vis, rank, 1, inv_sqrt_hd, 0);
                 q4x::k_idx_topk<<<1, q4x::kIdxTopBlocks>>>(dsc, n_vis, dsel, rank);
                 q4x::k_attn_columns<true><<<dim3(R::kHkv, 1), 256>>>(dq, dkc, dvc, dqg, dsel, dy, rank);
                 CK(cudaGetLastError());
@@ -3084,6 +3083,108 @@ static void check_kv_tiered(std::mt19937& rng) {
     }
 }
 
+// The index's scores as they were computed before a warp took several keys at a time: one pooled key a warp, one column
+// a block, the query in shared memory. Every score must keep these bits. That kernel left it to the compiler which
+// products to fuse; here its choice is written out as it was in the PTX (nvcc 12.8), and so is the order of
+// qg_warp_sum. A later compiler then cannot change what the engine is compared with.
+static __global__ void __launch_bounds__(256) k_idx_score_one_key(const float* iq, const __half* cache_pool,
+                                                                  float* scores, int score_stride, int pos0,
+                                                                  float inv_sqrt_hd) {
+    using namespace q4x;
+    __shared__ float sq[kIdxHq][kIdxHd];
+    const int c = blockIdx.y;
+    const float* qc = iq + static_cast<size_t>(c) * kIdxHq * kIdxHd;
+    for (int i = threadIdx.x; i < kIdxHq * kIdxHd; i += blockDim.x) {
+        sq[i / kIdxHd][i % kIdxHd] = qc[i];
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x * 8 + warp;
+    const int n_vis = (pos0 + c + 1) / kIdxPool;
+    if (b >= n_vis) return;
+    const uint2 raw = *reinterpret_cast<const uint2*>(cache_pool + static_cast<size_t>(b) * kIdxHd + lane * 4);
+    const __half2* k2 = reinterpret_cast<const __half2*>(&raw);
+    const float2 a0 = __half22float2(k2[0]);
+    const float2 a1 = __half22float2(k2[1]);
+    float sc = 0.f;
+#pragma unroll
+    for (int h = 0; h < kIdxHq; ++h) {
+        const float* qh = sq[h] + lane * 4;
+        float dot = __fmaf_rn(qh[0], a0.x, __fmul_rn(qh[1], a0.y));
+        dot = __fmaf_rn(qh[3], a1.y, __fmaf_rn(qh[2], a1.x, dot));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dot = __fadd_rn(dot, __shfl_xor_sync(0xffffffff, dot, o));
+        if (lane == 0) sc = __fmaf_rn(fmaxf(dot, 0.0f), inv_sqrt_hd, sc);
+    }
+    if (lane == 0) scores[static_cast<size_t>(c) * score_stride + b] = sc;
+}
+
+// The index's scores for 1 to kIdxBatch columns at positions up to the end of 256K, against the kernel above. The whole
+// of both buffers is compared, so a score written for a key that the column does not see yet counts too.
+static void check_idx_score(std::mt19937& rng) {
+    using namespace q4x;
+    constexpr int kMaxKeys = 65536;
+    constexpr int kMaxPos = kMaxKeys * kIdxPool;
+    const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(kIdxHd));
+    Pool m;
+    std::vector<float> q = randn(static_cast<size_t>(kIdxBatch) * kIdxHq * kIdxHd, rng);
+    std::fill_n(q.begin() + 2 * kIdxHq * kIdxHd, kIdxHq * kIdxHd, 0.0f);  // a column whose scores are all 0
+    std::vector<__half> keys(static_cast<size_t>(kMaxKeys) * kIdxHd);
+    std::normal_distribution<float> nd;
+    for (int b = 0; b < kMaxKeys; ++b) {
+        // Most of them as pooled keys are; some are 0, and some so small that fp16 holds them as subnormals.
+        const float scale = b % 97 == 5 ? 0.0f : b % 89 == 7 ? 1e-6f : 1.0f;
+        for (int d = 0; d < kIdxHd; ++d) keys[static_cast<size_t>(b) * kIdxHd + d] = __float2half(scale * nd(rng));
+    }
+    const float* dq = m.to(q);
+    const __half* dk = m.to(keys);
+    const size_t n_scores = static_cast<size_t>(kIdxBatch) * kMaxKeys;
+    float* got = m.n<float>(n_scores);
+    float* want = m.n<float>(n_scores);
+    unsigned* count = m.to(std::vector<unsigned>{0});
+    auto run = [&](const std::string& what, const std::vector<int>& columns, const std::vector<int>& positions) {
+        unsigned bad = 0;
+        size_t cases = 0, values = 0;
+        for (const int n : columns) {
+            for (const int pos0 : positions) {
+                if (pos0 + n > kMaxPos) continue;
+                const int max_vis = (pos0 + n) / kIdxPool;
+                // Only as much of each column's row as the position needs, and a few values behind it.
+                const int stride = std::min(kMaxKeys, max_vis + 8);
+                const size_t len = static_cast<size_t>(stride) * std::min(n + 1, kIdxBatch);
+                CK(cudaMemsetAsync(got, 0xff, len * sizeof(float)));
+                CK(cudaMemsetAsync(want, 0xff, len * sizeof(float)));
+                if (max_vis > 0) {
+                    k_idx_score_one_key<<<dim3((max_vis + 7) / 8, n), 256>>>(dq, dk, want, stride, pos0, inv_sqrt_hd);
+                }
+                launch_idx_score(dq, dk, got, stride, pos0, n, inv_sqrt_hd, 0);
+                k_count_diff<<<static_cast<unsigned>((len + 255) / 256), 256>>>(
+                    reinterpret_cast<const uint32_t*>(got), reinterpret_cast<const uint32_t*>(want), len, count);
+                CK(cudaGetLastError());
+                const unsigned now = to_host(count, 1)[0];
+                if (now != bad) {
+                    std::printf("  %s, %d columns at position %d: %u scores differ\n", what.c_str(), n, pos0,
+                                now - bad);
+                }
+                bad = now;
+                ++cases;
+                for (int c = 0; c < n; ++c) values += (pos0 + c + 1) / kIdxPool;
+            }
+        }
+        std::printf("%-52s %8zu scores in %zu launches, bitwise: %u mismatches\n", what.c_str(), values, cases, bad);
+        g_bad += bad;
+        CK(cudaMemset(count, 0, sizeof(unsigned)));
+    };
+    std::vector<int> all_columns(kIdxBatch), first_positions(600);
+    std::iota(all_columns.begin(), all_columns.end(), 1);
+    std::iota(first_positions.begin(), first_positions.end(), 0);
+    run("k_idx_score, positions 0 to 599", {1, 2, 3, 4, 5, 6, 7, 12, 61, 64}, first_positions);
+    run("k_idx_score, 1 to 64 columns", all_columns,
+        {1, 2, 3, 4, 1023, 2047, 2048, 2049, 2050, 2051, 2052, 2053, 2054, 6140, 8000, 32001, 131070, 200003, 262079});
+    run("k_idx_score, the end of 256K", all_columns, {kMaxPos - 65, kMaxPos - 64, kMaxPos - 2, kMaxPos - 1});
+}
+
 // Threshold-filtered k_idx_topk exactness up to 256K (65,536 blocks) across random, ascending, descending,
 // all-tied, -INFINITY, and exact n_cand+cnt==512/513 boundary distributions.
 static void check_idx_topk_long(std::mt19937& rng) {
@@ -3208,6 +3309,7 @@ int main() {
     check_kv_modes(rng);
     check_kv_tiered(rng);
     check_idx_topk_long(rng);
+    check_idx_score(rng);
     if (g_bad == 0) {
         std::printf("OK: 0 failures\n");
         return 0;

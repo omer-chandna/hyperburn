@@ -48,6 +48,17 @@ struct RawModelInfo {
     max_cols: i32,
     n_snapshot_slots: i32,
     vram_bytes: u64,
+    slot_bytes: u64,
+    /// NULL: the engine does not hand out its state.
+    state_format: Option<ptr::NonNull<c_char>>,
+}
+
+#[repr(C)]
+struct RawKvPart {
+    from: i32,
+    to: i32,
+    data: *const c_void,
+    bytes: u64,
 }
 
 #[repr(C)]
@@ -191,6 +202,15 @@ struct RawDesc {
     set_tunables: Option<unsafe extern "C" fn(*mut RawEngine, *const i32) -> RawStatus>,
     /// Sets sampling parameters (`NULL` = greedy).
     set_sampling: Option<unsafe extern "C" fn(*mut RawEngine, *const RawSampling) -> RawStatus>,
+    /// NULL, as are the four after it: the engine does not hand out its state (`Status::Unsupported`).
+    kv_bytes: Option<unsafe extern "C" fn(*mut RawEngine, i32, i32, *mut u64) -> RawStatus>,
+    kv_save: Option<unsafe extern "C" fn(*mut RawEngine, i32, i32, *mut c_void, u64) -> RawStatus>,
+    kv_load: Option<
+        unsafe extern "C" fn(*mut RawEngine, *const i32, i32, *const RawKvPart, i32) -> RawStatus,
+    >,
+    slot_save: Option<unsafe extern "C" fn(*mut RawEngine, i32, *mut c_void, u64) -> RawStatus>,
+    slot_load:
+        Option<unsafe extern "C" fn(*mut RawEngine, i32, i32, *const c_void, u64) -> RawStatus>,
 }
 
 type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
@@ -268,6 +288,11 @@ pub struct ModelInfo {
     pub max_cols: usize,
     pub n_snapshot_slots: usize,
     pub vram_bytes: u64,
+    /// Bytes [`Engine::slot_save`] writes, 0 for an engine that does not hand out its state.
+    pub slot_bytes: usize,
+    /// What saved state depends on besides the model's weights: an engine takes back only what one with the same
+    /// `state_format`, and the same weights, has saved. Empty for an engine that does not hand out its state.
+    pub state_format: String,
     /// The engine was created with a placement of routed experts. Those that VRAM has no room for are computed or
     /// fetched when a column needs them, so that every column makes a pass much slower. From the placement, not from
     /// the engine.
@@ -299,6 +324,14 @@ impl Sampling {
 pub struct Snap {
     pub pos: usize,
     pub slot: usize,
+}
+
+/// What attention keeps for positions `[from, to)`, as [`Engine::kv_save`] wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvPart<'a> {
+    pub from: usize,
+    pub to: usize,
+    pub data: &'a [u8],
 }
 
 /// Result of [`Engine::prefill`].
@@ -383,7 +416,9 @@ pub struct ExpertStats {
     /// Bytes copied from RAM to VRAM, and bytes read from the files.
     pub bytes_in: [u64; 3],
     /// Time the GPU's compute stream stood still for experts: waiting for their copies, for the
-    /// host to find, read or schedule them, or for the CPU to compute them.
+    /// host to find, read or schedule them, or for the CPU to compute them. Passes that read prompts
+    /// count only the first wait of each block of columns, mostly for copies; what a block waits after
+    /// that, for the CPU's results above all, is left out.
     pub stall_ms: f64,
     /// Time the CPU spent computing experts, file reads excluded.
     pub cpu_ms: f64,
@@ -504,6 +539,44 @@ pub trait Engine {
     }
     /// Sets how `prefill`, `forward` and `round` choose each output token (`None` = greedy).
     fn set_sampling(&mut self, sampling: Option<Sampling>) -> Result<(), EngineError>;
+    /// Bytes of what attention keeps for positions `[from, to)`. `from` is a multiple of 4. This and the next four
+    /// are `Status::Unsupported` for an engine whose [`ModelInfo::state_format`] is empty.
+    fn kv_bytes(&self, _from: usize, _to: usize) -> Result<usize, EngineError> {
+        Err(no_state())
+    }
+    /// Copies it to `dst`, which has that many bytes. The engine must hold `[0, to)`, and no round may wait for its
+    /// commit. To save a sequence that has grown, go on from `to` rounded down to a multiple of 4.
+    ///
+    /// After `Status::Device` here, in `slot_save` or in `slot_load`, `forward`, `round` and `snapshot` are refused
+    /// until a `restore` or a `prefill` from 0. The tokens held and all slots stay as they were, and `dst` is
+    /// unspecified. If the device is lost, those calls fail too.
+    fn kv_save(&mut self, _from: usize, _to: usize, _dst: &mut [u8]) -> Result<(), EngineError> {
+        Err(no_state())
+    }
+    /// Makes `tokens` the engine's sequence, from parts that `kv_save` made of them, in order and without gaps. Where
+    /// two overlap, the later one counts. Drops every slot. The engine then has no recurrent state: `slot_load` and
+    /// `restore` come next, or a `prefill` from 0. After any error but `Status::Invalid` and `Status::Unsupported`,
+    /// which change nothing, it holds no sequence. The bytes themselves are not checked: damaged ones, or those of
+    /// other tokens, load without an error and give wrong output.
+    fn kv_load(&mut self, _tokens: &[i32], _parts: &[KvPart]) -> Result<(), EngineError> {
+        Err(no_state())
+    }
+    /// Copies a snapshot slot to `dst`, which has [`ModelInfo::slot_bytes`]. After a device error: see `kv_save`.
+    fn slot_save(&mut self, _slot: usize, _dst: &mut [u8]) -> Result<(), EngineError> {
+        Err(no_state())
+    }
+    /// Makes of these bytes the snapshot `slot` of the prefix `[0, pos)`, which the engine must hold and `slot_save`
+    /// must have saved (else `Status::Invalid`). After a device error: see `kv_save`.
+    fn slot_load(&mut self, _slot: usize, _pos: usize, _src: &[u8]) -> Result<(), EngineError> {
+        Err(no_state())
+    }
+}
+
+fn no_state() -> EngineError {
+    EngineError::host(
+        Status::Unsupported,
+        "this engine does not hand out a conversation's state",
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -753,6 +826,8 @@ impl EngineDesc {
             max_cols: info.max_cols.max(0) as usize,
             n_snapshot_slots: info.n_snapshot_slots.max(0) as usize,
             vram_bytes: info.vram_bytes,
+            slot_bytes: usize::try_from(info.slot_bytes).unwrap_or(0),
+            state_format: cstr(info.state_format.map_or(ptr::null(), |p| p.as_ptr())),
             routed_experts: placement.is_some_and(|p| p.n_moe_layers > 0),
             decodes_as_prefill: decodes_as_prefill(&self.name()),
         };
@@ -982,6 +1057,11 @@ fn slice_ptr(s: &[i32]) -> *const i32 {
 fn to_i32(v: usize, what: &str) -> Result<i32, EngineError> {
     i32::try_from(v)
         .map_err(|_| EngineError::host(Status::Invalid, format!("{what} {v} does not fit in i32")))
+}
+
+fn to_usize(bytes: u64) -> Result<usize, EngineError> {
+    usize::try_from(bytes)
+        .map_err(|_| EngineError::host(Status::Invalid, format!("{bytes} bytes do not fit")))
 }
 
 fn c_path(p: &Path) -> Result<CString, EngineError> {
@@ -1345,6 +1425,62 @@ impl Engine for NativeEngine {
         let ptr = raw.as_ref().map_or(ptr::null(), |r| r as *const _);
         // SAFETY: `self.raw` is a live engine and `ptr` is NULL or points to a valid `RawSampling`.
         let st = unsafe { f(self.raw, ptr) };
+        self.desc.check(st)
+    }
+
+    fn kv_bytes(&self, from: usize, to: usize) -> Result<usize, EngineError> {
+        let f = self.desc.d().kv_bytes.ok_or_else(no_state)?;
+        let (from, to) = (to_i32(from, "from")?, to_i32(to, "to")?);
+        let mut out = 0u64;
+        // SAFETY: a live engine, which is used from one thread at a time, and a valid out-parameter.
+        let st = unsafe { f(self.raw, from, to, &mut out) };
+        self.desc.check(st)?;
+        to_usize(out)
+    }
+
+    fn kv_save(&mut self, from: usize, to: usize, dst: &mut [u8]) -> Result<(), EngineError> {
+        let f = self.desc.d().kv_save.ok_or_else(no_state)?;
+        let (from, to) = (to_i32(from, "from")?, to_i32(to, "to")?);
+        let bytes = dst.len() as u64;
+        // SAFETY: a live engine; `dst` holds `bytes` writable bytes.
+        let st = unsafe { f(self.raw, from, to, dst.as_mut_ptr().cast(), bytes) };
+        self.desc.check(st)
+    }
+
+    fn kv_load(&mut self, tokens: &[i32], parts: &[KvPart]) -> Result<(), EngineError> {
+        let f = self.desc.d().kv_load.ok_or_else(no_state)?;
+        let n = to_i32(tokens.len(), "token count")?;
+        let raw = parts
+            .iter()
+            .map(|p| {
+                Ok(RawKvPart {
+                    from: to_i32(p.from, "from")?,
+                    to: to_i32(p.to, "to")?,
+                    data: p.data.as_ptr().cast(),
+                    bytes: p.data.len() as u64,
+                })
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        let n_parts = to_i32(raw.len(), "part count")?;
+        // SAFETY: a live engine; `tokens` holds `n` ints, and each of the `n_parts` parts as many bytes as it says.
+        let st = unsafe { f(self.raw, tokens.as_ptr(), n, raw.as_ptr(), n_parts) };
+        self.desc.check(st)
+    }
+
+    fn slot_save(&mut self, slot: usize, dst: &mut [u8]) -> Result<(), EngineError> {
+        let f = self.desc.d().slot_save.ok_or_else(no_state)?;
+        let slot = self.slot(slot)?;
+        // SAFETY: a live engine; `dst` holds as many writable bytes as it says.
+        let st = unsafe { f(self.raw, slot, dst.as_mut_ptr().cast(), dst.len() as u64) };
+        self.desc.check(st)
+    }
+
+    fn slot_load(&mut self, slot: usize, pos: usize, src: &[u8]) -> Result<(), EngineError> {
+        let f = self.desc.d().slot_load.ok_or_else(no_state)?;
+        let slot = self.slot(slot)?;
+        let pos = to_i32(pos, "pos")?;
+        // SAFETY: a live engine; `src` holds as many bytes as it says.
+        let st = unsafe { f(self.raw, slot, pos, src.as_ptr().cast(), src.len() as u64) };
         self.desc.check(st)
     }
 }

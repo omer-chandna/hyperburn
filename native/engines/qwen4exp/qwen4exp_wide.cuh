@@ -15,17 +15,22 @@
 //     are needed allows;
 //   - on the CPU otherwise: few uses, 8 KB of output for each to copy instead of the 2 MB of the expert.
 // From the first router of a layer to its last, the link takes the most used of the missing experts and the CPU the
-// least used ones; what is left then is split so that both finish together.
+// least used ones; what is left then is split so that both finish together. Until then the CPU fills half of its output
+// buffer at most, or there would be no place left for its part of that split. The outputs are work of the link too, and
+// the split counts them. The copy engine brings them to VRAM batch by batch. They queue behind the experts' copies,
+// which costs nothing: a block's experts on their way are launched first, and its outputs are taken after them.
 // Where, changes no bit: the kernels are equal, and the outputs of a column's 8 experts are added in its router's
 // order.
 //
 // The host launches nothing that waits for it, so there is no limit to how long reading an expert may take.
 //
 // The copy engine takes its commands in the order they were queued, whatever their stream. A copy that waits for a
-// kernel still to run holds up the experts' copies behind it. So what every layer exchanges with the host goes by
-// kernels that access pinned memory (move_words). Three copies do wait: the embedding rows of a block, in layer 0, its
-// n-gram rows, in the layer that takes them, and an expert's whose slot a wave still reads. Before a layer's last
-// router has run, no such slot is taken (copy_early).
+// kernel still to run holds up the experts' copies behind it. So what else every layer exchanges with the host goes by
+// kernels that access pinned memory (move_words). The CPU's outputs need not wait: the last router of a layer runs
+// after the last E of the layer before, whose outputs have left the buffer in VRAM by then, and before that the host
+// looks (send_outputs). Four copies do wait: the embedding rows of a block, in layer 0, its n-gram rows, in the layer
+// that takes them, an expert's whose slot a wave still reads, and the CPU's outputs between the rounds of a layer that
+// has more of them than fit. Before a layer's last router has run, no such slot is taken (copy_early).
 //
 // Slots. Copies go to the slots of the VRAM cache that are empty or on loan. On loan are the kLoan slots worth least to
 // the decoding that follows. That is reckoned again after each layer, whose uses by the prompt are then known: an
@@ -47,6 +52,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -114,14 +121,17 @@ struct WideLayer {
     // column counted from the start of the block.
     std::vector<std::vector<int>> uses;
     std::vector<std::array<int, kNExp + 1>> begin;
-    // The CPU's part. Its outputs go to one half of h_out. If they do not fit (only when it must compute all), each
-    // block's are computed in rounds, with a half for each.
+    // The CPU's part. Its outputs go to one half of h_out, and from there to Bufs::outs. If they do not fit (only when
+    // it must compute all), each block's are computed in rounds, with a half for each.
     std::vector<int> place;           // of the pass's uses (column * 8 + k): where in the half its output is, or -1
     std::array<int, kNExp> computed;  // the CPU has computed the uses by blocks [0, computed), wherever the expert is
     bool rounds = false;
     int half = -1;    // -1: none taken yet
     int in_half = 0;  // places taken
-    double routed_ms = 0;  // when the last router was seen to end, 0 = not known
+    int sent = 0;     // of these, the first ones, copied to Bufs::outs
+    double routed_ms = 0;   // when the last router that is known to have run ended, as far as the host can tell
+    bool timed = false;     // the host was waiting when the first one ended, so the time until the next can be measured
+    double running_ms = 0;  // when the router the host is at was last seen not to have run
     std::vector<int> deferred;  // experts chosen for VRAM whose staging/read was not ready in split_missing
 };
 
@@ -287,18 +297,29 @@ int next_slot(Q4Engine& e, const WidePass& wp, bool steal) {
 // 3. Else the coldest startup/wide-pass RAM place (`p.last == 0`) from an already-finished layer (< layer),
 //    so take_routes can prefetch file experts asynchronously in parallel without evicting future layers'
 //    RAM experts (> layer) or experts touched by decode/verify (`p.last > 0`).
+// 4. Else the coldest such place of the farthest later layer, and only if none is left one that decode/verify touched.
+//    The first layer of each expert size has none of its size behind it, and without a place its experts would be read
+//    one after the other while everything waits. The later layer has places by then, so it reads what it lost through
+//    the queue.
+// The last layers of a size may still find none, if decoding used all that the finished ones hold and none of it is in
+// VRAM as well. Their experts are then read directly. That is rare: 36 of 24,500 in a run of the coding suite with a
+// RAM tier of 12 GB.
 int ram_place(Q4Engine& e, int layer, uint64_t bytes) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
     const uint64_t ended = copies_ended(e);
+    // Whether place i has the right size, and nothing reads it or writes to it.
+    auto idle = [&](size_t i) {
+        const hyperburn::RamPlace& p = ex.ram.places[i];
+        return p.bytes == bytes && !p.copying && p.reading == 0 && (i >= w.ram_copy.size() || w.ram_copy[i] <= ended);
+    };
     int best_dup = -1;
     float most_dup = -1.f;
     int best_past = -1;
     float least_past = 1e30f;
     for (size_t i = 0; i < ex.ram.places.size(); ++i) {
+        if (!idle(i)) continue;
         const hyperburn::RamPlace& p = ex.ram.places[i];
-        if (p.bytes != bytes || p.copying || p.reading > 0) continue;
-        if (i < w.ram_copy.size() && w.ram_copy[i] > ended) continue;
         if (p.key == hyperburn::RamPlace::kEmpty) return static_cast<int>(i);
         const int owner_layer = static_cast<int>(p.key / kNExp);
         if (owner_layer == layer) continue;
@@ -318,7 +339,21 @@ int ram_place(Q4Engine& e, int layer, uint64_t bytes) {
         }
     }
     if (best_dup >= 0) return best_dup;
-    return best_past;
+    if (best_past >= 0) return best_past;
+    int best_later = -1;
+    std::tuple<bool, int, float> lowest;
+    for (size_t i = 0; i < ex.ram.places.size(); ++i) {
+        if (!idle(i)) continue;
+        const hyperburn::RamPlace& p = ex.ram.places[i];
+        const int owner_layer = static_cast<int>(p.key / kNExp);
+        if (owner_layer <= layer || owner_layer >= e.m.cfg.n_layers) continue;  // the draft layer's stay
+        const std::tuple<bool, int, float> rank(p.last > 0, -owner_layer, w.worth[p.key]);
+        if (best_later < 0 || rank < lowest) {
+            lowest = rank;
+            best_later = static_cast<int>(i);
+        }
+    }
+    return best_later;
 }
 
 // The next staging slot that no copy reads.
@@ -421,13 +456,37 @@ std::vector<Missing> missing_by_use(const WideLayer& at, int blocks) {
     return missing;
 }
 
+// Notes that the router of block b has run. waited: the host was waiting for that, and it ended at `to`. Else it ended
+// between when it was last seen not to have and `to`; when in between is guessed from how long such blocks take, which
+// is learned here.
+void note_router(Q4Engine& e, WidePass& wp, int b, bool waited, double to) {
+    WideLayer& at = wp.at;
+    double& per_col = e.wide.ms_per_col[e.m.layers[at.layer].linear];
+    if (b == 0) {
+        at.routed_ms = to;
+        at.timed = waited;
+        return;
+    }
+    const int T = wp.blocks[b].n;
+    const double from = std::max(waited ? to : at.running_ms, at.routed_ms);
+    const double ended = std::clamp(at.routed_ms + T * per_col, from, std::max(from, to));
+    // A block that waited for a read says little about the next: it counts as twice as long at most.
+    if (at.timed) per_col += 0.3 * (std::min((ended - at.routed_ms) / T, 2 * per_col) - per_col);
+    at.routed_ms = ended;
+}
+
 // While the router of block `seen` has yet to run: copies the most used of the missing experts, as far as that needs no
-// waiting and the link will have done it when the last router has run. Later there is no time to spare.
+// waiting and the link will have done it when the last router has run. Later there is no time to spare: the first block
+// would wait for the last of these copies, whatever it needs itself. The time counts from the end of the router before,
+// not from now: this is called again and again until the router has run. In a pass of many blocks the copies for the
+// time after the next few routers are left to the calls that will know their choices.
 ak_status copy_early(Q4Engine& e, WidePass& wp, int seen) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
-    double until = now_ms();
-    for (size_t k = static_cast<size_t>(seen); k < wp.blocks.size(); ++k) until += wp.blocks[k].n * w.ms_per_col;
+    const double per_col = w.ms_per_col[e.m.layers[wp.at.layer].linear];
+    const int end = std::min(seen + kRoutersAhead, static_cast<int>(wp.blocks.size()));
+    double until = wp.at.routed_ms;
+    for (int k = seen; k < end; ++k) until += wp.blocks[k].n * per_col;
     const double each = static_cast<double>(layer_expert_bytes(e.m.layers[wp.at.layer])) * w.ms_per_byte;
     bool copied = false;
     for (const auto [x, left] : missing_by_use(wp.at, seen)) {
@@ -523,17 +582,22 @@ ak_status split_missing(Q4Engine& e, WidePass& wp) {
         int places = at.in_half;
         size_t slots = 0;
         for (int sl = 0; sl < ex.n_slots; ++sl) slots += can_take(e, wp, sl, false);
+        // The link carries the CPU's outputs too, and the first block waits for those of all blocks: the CPU computes
+        // an expert's uses together.
+        constexpr uint64_t kOutputBytes = kD * sizeof(float);
         // Give the CPU the least used ones for as long as that ends the layer sooner, and those that would find no
         // slot: else each block would have to copy them again.
         for (; copied > 0; --copied) {
-            const int n = missing[copied - 1].left;
+            const auto [x, n] = missing[copied - 1];
             if (e.pf_split != 2 && copied <= slots) {
-                if (cpu + cpu_ms_for(w, n) > behind + static_cast<double>(copied - 1) * each) break;
+                const double link = behind + static_cast<double>(copied - 1) * each +
+                                    static_cast<double>((places + n - at.sent) * kOutputBytes) * w.ms_per_byte;
+                if (cpu + cpu_ms_for(w, n) > link) break;
                 if (places + n > kCpuUses) break;
             }
             cpu += cpu_ms_for(w, n);
             places += n;
-            at.at[missing[copied - 1].x] = At::kCpu;
+            at.at[x] = At::kCpu;
         }
         at.rounds = places > kCpuUses;
         if (at.rounds) {  // they take the half that holds what was computed early
@@ -661,11 +725,38 @@ ak_status launch_wave(Q4Engine& e, WidePass& wp, int b, const std::vector<int>& 
 
 // ---- The CPU's part
 
-// Takes the other half of h_out, once the GPU has fetched all from it.
+// Takes the other half of h_out, once the GPU needs nothing of it any more.
 ak_status next_half(Q4Engine& e, WideLayer& at) {
     at.half = e.wide.half ^= 1;
     at.in_half = 0;
+    at.sent = 0;
     return ck(cudaEventSynchronize(e.wide.ev_half[at.half]));
+}
+
+// Copies the outputs computed since the last call to VRAM. There is room for one half of h_out there, so the GPU must
+// have taken the other's to ybuf. While routers have yet to run (early) it may not have: the copy is left to a later
+// call then, because waiting in the queue it would hold up the experts behind it. Once the last router has run it has,
+// except between the rounds of a layer.
+ak_status send_outputs(Q4Engine& e, WideLayer& at, bool early) {
+    Wide& w = e.wide;
+    if (at.half < 0 || at.sent == at.in_half) return AK_OK;
+    cudaStream_t cs = e.copy_stream;
+    const cudaEvent_t taken = w.ev_half[at.half ^ 1];
+    const cudaError_t q = cudaEventQuery(taken);
+    if (q == cudaErrorNotReady) {
+        if (early) return AK_OK;
+        TRY(ck(cudaStreamWaitEvent(cs, taken, 0)));
+    } else {
+        TRY(ck(q));
+    }
+    const size_t from = static_cast<size_t>(at.sent) * kD;
+    const uint64_t bytes = static_cast<uint64_t>(at.in_half - at.sent) * kD * sizeof(float);
+    TRY(ck(cudaMemcpyAsync(e.b.outs + from, w.h_out + at.half * static_cast<size_t>(kCpuUses) * kD + from, bytes,
+                           cudaMemcpyHostToDevice, cs)));
+    TRY(ck(cudaEventRecord(w.ev_sent, cs)));
+    at.sent = at.in_half;
+    w.link_free = std::max(w.link_free, now_ms()) + static_cast<double>(bytes) * w.ms_per_byte;
+    return flush(e, cs);
 }
 
 // Computes the jobs queued on the wide-pass pool (SMT threads when cpu_threads == 0).
@@ -681,10 +772,10 @@ void run_cpu_jobs(Q4Engine& e) {
 }
 
 // Queues the uses of expert x by blocks [computed, blocks) for the CPU, and computes what is queued if that is enough
-// for a batch. In rounds: calls full() when the half has no place left. Calls on_batch() after each completed batch so
-// cpu_experts can overlap k_cpu_outputs transfers with the next CPU batch.
-template <class Full, class OnBatch>
-ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, const Full& full, const OnBatch& on_batch) {
+// for a batch, whose outputs go to VRAM at once. early: as send_outputs. In rounds: calls full() when the half has no
+// place left.
+template <class Full>
+ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, bool early, const Full& full) {
     Wide& w = e.wide;
     WideLayer& at = wp.at;
     const Layer& L = e.m.layers[at.layer];
@@ -719,7 +810,7 @@ ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, const Ful
     w.cpu_guess += cpu_ms_for(w, n);
     if (stage >= 0 || e.hy.jobs.size() >= kCpuJobs) {
         run_cpu_jobs(e);
-        TRY(on_batch());
+        TRY(send_outputs(e, at, early));
         TRY(pump_copies(e, wp));
     }
     return AK_OK;
@@ -729,6 +820,8 @@ ak_status queue_cpu_uses(Q4Engine& e, WidePass& wp, int x, int blocks, const Ful
 // two meet in the middle. An expert may still be copied for its uses by later blocks. Goes on until the jobs queued
 // since the last batch come to kCpuBatchMs or no expert is left, 30 ms and more at times, and the host notices only
 // then that a router has run. Stopping after 1 to 8 ms in all was slower at 2,048 tokens and no faster at 750.
+// It leaves half of the places to split_missing. With none left, the link would have to take all that is missing then,
+// while the CPU has nothing to do. An expert with more uses than the share holds waits for the split as well.
 ak_status cpu_early(Q4Engine& e, WidePass& wp, int seen, bool* any) {
     WideLayer& at = wp.at;
     const std::vector<Missing> missing = missing_by_use(at, seen);
@@ -738,131 +831,93 @@ ak_status cpu_early(Q4Engine& e, WidePass& wp, int seen, bool* any) {
         const auto [x, left] = missing[i];
         // Not one that is being read, or has no place in RAM.
         if (left == 0 || !e.ex.ram.find(ExpertManager::key(at.layer, x))) continue;
-        if (at.in_half + left > kCpuUses) break;
+        if (at.in_half + left > kCpuEarly) break;
         if (at.half < 0) TRY(next_half(e, at));
-        TRY(queue_cpu_uses(
-            e, wp, x, seen, [] { return AK_OK; }, [] { return AK_OK; }));
+        TRY(queue_cpu_uses(e, wp, x, seen, true, [] { return AK_OK; }));
         *any = true;
     }
     run_cpu_jobs(e);
-    return AK_OK;
+    return send_outputs(e, at, true);
 }
 
-// What the link and the CPU can do for the layer until the router of block `seen` has run.
+// What the link and the CPU can do for the layer until the router of block `seen` has run. It goes on looking when the
+// CPU has nothing left: a copy may have to wait for a staging slot, for a read or for a slot that is still in use.
 ak_status work_ahead(Q4Engine& e, WidePass& wp, int seen) {
-    bool any = true;
-    while (any && cudaEventQuery(e.wide.ev_routed[seen]) != cudaSuccess) {
+    for (;;) {
+        const cudaError_t routed = cudaEventQuery(e.wide.ev_routed[seen]);
+        if (routed != cudaErrorNotReady) return ck(routed);
+        wp.at.running_ms = now_ms();
         if (e.reads.under_way()) TRY(take_reads(e, 0));
         TRY(copy_early(e, wp, seen));
-        any = false;
+        bool any = false;
         if (wp.cpu) TRY(cpu_early(e, wp, seen, &any));
+        if (!any) std::this_thread::yield();
     }
-    return AK_OK;
 }
 
-// Computes what the layer, or in rounds block b, still needs of the CPU, and launches the fetch of block b's outputs
-// into ybuf, streaming completed CPU batches to the GPU as they finish so k_cpu_outputs overlaps with CPU compute.
+// Computes what the layer, or in rounds block b, still needs of the CPU, and launches what takes block b's outputs to
+// ybuf once they are in VRAM.
 ak_status cpu_experts(Q4Engine& e, WidePass& wp, int b) {
     Wide& w = e.wide;
     WideLayer& at = wp.at;
     std::array<bool, kNExp> mine;
-    bool any = false, left = false;
+    std::vector<int> todo;
+    bool any = false;
     const int blocks = at.rounds ? b + 1 : static_cast<int>(wp.blocks.size());
     for (int x = 0; x < kNExp; ++x) {
         mine[x] = (at.at[x] == At::kCpu || b < at.computed[x]) && uses_expert(at, b, x);
         any |= mine[x];
-        left |= at.at[x] == At::kCpu && uses_expert(at, b, x) && uses_left(at, x, blocks) > 0;
+        if (at.at[x] == At::kCpu && uses_expert(at, b, x) && uses_left(at, x, blocks) > 0) todo.push_back(x);
     }
-
-    std::vector<uint8_t> fetched(static_cast<size_t>(wp.blocks[b].n) * kNUsed, 0);
-    std::vector<int2> fetch;
-    bool half_used = false;
-    auto queue_ready = [&]() {
+    if (!any) return AK_OK;
+    auto place_of = [&](int use) -> int& { return at.place[wp.blocks[b].c0 * kNUsed + use]; };
+    // Launches that for the outputs which are in the half.
+    auto take_outputs = [&]() -> ak_status {
+        TRY(send_outputs(e, at, false));
+        std::vector<int2> take;
         for (int x = 0; x < kNExp; ++x) {
             if (!mine[x]) continue;
             for (int i = at.begin[b][x]; i < at.begin[b][x + 1]; ++i) {
-                const int u = at.uses[b][i];
-                if (fetched[u]) continue;
-                const int place = at.place[wp.blocks[b].c0 * kNUsed + u];
-                if (place >= 0) {
-                    fetched[u] = 1;
-                    fetch.push_back({place, u});
-                }
+                const int use = at.uses[b][i];
+                if (place_of(use) >= 0) take.push_back({place_of(use), use});
             }
         }
-    };
-    auto launch_fetch = [&](bool record_half) -> ak_status {
-        const bool launched_now = !fetch.empty();
-        for (size_t i = 0; i < fetch.size(); i += kWaveUses) {
-            const int n = static_cast<int>(std::min<size_t>(kWaveUses, fetch.size() - i));
+        TRY(ck(cudaStreamWaitEvent(e.stream, w.ev_sent, 0)));
+        for (size_t i = 0; i < take.size(); i += kWaveUses) {
+            const int n = static_cast<int>(std::min<size_t>(kWaveUses, take.size() - i));
             const uint64_t wave = w.wave + 1;
             TRY(ck(cudaEventSynchronize(w.ev_wave[wave % kWaves])));
             // In the place of the tiles of a wave that computes.
             static_assert(sizeof(ExpertTile) >= sizeof(int2));
             int2* h = reinterpret_cast<int2*>(w.h_lists[wave % kWaves].tiles);
-            std::copy_n(fetch.begin() + static_cast<std::ptrdiff_t>(i), n, h);
+            std::copy_n(take.begin() + static_cast<std::ptrdiff_t>(i), n, h);
             int2* d = reinterpret_cast<int2*>(e.b.tiles);
             move_words(h, d, sizeof(int2) * n, e.stream);
-            k_cpu_outputs<<<dim3(kD / 256, n), 256, 0, e.stream>>>(
-                w.h_out + at.half * static_cast<size_t>(kCpuUses) * kD, d, e.b.ybuf);
+            k_cpu_outputs<<<dim3(kD / 256, n), 256, 0, e.stream>>>(e.b.outs, d, e.b.ybuf);
             TRY(ck(cudaEventRecord(w.ev_wave[wave % kWaves], e.stream)));
             w.wave = wave;
-            half_used = true;
         }
-        fetch.clear();
-        if (record_half && half_used) {
-            TRY(ck(cudaEventRecord(w.ev_half[at.half], e.stream)));
-        } else if (launched_now) {
-            TRY(flush(e, e.stream));
-        }
-        return AK_OK;
+        return ck(cudaEventRecord(w.ev_half[at.half], e.stream));
     };
 
-    // Stream any uses of block b already computed by cpu_early (or earlier blocks) right away.
-    if (any && !at.rounds && at.half >= 0) {
-        queue_ready();
-        TRY(launch_fetch(false));
-    }
-
-    if (left) {
+    if (!todo.empty()) {
         e.hy.jobs.clear();
-        if (at.half < 0 || at.rounds) {
-            TRY(next_half(e, at));
-            half_used = false;
-        }
-        std::vector<int> todo;
-        for (int x = 0; x < kNExp; ++x) {
-            if (at.at[x] == At::kCpu && uses_expert(at, b, x) && uses_left(at, x, blocks) > 0) todo.push_back(x);
-        }
+        if (at.half < 0 || at.rounds) TRY(next_half(e, at));
         // Those still being read last: the CPU has work until they are there.
         TRY(take_reads(e, 0));
         std::stable_partition(todo.begin(), todo.end(),
                               [&](int x) { return e.ex.ram.find(ExpertManager::key(at.layer, x)) != nullptr; });
         for (const int x : todo) {
             if (at.rounds) at.computed[x] = b;
-            TRY(queue_cpu_uses(
-                e, wp, x, blocks,
-                [&]() -> ak_status {
-                    queue_ready();
-                    TRY(launch_fetch(true));
-                    for (int y = 0; y < kNExp; ++y) {
-                        for (int i = at.begin[b][y]; i < at.begin[b][y + 1]; ++i) {
-                            at.place[wp.blocks[b].c0 * kNUsed + at.uses[b][i]] = -1;
-                        }
-                    }
-                    half_used = false;
-                    return next_half(e, at);
-                },
-                [&]() -> ak_status {
-                    queue_ready();
-                    return launch_fetch(false);
-                }));
+            TRY(queue_cpu_uses(e, wp, x, blocks, false, [&]() -> ak_status {
+                TRY(take_outputs());
+                for (const int use : at.uses[b]) place_of(use) = -1;
+                return next_half(e, at);
+            }));
         }
         run_cpu_jobs(e);
     }
-    if (!any) return AK_OK;
-    queue_ready();
-    return launch_fetch(true);
+    return take_outputs();
 }
 
 }  // namespace

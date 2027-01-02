@@ -2,8 +2,9 @@
 //! [`ReadQueue::poll`].
 //!
 //! This file holds what callers see and the state behind one lock. The reading itself is a
-//! [`Backend`]: on Windows one thread that keeps up to `depth` overlapped reads in flight
-//! (`overlapped.rs`), elsewhere `depth` threads that read synchronously (`pool.rs`).
+//! [`Backend`]: on Windows one thread that keeps up to `depth` overlapped reads in flight, and a few
+//! that help it with many short ones (`overlapped.rs`), elsewhere `depth` threads that read
+//! synchronously (`pool.rs`).
 
 #[cfg(windows)]
 mod overlapped;
@@ -20,6 +21,10 @@ use std::time::Duration;
 
 /// Largest piece of a request read at once. It bounds the bounce buffers: one per read in flight.
 const PIECE: usize = 1 << 20;
+
+/// Up to this length a request is a short one: starting its read costs more than its bytes.
+#[cfg(windows)]
+const SHORT: usize = 4096;
 
 /// A read of exactly `len` bytes at `offset` of a queue's file number `file` into `dst`. Nothing has
 /// to be aligned.
@@ -47,7 +52,8 @@ pub struct Completion {
 }
 
 /// Reads of a fixed set of files, up to `depth` at once, past the OS page cache where the file
-/// system allows it. Any thread may call any method at any time.
+/// system allows it. On Windows a few times as many are under way while hundreds of short requests
+/// wait. Any thread may call any method at any time.
 ///
 /// Every request `submit` accepts yields exactly one [`Completion`], in no particular order.
 /// Requests make progress whether or not anyone polls.
@@ -61,8 +67,9 @@ pub struct ReadQueue {
 /// What reads the files of a queue.
 trait Backend: Send + Sync {
     /// Called with the state locked, after a change to it: a request more is waiting, or (`all`) any
-    /// number of them may be started, or the queue is cancelling or closing.
-    fn wake(&self, all: bool) -> io::Result<()>;
+    /// number of them may be started, or the queue is cancelling or closing. An error means that the
+    /// requests might not be read, or with `all` that a thread might not hear of it.
+    fn wake(&self, st: &State, all: bool) -> io::Result<()>;
     /// Returns once the threads have ended. The queue is closing and has no requests.
     fn join(&mut self);
 }
@@ -96,11 +103,39 @@ struct State {
     /// The backend gets so many requests more, the others wait. `None`: no limit.
     #[cfg(test)]
     start_at_most: Option<usize>,
+    /// Only the threads that help with short requests get those, so that a test is sure of them.
+    #[cfg(all(test, windows))]
+    helpers_only: bool,
+    /// What the backend did with which tag, in this order.
+    #[cfg(test)]
+    log: Vec<(Step, u64)>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    /// Taken by a thread that takes any request.
+    Taken,
+    /// Taken by one that helps with short ones.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Helped,
+    Ended,
 }
 
 impl State {
     /// The next request to read, if one may be started now.
     fn take(&mut self) -> Option<Request> {
+        #[cfg(all(test, windows))]
+        if self.helpers_only && self.waiting.front()?.len <= SHORT {
+            return None;
+        }
+        let r = self.start_next()?;
+        #[cfg(test)]
+        self.log.push((Step::Taken, r.tag));
+        Some(r)
+    }
+
+    fn start_next(&mut self) -> Option<Request> {
         if self.cancelling > 0 {
             return None;
         }
@@ -114,6 +149,18 @@ impl State {
             *n -= 1;
         }
         self.running += 1;
+        Some(r)
+    }
+
+    /// The same, if it is a short one.
+    #[cfg(windows)]
+    fn take_short(&mut self) -> Option<Request> {
+        if self.waiting.front()?.len > SHORT {
+            return None;
+        }
+        let r = self.start_next()?;
+        #[cfg(test)]
+        self.log.push((Step::Helped, r.tag));
         Some(r)
     }
 }
@@ -133,6 +180,15 @@ impl Shared {
         let mut st = self.lock();
         let before = st.done.len();
         st.done.extend(ended);
+        #[cfg(test)]
+        {
+            let tags: Vec<_> = st
+                .done
+                .range(before..)
+                .map(|c| (Step::Ended, c.tag))
+                .collect();
+            st.log.extend(tags);
+        }
         st.running -= st.done.len() - before;
         drop(st);
         self.ended.notify_all();
@@ -164,7 +220,8 @@ impl Drop for AbortOnPanic {
 
 impl ReadQueue {
     /// Opens `files` and starts the threads that read them. `depth` (at least 1) is the number of
-    /// reads in flight at most; each may take a buffer of about 1 MiB.
+    /// reads in flight at most, apart from the short ones that Windows adds while hundreds wait. Each
+    /// may take a buffer of about 1 MiB, a short one of 8 KiB.
     pub fn new(files: &[PathBuf], depth: usize) -> io::Result<Self> {
         #[cfg(windows)]
         return Self::start(files, depth, overlapped::start);
@@ -197,7 +254,8 @@ impl ReadQueue {
         })
     }
 
-    /// Accepts a request; it is read as soon as fewer than `depth` others are. Does no I/O itself.
+    /// Accepts a request; it is read as soon as fewer than `depth` others are, a short one behind
+    /// hundreds maybe before. Does no I/O itself.
     /// An error means that the request was not accepted (no such file, or the system is out of
     /// resources) and no completion will come. A range past the end of the file is accepted and
     /// completes with an error.
@@ -222,7 +280,7 @@ impl ReadQueue {
         let mut st = self.shared.lock();
         if r.len > 0 && inside {
             st.waiting.push_back(r);
-            if let Err(e) = self.backend.wake(false) {
+            if let Err(e) = self.backend.wake(&st, false) {
                 st.waiting.pop_back();
                 return Err(e);
             }
@@ -275,7 +333,7 @@ impl ReadQueue {
             }));
         if st.running > 0 {
             // Without it the reads under way end by themselves.
-            let _ = self.backend.wake(true);
+            let _ = self.backend.wake(&st, true);
         }
         while st.running > 0 {
             st = self.shared.wait(st);
@@ -283,15 +341,15 @@ impl ReadQueue {
         st.cancelling -= 1;
         if st.cancelling == 0 && !st.waiting.is_empty() {
             // Submitted by other threads meanwhile, and left alone.
-            self.wake_surely();
+            self.wake_surely(&st);
         }
         drop(st);
         self.shared.ended.notify_all();
     }
 
     /// Wakes the backend's threads where a wake-up that fails would never be made up for.
-    fn wake_surely(&self) {
-        while self.backend.wake(true).is_err() {
+    fn wake_surely(&self, st: &State) {
+        while self.backend.wake(st, true).is_err() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -304,7 +362,7 @@ impl Drop for ReadQueue {
         {
             let mut st = self.shared.lock();
             st.closing = true;
-            self.wake_surely();
+            self.wake_surely(&st);
             drop(st);
         }
         self.backend.join();

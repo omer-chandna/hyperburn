@@ -245,9 +245,10 @@ int kv_write_capacity(int bc) { return std::min<int>(bc / kIdxPool + 2, kKvMinDy
 
 // Carves pass-temporary scratch buffers for `tc` pass columns and `bc` block columns.
 // When `narrow_only` is true (`tc == kMaxCols && bc == kMaxCols`), wave/indexer scratch is sized for narrow passes
-// only (~9-13 MiB total), allowing wide-pass scratch (~439-453 MiB) to overlay borrowable VRAM expert slots during
+// only (~9-13 MiB total), allowing wide-pass scratch (~471-485 MiB) to overlay borrowable VRAM expert slots during
 // wide passes while staying available for decode/verify expert caching outside wide passes.
-void carve_scratch(Arena& a, const Model& m, int tc, int bc, int max_seq, bool narrow_only, Bufs* b) {
+// cpu: the CPU may compute experts of a wide pass.
+void carve_scratch(Arena& a, const Model& m, int tc, int bc, int max_seq, bool narrow_only, bool cpu, Bufs* b) {
     // What AtColumn moves: kept for all columns of a pass.
     const uint64_t P = tc;
     b->R = a.take<float>(P * kDH);
@@ -312,6 +313,7 @@ void carve_scratch(Arena& a, const Model& m, int tc, int bc, int max_seq, bool n
     b->ple_nv = b->conv;
     const uint64_t idx_cols = narrow_only ? kMaxCols : kIdxBatch;
     b->idx_scores = a.take<float>(idx_cols * (max_seq / kIdxPool));
+    b->outs = narrow_only || !cpu ? nullptr : a.take<float>(std::min<uint64_t>(kCpuUses, P * kNUsed) * kD);
 }
 
 // Carves persistent buffers, states, KV caches, and shared small metadata (identical in b_narrow and b_wide).
@@ -386,11 +388,11 @@ void carve_permanent(Arena& a, const Model& m, int bc, int max_seq, int kv_mode,
     }
 }
 
-uint64_t wide_scratch_size(const Model& m, int tc, int bc, int max_seq) {
+uint64_t wide_scratch_size(const Model& m, int tc, int bc, int max_seq, bool cpu) {
     if (tc <= kMaxCols) return 0;
     Arena a;
     Bufs b{};
-    carve_scratch(a, m, tc, bc, max_seq, false, &b);
+    carve_scratch(a, m, tc, bc, max_seq, false, cpu, &b);
     return align256(a.off);
 }
 
@@ -399,13 +401,15 @@ uint64_t perm_arena_bytes(const Model& m, int bc, int max_seq, int kv_mode, bool
     Bufs b{};
     std::vector<Layer> layers = m.layers;
     carve_permanent(a, m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots, &b, &layers);
-    carve_scratch(a, m, kMaxCols, kMaxCols, max_seq, true, &b);
+    carve_scratch(a, m, kMaxCols, kMaxCols, max_seq, true, false, &b);
     return align256(a.off);
 }
 
-uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots) {
+uint64_t buffer_bytes(const Model& m, int tc, int bc, int max_seq, int kv_mode, bool kv_tiered, int kv_n_slots,
+                      bool cpu) {
     if (tc <= kMaxCols) return perm_arena_bytes(m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots);
-    return perm_arena_bytes(m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots) + wide_scratch_size(m, tc, bc, max_seq);
+    return perm_arena_bytes(m, bc, max_seq, kv_mode, kv_tiered, kv_n_slots) +
+           wide_scratch_size(m, tc, bc, max_seq, cpu);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -626,7 +630,7 @@ void destroy_engine(Q4Engine* e) {
     e->wide.release();
     e->slots.release();
     for (KvTierCache& kc : e->kv_tier) kc.release();
-    for (cudaEvent_t ev : {e->ev_ids, e->ev_fill[0], e->ev_fill[1]}) {
+    for (cudaEvent_t ev : {e->ev_ids, e->ev_fill[0], e->ev_fill[1], e->ev_staged[0], e->ev_staged[1]}) {
         if (ev) cudaEventDestroy(ev);
     }
     if (e->copy_stream) cudaStreamDestroy(e->copy_stream);
@@ -1225,10 +1229,8 @@ ak_status attn_block(Q4Engine& e, const Layer& L, int layer, int T, int pos0, co
         for (int c0 = 0; c0 < n_sparse; c0 += kIdxBatch) {
             const int bn = std::min(kIdxBatch, n_sparse - c0);
             const int bp = pos_s + c0;
-            const int max_vis = (bp + bn) / kIdxPool;
-            k_idx_score<<<dim3((max_vis + 7) / 8, bn), 256, 0, s>>>(
-                idx_q + static_cast<size_t>(c0) * kIdxHq * kIdxHd, L.idx_k_pool, b.idx_scores, score_stride, bp,
-                inv_sqrt_hd);
+            launch_idx_score(idx_q + static_cast<size_t>(c0) * kIdxHq * kIdxHd, L.idx_k_pool, b.idx_scores,
+                             score_stride, bp, bn, inv_sqrt_hd, s);
             k_idx_topk<<<bn, kIdxTopBlocks, 0, s>>>(b.idx_scores, score_stride, b.idx_sel, bp);
             const float* qfc = qf + static_cast<size_t>(c_dense + c0) * kHq * kHd;
             const float* qgc = qg + static_cast<size_t>(c_dense + c0) * kHq * 2 * kHd;
@@ -1947,10 +1949,8 @@ ak_status take_routes(Q4Engine& e, WidePass& wp, int b) {
     TRY(ck(cudaEventSynchronize(w.ev_routed[b])));
     const double t1 = now_ms();
     const int c0 = wp.blocks[b].c0, T = wp.blocks[b].n;
-    // Between two routers the host has waited for, the GPU has computed one block.
     const bool waited = t1 - t0 > 0.05;
-    if (waited && at.routed_ms > 0) w.ms_per_col += 0.1 * ((t1 - at.routed_ms) / T - w.ms_per_col);
-    at.routed_ms = waited ? t1 : 0;
+    note_router(e, wp, b, waited, t1);
 
     const int* ids = e.h_ids + static_cast<size_t>(c0) * kNUsed;
     const int n = T * kNUsed;
@@ -2012,7 +2012,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
     at.rounds = false;
     at.half = -1;
     at.in_half = 0;
-    at.routed_ms = 0;
+    at.sent = 0;
     at.deferred.clear();
     if (ex.stall_next + 2 * n_blocks > static_cast<int>(ex.ev_stall.size()) && !ex.stall_pairs.empty()) {
         TRY(ck(cudaEventSynchronize(ex.ev_stall[ex.stall_pairs.back().second])));
@@ -2047,7 +2047,31 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
         for (int x = 0; x < kNExp && !waits; ++x) waits = uses_expert(at, b, x) && !launched[x];
         int gap = -1;
         if (waits) TRY(stall_mark(e, &gap));
-        if (wp.cpu) TRY(cpu_experts(e, wp, b));
+        // Launches `experts` for when their copies have ended.
+        auto launch_arriving = [&]() -> ak_status {
+            if (!ex.full_preload) TRY(await_copies(e, wp, experts));
+            if (gap >= 0) {
+                int ready = -1;
+                TRY(stall_mark(e, &ready));
+                ex.stall_pairs.emplace_back(gap, ready);
+                gap = -1;
+            }
+            return launch_wave(e, wp, b, experts);
+        };
+        if (wp.cpu) {
+            // The experts on their way to VRAM first: the GPU computes them while the CPU is at the rest.
+            experts.clear();
+            for (int x = 0; x < kNExp; ++x) {
+                if (at.at[x] != At::kVram || launched[x] || !uses_expert(at, b, x)) continue;
+                experts.push_back(x);
+                launched[x] = true;
+            }
+            if (!experts.empty()) {
+                TRY(launch_arriving());
+                TRY(flush(e, e.stream));
+            }
+            TRY(cpu_experts(e, wp, b));
+        }
         if (!ex.full_preload) TRY(finish_deferred_copies(e, wp));
         while (waits) {
             waits = false;
@@ -2073,14 +2097,7 @@ ak_status wide_experts(Q4Engine& e, WidePass& wp, const int32_t* tokens, int pos
             if (waits && experts.empty()) {
                 return hyperburn_fail(HYPERBURN_ERR_OOM, "qwen4exp: no VRAM slot for an expert of layer %d", layer);
             }
-            if (!ex.full_preload) TRY(await_copies(e, wp, experts));
-            if (gap >= 0) {
-                int ready = -1;
-                TRY(stall_mark(e, &ready));
-                ex.stall_pairs.emplace_back(gap, ready);
-                gap = -1;
-            }
-            TRY(launch_wave(e, wp, b, experts));
+            TRY(launch_arriving());
             for (const int x : experts) {
                 if (!ex.full_preload) ex.slot_pinned[ex.slot_of[ExpertManager::key(layer, x)]] = 0;
             }
@@ -2147,7 +2164,7 @@ ak_status wide_pass(Q4Engine& e, const int32_t* tokens, int T, int pos0, int n_o
     if (ex.wide_scratch_bytes > 0) {
         e.b_wide = e.b_narrow;
         Arena wa{reinterpret_cast<char*>(ex.vram_blob + ex.wide_scratch_off), 0};
-        carve_scratch(wa, e.m, T, max_bn, e.max_seq, false, &e.b_wide);
+        carve_scratch(wa, e.m, T, max_bn, e.max_seq, false, w.h_out != nullptr, &e.b_wide);
         const uint64_t needed = align256(wa.off);
         if (needed > ex.wide_scratch_bytes) {
             return hyperburn_fail(HYPERBURN_ERR_DEVICE,
@@ -2445,7 +2462,9 @@ ak_status init_wide(Q4Engine& e, bool cpu) {
     }
     w.ms_per_byte = (now_ms() - began) / static_cast<double>(bytes);
     if (!cpu) return AK_OK;
-    for (cudaEvent_t& ev : w.ev_half) TRY(ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)));
+    for (cudaEvent_t* ev : {&w.ev_half[0], &w.ev_half[1], &w.ev_sent}) {
+        TRY(ck(cudaEventCreateWithFlags(ev, cudaEventDisableTiming)));
+    }
     TRY(pin(static_cast<uint64_t>(e.tc) * kD, "the experts' inputs", &q));
     w.h_xq = static_cast<int8_t*>(q);
     TRY(pin(sizeof(float) * e.tc * (kD / 32), "the experts' inputs", &q));
@@ -2594,7 +2613,8 @@ hyperburn_status plan(const char* gguf, int32_t max_seq, const std::array<int32_
     TRY(parse_all(gguf, placement, &pl->h));
     TRY(describe(pl->h, &pl->m, &pl->wp));
     TRY(kv_tier_plan(pl->m, max_seq, t[kTKvMode], t[kTKvVramMib], &pl->kv_tiered, &pl->kv_n_slots));
-    pl->buffers = buffer_bytes(pl->m, pass_cols(t), block_cols(t), max_seq, t[kTKvMode], pl->kv_tiered, pl->kv_n_slots);
+    pl->buffers = buffer_bytes(pl->m, pass_cols(t), block_cols(t), max_seq, t[kTKvMode], pl->kv_tiered, pl->kv_n_slots,
+                               t[kTExpertCompute] != 0);
     pl->total = pl->wp.bytes + pl->buffers + kReserve;
     return HYPERBURN_OK;
 }
@@ -2761,6 +2781,7 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
     TRY(ck(cudaStreamCreateWithFlags(&e->copy_stream, cudaStreamNonBlocking)));
     TRY(ck(cudaEventCreateWithFlags(&e->ev_ids, cudaEventDisableTiming)));
     for (cudaEvent_t& ev : e->ev_fill) TRY(ck(cudaEventCreate(&ev)));
+    for (cudaEvent_t& ev : e->ev_staged) TRY(ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)));
     TRY(check_fast_math(e->stream));
     // Weights: Mats point into the blob (describe fills their offsets directly into e->m).
     TRY(alloc_vram(pl->wp.bytes, &e->wblob, t[kTRefuseVram] == 1));
@@ -2787,7 +2808,8 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
     // Buffers, caches, states. When dynamic expert caching has at least one full layer of VRAM
     // (every planned placement) and wide passes are enabled (tc > kMaxCols), wide-pass scratch overlays
     // borrowable decode-only expert slots at the tail of vram_blob instead of sitting idle in arena.
-    const uint64_t ws_bytes = wide_scratch_size(e->m, e->tc, e->bc, max_seq);
+    const bool cpu = t[kTExpertCompute] != 0;
+    const uint64_t ws_bytes = wide_scratch_size(e->m, e->tc, e->bc, max_seq, cpu);
     const size_t total_ex = static_cast<size_t>(e->m.expert_layers()) * kNExp;
     bool all_preloaded = false;
     if (placement->expert_tier && placement->n_moe_layers == e->m.expert_layers() && placement->n_experts == kNExp) {
@@ -2800,11 +2822,11 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
     TRY(alloc_vram(arena_bb, &e->arena, t[kTRefuseVram] == 2));
     Arena a{e->arena, 0};
     carve_permanent(a, e->m, e->bc, max_seq, e->kv_mode, e->kv_tiered, e->kv_n_slots, &e->b_narrow, &e->m.layers);
-    carve_scratch(a, e->m, kMaxCols, kMaxCols, max_seq, true, &e->b_narrow);
+    carve_scratch(a, e->m, kMaxCols, kMaxCols, max_seq, true, false, &e->b_narrow);
     e->b_wide = e->b_narrow;
     if (ws_bytes > 0 && !overlap_wide) {
         a.off = align256(a.off);
-        carve_scratch(a, e->m, e->tc, e->bc, max_seq, false, &e->b_wide);
+        carve_scratch(a, e->m, e->tc, e->bc, max_seq, false, cpu, &e->b_wide);
     }
     e->b = e->b_narrow;
     TRY(ck(cudaMemsetAsync(e->b.best, 0, sizeof(unsigned long long) * kMaxCols, e->stream)));
@@ -2834,11 +2856,11 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
                      overlap_wide ? ws_bytes : 0, lent, max_seq));
     if (overlap_wide) {
         Arena wa{reinterpret_cast<char*>(e->ex.vram_blob + e->ex.wide_scratch_off), 0};
-        carve_scratch(wa, e->m, e->tc, e->bc, max_seq, false, &e->b_wide);
+        carve_scratch(wa, e->m, e->tc, e->bc, max_seq, false, cpu, &e->b_wide);
     }
     e->vram = pl->wp.bytes + arena_bb + e->ex.vram_bytes + kReserve;
-    TRY(init_wide(*e, t[kTExpertCompute] != 0));
-    if (t[kTExpertCompute] != 0 && !e->ex.full_preload) {  // a full preload misses nothing
+    TRY(init_wide(*e, cpu));
+    if (cpu && !e->ex.full_preload) {  // a full preload misses nothing
         TRY(pin(sizeof(Handoff), "the experts' handoff", &q));
         std::memset(q, 0, sizeof(Handoff));
         e->hy.h = static_cast<Handoff*>(q);
@@ -2909,6 +2931,11 @@ hyperburn_status create_impl(const char* gguf, int32_t max_seq, const int32_t* t
     info->max_cols = kMaxCols;
     info->n_snapshot_slots = e->slots.count();
     info->vram_bytes = e->vram;
+    if (e->slots.count() > 0) {  // without a slot, nothing could go on from a loaded KV cache
+        e->state_format = state_format(e->m, e->kv_mode, kKvModeNames[e->kv_mode]);
+        info->slot_bytes = saved_slot_bytes(e->m);
+        info->state_format = e->state_format.c_str();
+    }
     *out = reinterpret_cast<hyperburn_engine*>(e.release());
     return HYPERBURN_OK;
 }
@@ -2963,12 +2990,18 @@ hyperburn_status check_committed(const Q4Engine& e, const char* fn) {
     return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: the previous round has not been committed (call commit)", fn);
 }
 
+// How many of seq_tokens can be gone back to or handed out. Not the columns of a round that waits for its commit: only
+// that fills the draft layer's caches for them.
+size_t held_tokens(const Q4Engine& e) {
+    return e.round > 0 ? std::min(e.seq_tokens.size(), static_cast<size_t>(e.p)) : e.seq_tokens.size();
+}
+
 hyperburn_status check_slot(const Q4Engine& e, int32_t slot, const char* fn) {
     if (slot >= 0 && slot < e.slots.count()) return HYPERBURN_OK;
     return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: slot %d outside 0..%d", fn, slot, e.slots.count() - 1);
 }
 
-// For snapshot, restore and drop_slot.
+// For the calls that name a slot, but for prefill.
 hyperburn_status check_slot_call(const hyperburn_engine* eng, int32_t slot, const char* fn) {
     if (!eng) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: NULL engine", fn);
     const Q4Engine& e = *reinterpret_cast<const Q4Engine*>(eng);
@@ -3228,7 +3261,11 @@ hyperburn_status q_round(hyperburn_engine* eng, const hyperburn_round_in* in, hy
         // attribute its GPU time to first_ms (the fill cost) rather than verify_ms.
         float fill = 0.f;
         if (e.fill_recorded) {
-            TRY(ck(cudaEventElapsedTime(&fill, e.ev_fill[0], e.ev_fill[1])));
+            const ak_status st = ck(cudaEventElapsedTime(&fill, e.ev_fill[0], e.ev_fill[1]));
+            if (st != AK_OK) {
+                e.seq_tokens.resize(static_cast<size_t>(e.p));  // there is no round to commit
+                return st;
+            }
             e.fill_recorded = false;
         }
 
@@ -3304,7 +3341,8 @@ hyperburn_status q_restore(hyperburn_engine* eng, int32_t slot) {
         Q4Engine& e = *E(eng);
         const std::vector<int32_t>& prefix = e.slots.prefix[slot];
         if (prefix.empty()) return hyperburn_fail(HYPERBURN_ERR_INVALID, "restore: slot %d is empty", slot);
-        if (e.seq_tokens.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), e.seq_tokens.begin())) {
+        const size_t held = held_tokens(e);
+        if (held < prefix.size() || !std::equal(prefix.begin(), prefix.end(), e.seq_tokens.begin())) {
             return hyperburn_fail(HYPERBURN_ERR_INVALID,
                                 "restore: the KV cache no longer holds the %zu tokens of slot %d (prefill them again)",
                                 prefix.size(), slot);
@@ -3312,6 +3350,7 @@ hyperburn_status q_restore(hyperburn_engine* eng, int32_t slot) {
         TRY(use_device(e));
         e.ready = false;
         Call call(e);
+        e.seq_tokens.resize(held);  // only now: a round stays as it was if the slot is refused
         TRY(load_states(e, slot, static_cast<int>(prefix.size())));
         TRY(ck(cudaStreamSynchronize(e.stream)));
         call.ok = true;
@@ -3329,6 +3368,170 @@ hyperburn_status q_drop_slot(hyperburn_engine* eng, int32_t slot) {
     TRY(check_slot_call(eng, slot, "drop_slot"));
     E(eng)->slots.drop(slot);
     return HYPERBURN_OK;
+}
+
+// ---- A conversation's state as bytes (qwen4exp_state.cuh)
+
+hyperburn_status check_state_call(const hyperburn_engine* eng, const char* fn) {
+    if (!eng) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: NULL engine", fn);
+    if (reinterpret_cast<const Q4Engine*>(eng)->slots.count() > 0) return HYPERBURN_OK;
+    return hyperburn_fail(HYPERBURN_ERR_UNSUPPORTED, "%s: this engine has no snapshot slots", fn);
+}
+
+hyperburn_status check_part(const Q4Engine& e, int32_t from, int32_t to, const char* fn) {
+    if (from >= 0 && from % kIdxPool == 0 && from < to && to <= e.max_seq) return HYPERBURN_OK;
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: a part of [%d, %d); it begins at a multiple of %d and ends by %d",
+                        fn, from, to, kIdxPool, e.max_seq);
+}
+
+// What the caller's memory must have.
+hyperburn_status check_bytes(const void* p, uint64_t bytes, uint64_t want, const char* fn) {
+    if (!p) return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: NULL argument", fn);
+    if (bytes == want) return HYPERBURN_OK;
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: %llu bytes, but it takes %llu", fn,
+                        static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(want));
+}
+
+// That the KV cache holds [0, pos) of the sequence.
+hyperburn_status check_held(const Q4Engine& e, int32_t pos, const char* fn) {
+    TRY(check_committed(e, fn));
+    if (pos >= 1 && static_cast<size_t>(pos) <= e.seq_tokens.size()) return HYPERBURN_OK;
+    return hyperburn_fail(HYPERBURN_ERR_INVALID, "%s: position %d, but the engine holds %zu tokens", fn, pos,
+                        e.seq_tokens.size());
+}
+
+// Waits for what earlier calls have queued: the fill of the draft layer after a commit, or the copy of a snapshot.
+hyperburn_status drain(Q4Engine& e) { return ck(cudaStreamSynchronize(e.stream)); }
+
+hyperburn_status q_kv_bytes(hyperburn_engine* eng, int32_t from, int32_t to, uint64_t* out) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        TRY(check_state_call(eng, "kv_bytes"));
+        if (!out) return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_bytes: NULL argument");
+        TRY(check_part(*E(eng), from, to, "kv_bytes"));
+        kv_runs(*E(eng), from, to, out);
+        return HYPERBURN_OK;
+    });
+}
+
+hyperburn_status q_kv_save(hyperburn_engine* eng, int32_t from, int32_t to, void* dst, uint64_t bytes) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        TRY(check_state_call(eng, "kv_save"));
+        Q4Engine& e = *E(eng);
+        TRY(check_part(e, from, to, "kv_save"));
+        TRY(check_held(e, to, "kv_save"));
+        uint64_t want = 0;
+        const std::vector<KvRun> runs = kv_runs(e, from, to, &want);
+        TRY(check_bytes(dst, bytes, want, "kv_save"));
+        TRY(use_device(e));
+        const bool ready = std::exchange(e.ready, false);
+        Call call(e);
+        TRY(drain(e));
+        StagedCopies copies(e, true);
+        for (const KvRun& run : runs) TRY(copies.add(run, static_cast<uint8_t*>(dst) + run.off));
+        TRY(copies.finish());
+        call.ok = true;
+        e.ready = ready;
+        return HYPERBURN_OK;
+    });
+}
+
+hyperburn_status q_kv_load(hyperburn_engine* eng, const int32_t* tokens, int32_t n, const hyperburn_kv_part* parts,
+                         int32_t n_parts) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        TRY(check_state_call(eng, "kv_load"));
+        if (!tokens || !parts || n_parts < 1) {
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: no tokens or no parts");
+        }
+        Q4Engine& e = *E(eng);
+        std::vector<std::vector<KvRun>> runs;
+        int32_t end = 0;
+        for (const hyperburn_kv_part* p = parts; p != parts + n_parts; ++p) {
+            TRY(check_part(e, p->from, p->to, "kv_load"));
+            if (p->from > end || p->to <= end) {
+                return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: a part of [%d, %d) after %d positions", p->from,
+                                    p->to, end);
+            }
+            uint64_t want = 0;
+            runs.push_back(kv_runs(e, p->from, p->to, &want));
+            TRY(check_bytes(p->data, p->bytes, want, "kv_load"));
+            end = p->to;
+        }
+        if (end != n) return hyperburn_fail(HYPERBURN_ERR_INVALID, "kv_load: %d tokens, but parts up to %d", n, end);
+        TRY(check_tokens(e, tokens, n, "kv_load"));
+        TRY(use_device(e));
+        e.ready = false;
+        e.slots.drop_all();
+        e.seq_tokens.clear();
+        Call call(e);
+        e.p = 0;
+        TRY(reset_state(e));  // leaves no block of a tiered cache in VRAM but the first ones, which are always there
+        TRY(release_kv(e, n));
+        TRY(reserve_kv(e, n));
+        TRY(drain(e));
+        StagedCopies copies(e, false);
+        for (int32_t i = 0; i < n_parts; ++i) {
+            // add only reads it: the copies go the other way.
+            uint8_t* data = const_cast<uint8_t*>(static_cast<const uint8_t*>(parts[i].data));
+            for (const KvRun& run : runs[i]) TRY(copies.add(run, data + run.off));
+        }
+        TRY(copies.finish());
+        e.seq_tokens.assign(tokens, tokens + n);
+        call.ok = true;
+        e.restored = false;
+        return HYPERBURN_OK;  // without e.ready: the recurrent state is that of no tokens
+    });
+}
+
+hyperburn_status q_slot_save(hyperburn_engine* eng, int32_t slot, void* dst, uint64_t bytes) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        TRY(check_slot_call(eng, slot, "slot_save"));
+        Q4Engine& e = *E(eng);
+        const std::vector<int32_t>& prefix = e.slots.prefix[slot];
+        if (prefix.empty()) return hyperburn_fail(HYPERBURN_ERR_INVALID, "slot_save: slot %d is empty", slot);
+        TRY(check_bytes(dst, bytes, saved_slot_bytes(e.m), "slot_save"));
+        TRY(use_device(e));
+        const bool ready = std::exchange(e.ready, false);
+        Call call(e);
+        TRY(drain(e));
+        call.ok = true;
+        e.ready = ready;
+        const hyperburn::PrefixMark mark = hyperburn::prefix_mark(prefix.data(), prefix.size());
+        std::memcpy(dst, &mark, sizeof mark);
+        // The slot has room for 3 raw keys of a layer. Those beyond the prefix are leftovers of another one.
+        const size_t open = prefix.size() % kIdxPool;
+        for (size_t l = 0; l < e.m.layers.size(); ++l) {
+            if (e.m.layers[l].linear) continue;
+            std::memset(idx_in_slot(e, slot, static_cast<int>(l)) + open * kIdxHd, 0,
+                        (kIdxSnapKeys - open) * kIdxHd * sizeof(__half));
+        }
+        std::memcpy(static_cast<uint8_t*>(dst) + sizeof mark, e.slots.state[slot], bytes - sizeof mark);
+        return HYPERBURN_OK;
+    });
+}
+
+hyperburn_status q_slot_load(hyperburn_engine* eng, int32_t slot, int32_t pos, const void* src, uint64_t bytes) {
+    return hyperburn_guard([&]() -> hyperburn_status {
+        TRY(check_slot_call(eng, slot, "slot_load"));
+        Q4Engine& e = *E(eng);
+        TRY(check_bytes(src, bytes, saved_slot_bytes(e.m), "slot_load"));
+        TRY(check_held(e, pos, "slot_load"));
+        hyperburn::PrefixMark mark;
+        std::memcpy(&mark, src, sizeof mark);
+        if (!(mark == hyperburn::prefix_mark(e.seq_tokens.data(), static_cast<size_t>(pos)))) {
+            return hyperburn_fail(HYPERBURN_ERR_INVALID, "slot_load: this is not the state after the %d tokens held",
+                                pos);
+        }
+        TRY(use_device(e));
+        const bool ready = std::exchange(e.ready, false);
+        Call call(e);
+        TRY(drain(e));
+        call.ok = true;
+        e.ready = ready;
+        e.slots.drop(slot);
+        std::memcpy(e.slots.state[slot], static_cast<const uint8_t*>(src) + sizeof mark, bytes - sizeof mark);
+        e.slots.prefix[slot].assign(e.seq_tokens.begin(), e.seq_tokens.begin() + pos);
+        return HYPERBURN_OK;
+    });
 }
 
 hyperburn_status q_profile(hyperburn_engine* eng, float* ms, int32_t* count, int32_t n_kinds) {
@@ -3395,6 +3598,7 @@ const hyperburn_engine_desc& hyperburn_qwen4exp_cuda_desc() {
         "qwen4exp",   "cuda",     kArchitectures, 1,          80,        kTunables, kTCount,
         q_vram_bytes, q_create,   q_destroy,      q_prefill,  q_forward, q_round,   q_commit,
         q_snapshot,   q_restore,  q_drop_slot,    q_profile,  q_expert_stats, q_set_tunables, q_set_sampling,
+        q_kv_bytes,   q_kv_save,  q_kv_load,      q_slot_save, q_slot_load,
     };
     return desc;
 }

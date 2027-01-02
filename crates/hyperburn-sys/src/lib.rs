@@ -58,7 +58,7 @@ pub fn available_ram() -> u64 {
 
 /// The native ABI version this host was built against; must equal
 /// `HYPERBURN_ABI_VERSION` in `native/include/hyperburn/engine.h`.
-pub const EXPECTED_ABI_VERSION: u32 = 6;
+pub const EXPECTED_ABI_VERSION: u32 = 7;
 
 /// Ok when `found` is the ABI version this host expects.
 pub fn check_abi(found: u32) -> Result<(), String> {
@@ -98,13 +98,13 @@ mod tests {
     fn mismatched_abi_is_refused_with_both_numbers() {
         assert_eq!(check_abi(EXPECTED_ABI_VERSION), Ok(()));
         assert_eq!(
-            check_abi(7).unwrap_err(),
-            "native library ABI 7, expected 6"
+            check_abi(8).unwrap_err(),
+            "native library ABI 8, expected 7"
         );
         // A v2 library (no placement, no host io) must be refused, not run with a mismatched create.
         assert_eq!(
             check_abi(2).unwrap_err(),
-            "native library ABI 2, expected 6"
+            "native library ABI 2, expected 7"
         );
     }
 

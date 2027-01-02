@@ -15,7 +15,8 @@
 //   - A pass that copies its misses, or some of them, reads it on the copy stream. The compute stream waits for each of
 //     these copies, so a hybrid pass that has heard from the GPU is past them. A pass that reads a prompt reuses places
 //     whose last copy to VRAM has ended: empty places first, then places duplicated in VRAM, then cold startup or
-//     wide-pass places (`last == 0`) while keeping decode-touched experts (`last > 0`).
+//     wide-pass places of layers it is done with (`last == 0`) while keeping decode-touched experts (`last > 0`), then
+//     those of the farthest layers yet to come, the decode-touched ones last of all.
 // Besides, an expert predicted for a layer keeps its place until that layer has been served (`wanted_by`).
 //
 // A place gives up its expert before it is written to. The new one is found only once all of it is there; a read that

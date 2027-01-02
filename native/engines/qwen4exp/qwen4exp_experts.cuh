@@ -146,8 +146,9 @@ struct ExpertManager {
     // Compute-stream stall timing where the experts are copied: a pool of timing events recorded on the compute
     // stream, read in pairs (start, end) once the stream has passed them (after the next ev_ids sync, when the pool is
     // used up, or at the end of a pass); then the pool is reused. A pair spans the time from the launch of the experts
-    // at hand, over the host's work on the others, to the end of the wait for their copies: one for each block of a
-    // wide pass that has others, and one for each wave with misses of a narrow pass.
+    // at hand to the end of the wait for the copies of others: one for each block of a wide pass that has others, and
+    // one for each wave with misses of a narrow pass. If none of a block's are on their way yet, it takes in the
+    // host's work on them too.
     std::vector<cudaEvent_t> ev_stall;
     std::vector<std::pair<int, int>> stall_pairs;  // recorded, not yet read
     int stall_next = 0;

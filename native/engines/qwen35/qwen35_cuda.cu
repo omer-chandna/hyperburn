@@ -3675,6 +3675,7 @@ const hyperburn_engine_desc& hyperburn_qwen35_cuda_desc() {
         "qwen35",     "cuda",    kArchitectures, 1,         80,        kTunables, kTCount,
         q_vram_bytes, q_create,  q_destroy,      q_prefill, q_forward, q_round,   q_commit,
         q_snapshot,   q_restore, q_drop_slot,    q_profile, q_expert_stats, nullptr, q_set_sampling,
+        nullptr,      nullptr,   nullptr,        nullptr,   nullptr,  // kv_bytes to slot_load: unsupported
     };
     return desc;
 }

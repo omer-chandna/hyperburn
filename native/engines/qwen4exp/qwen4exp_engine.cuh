@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -39,9 +40,11 @@ constexpr int kWideMinBlocks = 2;    // a pass has as many blocks as this, unles
 constexpr int kWideMinCols = 128;    // they would be smaller than this
 constexpr int kWaveUses = 4096;      // uses one wave of launches computes
 constexpr int kWaves = 32;           // waves the host may be ahead of the GPU
-constexpr int kCpuUses = 4096;       // outputs one half of h_out holds
+constexpr int kCpuUses = 4096;       // outputs of the CPU that one half of h_out holds, and Bufs::outs
+constexpr int kCpuEarly = kCpuUses / 2;  // of these, what cpu_early may fill: the rest is split_missing's
 constexpr int kCpuJobs = 64;         // jobs of one batch: few experts, so that their weights stay in the L3 cache
 constexpr double kCpuBatchMs = 1.0;  // work for less than kCpuJobs jobs that is a batch as well (cpu_early)
+constexpr int kRoutersAhead = 2;     // copy_early plans up to the end of the router after the next, at most
 constexpr double kFirstMsPerCol = 0.02;  // GPU time of a column in one layer, until it is measured
 constexpr float kWorthShare = 8.f;   // uses of an expert that all columns of a prompt chose, besides its count
 
@@ -61,6 +64,7 @@ struct Bufs {
     ExpertTile* tiles;
     int8_t *swq, *esq;
     float *swd, *esd;
+    float* outs;        // the CPU's outputs for a layer, from h_out [kCpuUses][kD]. Null if there are none
     const uint8_t** pair_ptrs;  // the current group's weights by pair [kMaxPairs]
     VramGroup* vram_groups;     // deduplicated VRAM experts for T <= kFusedMaxCols [kGroupMaxCols * kNUsed]
     int* n_vram_groups;         // device scalar count of vram_groups
@@ -108,7 +112,8 @@ struct Wide {
     float* h_xd = nullptr;           // pinned [tc][kD / 32]
     float* h_out = nullptr;          // pinned [2][kCpuUses][kD], the CPU's outputs, for one layer and the next
     int half = 0;
-    cudaEvent_t ev_half[2] = {};     // the GPU has fetched the last of the outputs from a half
+    cudaEvent_t ev_half[2] = {};     // the GPU has taken the last of a half's outputs from Bufs::outs to ybuf
+    cudaEvent_t ev_sent = nullptr;   // the outputs copied to Bufs::outs so far are there
     cudaEvent_t ev_wave[kWaves] = {};
     std::vector<cudaEvent_t> ev_routed;  // by block: the router's choice is on the host, and its input in h_xq, h_xd
     uint64_t wave = 0, waves_ended = 0;  // numbers of the last wave launched, and of the last known to have ended
@@ -121,7 +126,9 @@ struct Wide {
     std::vector<float> worth;            // [n_layers * kNExp], in the unit of ExpertManager::freq
     double ms_per_byte = 0;  // of a copy to VRAM, measured when the engine is created
     // Measured, as moving averages.
-    double ms_per_col = kFirstMsPerCol;  // of a layer's trunk and experts on the GPU
+    // By Layer::linear, per column: from the router of a block to that of the next. In between the GPU computes that
+    // block's experts of the layer before, and its trunk.
+    std::array<double, 2> ms_per_col = {kFirstMsPerCol, kFirstMsPerCol};
     double cpu_guess = 0;    // cpu_ms_for of the jobs queued
     double cpu_scale = 1;    // time of the CPU's part over cpu_ms_for's guess
     double link_free = 0;    // when the copies queued so far will have ended, by now_ms
@@ -130,14 +137,14 @@ struct Wide {
     void forget() {
         std::fill(on_loan.begin(), on_loan.end(), uint8_t{0});
         std::fill(worth.begin(), worth.end(), 0.f);
-        ms_per_col = kFirstMsPerCol;
+        ms_per_col.fill(kFirstMsPerCol);
         cpu_guess = 0;
         cpu_scale = 1;
         link_free = 0;
     }
 
     void release() {
-        for (cudaEvent_t ev : ev_half) {
+        for (cudaEvent_t ev : {ev_half[0], ev_half[1], ev_sent}) {
             if (ev) cudaEventDestroy(ev);
         }
         for (cudaEvent_t ev : ev_wave) {
@@ -350,6 +357,7 @@ struct Q4Engine {
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t ev_ids = nullptr;
     cudaEvent_t ev_fill[2] = {};  // before and after a narrow pass fills the draft layer's caches
+    cudaEvent_t ev_staged[2] = {};  // the copies through a half of h_rows have ended (StagedCopies)
     uint8_t* wblob = nullptr;
     char* arena = nullptr;
     Bufs b{};
@@ -386,11 +394,12 @@ struct Q4Engine {
     int prof_n[kProfileKinds] = {};      // rounds, drafts after a round's first, rounds
     Due due;
     // The tokens whose keys and values the attention caches hold: those of the committed positions, which PLE's n-gram
-    // hashing reads too, and of such a round. After a restore, also the later ones, until a pass or a draft writes
-    // there. Never more than ExpertManager::kv_limit.
+    // hashing reads too, and of such a round (but see held_tokens). After a restore, also the later committed ones,
+    // until a pass or a draft writes there. Never more than ExpertManager::kv_limit.
     std::vector<int32_t> seq_tokens;
     bool ready = false;
     Slots slots;
+    std::string state_format;            // of hyperburn_model_info
     bool restored = false;               // and no pass has run since
     // expert statistics by tier (VRAM = 0, RAM = 1, FILE = 2)
     uint64_t hits[3] = {0, 0, 0};
