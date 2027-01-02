@@ -1,5 +1,5 @@
 use crate::commands;
-use crate::config::{Config, KeepRam};
+use crate::config::{Config, KeepRam, KeepSsd};
 use crate::connect::store::Store;
 use crate::connect::{self, Meta, claude_code, codex, orca};
 use crate::model_source::CliModelSource;
@@ -41,6 +41,12 @@ pub struct Args {
     /// experts' RAM [default: config `serve.keep_ram`, else auto].
     #[arg(long, value_name = "SIZE")]
     keep_ram: Option<KeepRam>,
+    /// Disk budget for conversations kept on the SSD across switches and restarts: `off` (default) or a size such as
+    /// `20GB`. Conversations are stored unencrypted in a folder readable only by this user, written only between
+    /// requests or on unload; delete them with `hyperburn conversations --clear`
+    /// [default: config `serve.keep_ssd`, else off].
+    #[arg(long, value_name = "SIZE")]
+    keep_ssd: Option<KeepSsd>,
     /// Unload the loaded model after this long without requests, e.g. `15m`, `1h`
     /// [default: config `serve.idle_timeout`, else 1h].
     #[arg(long, value_name = "DURATION", value_parser = parse_idle_timeout)]
@@ -128,6 +134,10 @@ pub fn run(args: Args) -> Result<()> {
         Some(k) => k,
         None => cfg.serve_keep_ram()?,
     };
+    let keep_ssd = match args.keep_ssd {
+        Some(k) => k,
+        None => cfg.serve_keep_ssd()?,
+    };
     let idle_unload = match args.idle_timeout {
         Some(d) => d,
         None => cfg.serve_idle_timeout()?,
@@ -161,6 +171,8 @@ pub fn run(args: Args) -> Result<()> {
         ram_budget: args.ram_budget,
         ram_safety,
         keep_ram: keep_ram.0,
+        keep_ssd: keep_ssd.0,
+        conversations_dir: (keep_ssd.0 > 0).then(paths::conversations_dir),
         idle_unload,
         upstream,
         codex_upstream,
