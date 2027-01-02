@@ -375,8 +375,9 @@ fn helpers_read_many_short_requests_and_leave_a_few_alone() {
     }
 }
 
-/// The helpers go back to sleep while a long request is in front. Once the first thread has taken it,
-/// the many short ones behind it are theirs, without another `submit` to wake them.
+/// The helpers go back to sleep while a long request is in front, and do not search the line for a short
+/// one. Once the first thread has taken it, the many short ones behind it are theirs, without another
+/// `submit` to wake them.
 #[cfg(windows)]
 #[test]
 fn helpers_read_the_short_requests_behind_long_ones() {
@@ -396,7 +397,21 @@ fn helpers_read_the_short_requests_behind_long_ones() {
             .enumerate()
             .map(|(i, r)| Request { tag: i as u64, ..r }),
     );
-    release(&q, true);
+    {
+        let mut st = q.shared.lock();
+        st.start_at_most = None;
+        st.helpers_only = true;
+        // What a helper would get now.
+        if let Some(r) = st.take_short() {
+            // Nothing may be under way when the buffers are freed.
+            st.running -= 1;
+            st.start_at_most = Some(0);
+            drop(st);
+            panic!("request {} has passed the long ones", r.tag);
+        }
+        // As the next `submit` would, and not as `release`: only the first thread can wake the helpers.
+        q.backend.wake(&st, false).unwrap();
+    }
     let got = collect(&q, LONGS + SHORTS);
     assert!(got.values().all(|r| r.is_ok()));
     for dst in &longs {
