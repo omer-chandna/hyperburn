@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
 use hyperburn_sys::engine::{
-    Engine, EngineDesc, EngineError, KvPart, NativeEngine, RoundIn, RoundKind, RoundOut, Sampling,
-    Snap, Status,
+    Engine, EngineDesc, EngineError, ExpertStats, KvPart, NativeEngine, RoundIn, RoundKind,
+    RoundOut, Sampling, Snap, Status,
 };
 #[cfg(feature = "cuda")]
 use hyperburn_sys::io::{
@@ -949,13 +949,12 @@ fn qwen4exp_pin_refusal_demotes_to_the_file_tier() {
         let sha = prefill_sha(&mut eng, prompt);
         (sha, eng.expert_stats().expect("expert_stats"))
     };
-    // As planned (no limit): RAM-tier hits in the first and the last layer.
+    // As planned (no limit): RAM-tier hits in the first layer of each expert size. A prompt takes places from the later
+    // ones when it has none of their size behind it.
+    let in_every_size = |st: &ExpertStats| [0, 8, 32].iter().all(|&l| st.layer_hits[l][1] > 0);
     let (sha, planned) = run(0);
     assert_eq!(sha, want, "planned placement");
-    assert!(
-        planned.layer_hits[0][1] > 0 && planned.layer_hits[39][1] > 0,
-        "{planned:?}"
-    );
+    assert!(in_every_size(&planned), "{planned:?}");
     assert_eq!(
         (planned.ram_pinned_bytes, planned.ram_pageable_bytes),
         (pl.ram_expert_bytes, 0)
@@ -964,10 +963,7 @@ fn qwen4exp_pin_refusal_demotes_to_the_file_tier() {
     // succeeds, no bit changes.
     let (sha, part) = run(1024);
     assert_eq!(sha, want, "1 GiB pinned");
-    assert!(
-        part.layer_hits[0][1] > 0 && part.layer_hits[39][1] > 0,
-        "{part:?}"
-    );
+    assert!(in_every_size(&part), "{part:?}");
     assert!(part.hits[1] < planned.hits[1], "{part:?} vs {planned:?}");
     assert!(part.hits[2] > planned.hits[2], "{part:?} vs {planned:?}");
     assert!(
