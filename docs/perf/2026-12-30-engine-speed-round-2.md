@@ -102,7 +102,7 @@ Phase A against the engine after all of this section, 2027-01-01, 18.8 to 19.0 G
 | `session`, back to another conversation | 3 | 6,720 ms | 4,861 ms | **-28 %** | |
 | `long --ctx 262144`, 260,000 tokens | 1 | 356.3 s | 215.9 s | **-39 %** | +5.8 % |
 
-So the goals of v1.0 for 6,144, 150 and 750 tokens (6, 0.5 and 1.0 s) are all met now, with some room.
+The goals of v1.0 for 6,144, 150 and 750 tokens (6, 0.5 and 1.0 s) were just met before, and are met with some room now.
 
 **The text matters.** The prompts of the benchmark repeat themselves, so they need fewer rows of the n-gram table and fewer experts
 than real text. `bench --text FILE` takes the prompts from a file. The gains below are on real text (this repository's sources)
@@ -110,17 +110,22 @@ unless a line says otherwise, in at least 3 pairs each.
 
 | Change | 750 tokens | 1,500 | 6,144 | Else |
 |---|---:|---:|---:|---|
-| The CPU leaves half of its output buffer to the split; copies made early end with the last router; the split prices the CPU's outputs | -7.9 % | -5.3 % | -29.4 % | 32,000: about -18 % |
-| The index scores four keys at once (kernel 4 to 5 times as fast) | | | | 32,000: -4.3 % (7 pairs); 260,000: -24 % (1 pair) |
+| The CPU leaves half of its output buffer to the split; copies made early end with the last router; the split prices the CPU's outputs | -7.9 % | -5.3 % | -29.4 % | 32,000, built-in text: about -18 %, three series multiplied |
+| The index scores four keys at once (kernel 4 to 5 times as fast for 64 columns, 1.7 times for one at 32,000 tokens) | | | | Built-in text. 32,000: -4.3 % (7 pairs); 260,000: -24 % (1 pair) |
 | Four threads read the n-gram rows (Windows) | -5.2 % | -4.5 % | -5.1 % | |
-| The copy engine brings the CPU's outputs to VRAM | -2.7 % | -4.7 % | -3.5 % | 32,000: -2.1 %; no gain at 300: +0.7 % over 10 pairs of 3 series |
+| The copy engine brings the CPU's outputs to VRAM | -2.7 % | -4.7 % | -3.5 % | 32,000: -2.1 %; no gain at 300: +0.7 % over 10 pairs of 3 series, +0.4 % over 7 more |
 | Hardly any expert of a prompt is read directly any more, RAM tier of 12 GB | -4.2 % | -2.2 % | -0.3 % | `coding` prompts +9.0 %; nothing with a larger tier |
 | The reply ends before its snapshot is taken | | | | last text to end of stream: 21 to 0.05 ms |
 
-The last change but one was suspected of costing decode speed with all of the RAM: several series came out 0.5 to 1.3 %
-lower. The worst is `edit`, -1.3 % over 7 pairs, and -0.6 % without one disturbed pair. Counters settled it: while decoding,
-both versions read as many experts from the SSD and wait as long for them, and one build with the rule switched on and off
-shows +0.0 to +0.5 % (8 pairs).
+The last change but one was suspected of costing decode speed with all of the RAM, as most series came out lower:
+- Turns on real text, 128 tokens decoded after each, 6 pairs: -1.0 % after 150 new tokens, -2.8 % after 300 (standard error
+  2.0) and -1.7 % after 1,500 (1.2). A seventh pair, in which another program took the RAM, makes that -4.4 % after 300, -2.5 %
+  after 750 and -2.0 % after 1,500.
+- `edit` -1.3 % over 7 pairs (-0.6 % without one disturbed pair), `coding` on `UD-Q6_K` -0.5 %, `agent` -0.6 %, `coding` -0.3 %.
+
+Counters say that the change is not the cause: while decoding, both versions read as many experts from the SSD and wait as long
+for them, and in the turns above the new rule takes nothing. One build with the rule switched on and off shows +0.0 to +0.5 %
+(8 pairs). What makes the two builds differ by about 1 % after 150 tokens was not found.
 
 **Rejected:**
 
