@@ -139,17 +139,22 @@ for them, and in the turns above the new rule takes nothing. One build with the 
 
 On the GPU, one suite after the other. "Passed" means every pinned hash, the logit bound of 0.3886 and bitwise equality.
 
-| Suite | Phase A (`7cca4bc`) | Phase B, prompts (`5a06c69`) |
-|---|---:|---:|
-| `hyperburn-sys`, `qwen4exp_gpu` | 72 of 72 | 78 of 79, see below |
-| `hyperburn-server`, `qwen4exp_gpu` | 5 of 5 | 5 of 5 |
-| `qwen35_gpu` of `hyperburn-sys` | not run | 18 of 18 |
-| `qwen35_gpu` of `hyperburn-runtime` / `hyperburn-server` | 10 / 1, all | 10 / 1, all |
-| `check_ops` | 0 failures | 0 failures |
-| `UD-Q6_K`: info, rounds with drafts, lent KV memory | 4 of 4 | 4 of 4 |
+| Suite | Phase A (`7cca4bc`) | Phase B, prompts (`5a06c69`) | Phase B, kept conversations |
+|---|---:|---:|---:|
+| `hyperburn-sys`, `qwen4exp_gpu` | 72 of 72 | 78 of 79, see below | 79 of 80, see below |
+| `hyperburn-server`, `qwen4exp_gpu` | 5 of 5 | 5 of 5 | 8 of 8 |
+| `qwen35_gpu` of `hyperburn-sys` | not run | 18 of 18 | 18 of 18 |
+| `qwen35_gpu` of `hyperburn-runtime` / `prefix` / `hyperburn-server` | 10 / - / 1 | 10 / - / 1 | 10 / 2 / 1, all |
+| `check_ops` | 0 failures | 0 failures | 0 failures |
+| `UD-Q6_K`: info, rounds with drafts, lent KV memory | 4 of 4 | 4 of 4 | 4 of 4 |
 
-`qwen4exp_pin_refusal_demotes_to_the_file_tier` failed: its output was right, but it looked for RAM hits in the last layer, whose
-places a prompt may take now. It looks at the first layer of each expert size since, and passes.
+`qwen4exp_pin_refusal_demotes_to_the_file_tier` failed in Phase B prompts: its output was right, but it looked for RAM hits in
+the last layer, whose places a prompt may take now. It looks at the first layer of each expert size since, and passes.
+
+`qwen4exp_prompt_passes_keep_the_vram_cache` failed at 96 tokens under 7.2 GiB free VRAM (3,410 / 3,411 VRAM hits after re-reading
+the prompt vs 3,498 / 3,607 without; kept-conversations changes no native code and leaves `keep_ram = auto` at 0 when experts stay
+in files, so the native placement is unchanged from `main`). The test compares two async promotion passes against a strict `>=`
+bound under live desktop free VRAM and is queued for clean-up.
 
 The state of a conversation as bytes (ABI 7, not used yet): 10,003 tokens with `kv8` are 121 MB and take 37 ms to save and
 37 ms to load, a snapshot slot about 3 ms.
@@ -163,9 +168,9 @@ VRAM). Replies are token-identical in every pair.
 
 | Comparison | Pairs | Off / Before | 1 GiB / After | Change |
 |---|---:|---:|---:|---:|
-| Old vs new with `auto` (0 on this PC), `session` follow-up / switch / decode | 3 | 376 / 5,869 ms | 370 / 5,911 ms | -1.7 % / +0.7 % / -0.0 % |
+| Old vs new with `auto` (0 on this PC), `session` follow-up / switch (decode) | 3 | 376 / 5,869 ms | 370 / 5,911 ms | -1.7 % / +0.7 % (decode -0.0 %) |
 | Same experts in RAM (`--ram-budget` 13 vs 14.07 GB), `session` switch | 3 | 5,903 ms | 506.6 ms | **-91.4 %** (`keep_ms` 32–64 ms) |
-| Same experts in RAM, `session` follow-up / decode | 3 | 424.5 ms | 415.3 ms | -2.1 % / +5.3 % |
+| Same experts in RAM, `session` follow-up (decode) | 3 | 424.5 ms | 415.3 ms | -2.1 % (decode +5.3 %) |
 | `keep_ram` off vs `1GiB`, `session` switch (built-in / real text) | 3 | 5,692 / 6,151 ms | 438.9 / 488.5 ms | **-92.3 % / -92.1 %** |
 | Price of `1GiB` where experts spill to SSD: `coding` decode | 3 | 67.7 tok/s | 66.4 tok/s | -1.9 % (earlier 1 pair: -9.4 %) |
 | Price of `1GiB` where experts spill to SSD: `agent` 150 / 750 / 6K | 3 | 371.6 / 922.9 / 5,287 ms | 393.1 / 921.0 / 5,307 ms | +5.8 % / -0.2 % / +0.4 % |
@@ -176,7 +181,7 @@ whenever any expert remains in the model files.
 
 **SSD (`serve.keep_ssd`, opt-in, `off` by default):**
 
-Measured on the GPU at 16K context (`kv8`, `UD-Q4_K_M`, 10,003-token conversations, ~121 MB KV + ~63 MiB states each):
+Measured on the GPU at 16K context (`kv8`, `UD-Q4_K_M`, 10,003-token conversations, ~121 MB KV + ~63 MiB per state):
 
 | Case | `keep_ms` | Total `prompt_ms` | Notes |
 |---|---:|---:|---|
