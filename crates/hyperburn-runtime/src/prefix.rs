@@ -11,6 +11,10 @@
 //! bits than a prefill: what a prompt generates would then depend on what ran before it. The reply
 //! does not wait for that one: [`PrefixCache::finish`] takes it.
 //!
+//! The engine holds one conversation. With [`PrefixCache::with_kept`], one that a request is about to rewrite is copied
+//! to RAM first, and one that a prompt goes on with is copied back, so that agents who take turns do not have their
+//! whole prompts read each time. Its tokens are then the same as if it had never left the engine.
+//!
 //! Ported from `Qwen35Model.generate_cached` and `ChatFormat.snap_points` in qwen-coder-kernel
 //! (`adakernel/qwen35.py`, `adakernel/serve.py`).
 //!
@@ -20,10 +24,19 @@
 //! (it refuses, it never restores a wrong prefix).
 
 use std::ops::ControlFlow;
+use std::time::Instant;
 
 use hyperburn_sys::engine::{Engine, EngineError, Snap, Status};
 
-use crate::{Costs, GenOutput, GenRequest, Reuse, RuntimeError, generate_with};
+use crate::generate::check;
+use crate::kept::common;
+use crate::{Costs, GenOutput, GenRequest, Kept, KeptId, Reuse, RuntimeError, generate_with};
+
+/// A conversation is kept if a request is about to rewrite so many of its tokens: all behind the state it goes on from,
+/// whether the new ones are the same or not. Less is read again in no time.
+const WORTH_KEEPING: usize = 1024;
+/// A kept conversation is loaded if that saves reading so many tokens.
+const WORTH_LOADING: usize = 512;
 
 /// Positions in a chat prompt, each an `<|im_start|>`, whose prefix a follow-up request is likely to
 /// share:
@@ -90,8 +103,12 @@ pub struct PrefixCache {
     kv: Vec<i32>,
     /// The snapshot at the end of the last reply, until it is taken: its slot and the prefix it will hold.
     pending: Option<(usize, Vec<i32>)>,
+    /// The last snapshot point of the last prompt, whether it got a slot or not: where its reply begins.
+    asked: Option<usize>,
     /// What the engine's rounds cost, for the next request to start from.
     costs: Costs,
+    /// The conversations that are not in the engine.
+    kept: Option<Kept>,
 }
 
 /// A generation through the cache.
@@ -100,6 +117,8 @@ pub struct CachedGen {
     pub out: GenOutput,
     /// Prompt tokens the restored slot already covered (0 for a fresh prefill).
     pub cached_tokens: usize,
+    /// How much of `out.prompt_ms` went into keeping the last conversation and loading this one.
+    pub keep_ms: f64,
 }
 
 impl PrefixCache {
@@ -112,11 +131,27 @@ impl PrefixCache {
             clock: 0,
             kv: Vec::new(),
             pending: None,
+            asked: None,
             costs: Costs::default(),
+            kept: None,
         }
     }
 
-    /// Forgets every prefix: the engine was recreated, or something else ran on it.
+    /// Keeps conversations that leave the engine in `kept`. Only for an engine that hands out its state (see
+    /// [`ModelInfo::state_format`](hyperburn_sys::engine::ModelInfo::state_format)); nothing is kept of another.
+    pub fn with_kept(mut self, kept: Kept) -> Self {
+        self.kept = Some(kept);
+        self
+    }
+
+    /// The conversations that are kept, for tests and logs.
+    pub fn kept(&self) -> Option<&Kept> {
+        self.kept.as_ref()
+    }
+
+    /// Forgets every prefix in the engine: it was recreated, or something else ran on it. The kept conversations stay,
+    /// as any engine with the same model and the same [`state_format`](hyperburn_sys::engine::ModelInfo::state_format)
+    /// can go on with them. Another model needs a new cache.
     pub fn clear(&mut self) {
         self.slots.iter_mut().for_each(|s| *s = None);
         self.kv.clear();
@@ -138,6 +173,98 @@ impl PrefixCache {
             .is_some_and(|s| self.kv.starts_with(s))
     }
 
+    /// The valid slot with the longest prefix that starts `ids` and leaves at least one token to read, and its length.
+    fn longest(&self, ids: &[i32]) -> Option<(usize, usize)> {
+        let mut best = None;
+        let mut start = 0;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(s) = slot else { continue };
+            if s.len() >= ids.len() || s.len() <= start || !self.valid(i) || !ids.starts_with(s) {
+                continue;
+            }
+            best = Some((i, s.len()));
+            start = s.len();
+        }
+        best
+    }
+
+    /// Puts a kept conversation into the engine if `ids` goes on with it, and before that keeps the one the engine holds
+    /// if this request is about to rewrite it. Only a device error is one for the request: after any other the prompt
+    /// is read from what the engine still holds.
+    fn switch<E: Engine + ?Sized>(&mut self, e: &mut E, ids: &[i32]) -> Result<(), EngineError> {
+        if e.info().state_format.is_empty() {
+            return Ok(());
+        }
+        let Some(mut kept) = self.kept.take() else {
+            return Ok(());
+        };
+        let held = self.longest(ids).map_or(0, |(_, len)| len);
+        let next = kept.best(ids);
+        let next = next.filter(|(_, pos)| *pos >= held + WORTH_LOADING);
+        let next = next.map(|(id, _)| id);
+        let mut done = self.keep(&mut kept, e, ids, next);
+        if let Err(err) = &done
+            && err.status != Status::Device
+        {
+            eprintln!("cannot keep the last conversation: {err}");
+            done = Ok(());
+        }
+        if let (Ok(()), Some(id)) = (&done, next) {
+            // Right or wrong, no slot holds what it held.
+            self.clear();
+            match kept.load(e, id) {
+                Ok(loaded) => {
+                    self.kv = loaded.tokens;
+                    for (slot, pos) in loaded.slots {
+                        self.fill(slot, self.kv[..pos].to_vec(), false);
+                    }
+                }
+                Err(err) if err.status == Status::Device => done = Err(err),
+                Err(err) => eprintln!("cannot go on with a kept conversation: {err}"),
+            }
+        }
+        self.kept = Some(kept);
+        done
+    }
+
+    /// Keeps the conversation the engine holds, as far as a state can bring it back, if the prompt `ids` is about to
+    /// rewrite enough of it: with the state at its end, and the one that other conversations may share, which is the
+    /// first one: after the system prompt.
+    fn keep<E: Engine + ?Sized>(
+        &self,
+        kept: &mut Kept,
+        e: &mut E,
+        ids: &[i32],
+        next: Option<KeptId>,
+    ) -> Result<(), EngineError> {
+        let mut slots: Vec<(usize, usize)> = (0..self.slots.len())
+            .filter(|&i| self.valid(i))
+            .filter_map(|i| Some((i, self.slots[i].as_ref()?.len())))
+            .collect();
+        slots.sort_by_key(|(_, pos)| *pos);
+        let Some(&(last, end)) = slots.last() else {
+            return Ok(());
+        };
+        // What is left of it is what the longest state before the first other token brings back. If another conversation
+        // is loaded, that is nothing.
+        let shared = common(&self.kv, ids);
+        let left = slots.iter().rev().map(|(_, pos)| *pos);
+        let left = left.filter(|_| next.is_none()).find(|pos| *pos <= shared);
+        if end - left.unwrap_or(0) < WORTH_KEEPING {
+            return Ok(());
+        }
+        // A prompt that repeats the last one goes on with the same conversation. It has dropped or rewritten the reply,
+        // which will not come back, and would push out conversations that do.
+        if next.is_none() && self.asked.is_some_and(|pos| shared >= pos) {
+            return Ok(());
+        }
+        let first = slots[0];
+        // A state that no prompt would be worth loading for only takes memory.
+        let both = first.1 < end && first.1 >= WORTH_LOADING;
+        let states = [(last, end), first];
+        kept.save(e, &self.kv[..end], &states[..1 + usize::from(both)], next)
+    }
+
     /// Plans a prefill of `ids`: the longest valid slot that starts `ids` is restored, and the
     /// `snap_points` (positions inside the prompt, from [`snap_points`]) that no slot holds yet get
     /// a slot each: a free one, else the least recently used. At most one per point; a point at or
@@ -156,16 +283,9 @@ impl PrefixCache {
     /// needed to evict one).
     pub fn plan(&mut self, ids: &[i32], snap_points: &[usize]) -> Reuse {
         let n = ids.len();
-        let mut best = None;
-        let mut start = 0;
-        for (i, slot) in self.slots.iter().enumerate() {
-            let Some(s) = slot else { continue };
-            if s.len() >= n || s.len() <= start || !self.valid(i) || ids[..s.len()] != s[..] {
-                continue;
-            }
-            best = Some(i);
-            start = s.len();
-        }
+        let (best, start) = self
+            .longest(ids)
+            .map_or((None, 0), |(slot, len)| (Some(slot), len));
         if let Some(i) = best {
             self.clock += 1;
             self.used[i] = self.clock;
@@ -279,7 +399,7 @@ impl PrefixCache {
     /// Runs `req` (whose `reuse` must be `None`) with the cache: plans, generates, and records the
     /// outcome. A request the runtime refuses before touching the engine leaves the cache as it
     /// was; a failure in the engine clears it (the engine forgets its sequence then, and the slots
-    /// it was writing may be half written).
+    /// it was writing may be half written), except for the kept conversations.
     ///
     /// The snapshot at the end of the reply is left to [`finish`](Self::finish). One that is pending from the last
     /// request is taken first, also before a request that is then refused; a device error in it fails this request.
@@ -302,6 +422,7 @@ impl PrefixCache {
             return Ok(CachedGen {
                 out,
                 cached_tokens: 0,
+                keep_ms: 0.0,
             });
         }
         match self.finish(e) {
@@ -309,7 +430,13 @@ impl PrefixCache {
             Err(err) => eprintln!("cannot keep the state at the end of the last reply: {err}"),
             Ok(()) => {}
         }
-        let before = self.clone();
+        check(e.info(), req)?;
+        let changing = Instant::now();
+        if let Err(err) = self.switch(e, req.prompt) {
+            self.clear();
+            return Err(err.into());
+        }
+        let keep_ms = changing.elapsed().as_secs_f64() * 1000.0;
         let mut reuse = self.plan(req.prompt, snap_points);
         if !e.info().decodes_as_prefill {
             reuse.end = None;
@@ -320,17 +447,19 @@ impl PrefixCache {
             ..*req
         };
         match generate_with(e, &planned, &mut self.costs, on_tokens) {
-            Ok(out) => {
+            Ok(mut out) => {
                 self.committed(req.prompt, &reuse, &out);
-                Ok(CachedGen { out, cached_tokens })
+                let inside = snap_points.iter().filter(|&&p| p < req.prompt.len());
+                self.asked = inside.max().copied();
+                out.prompt_ms += keep_ms;
+                Ok(CachedGen {
+                    out,
+                    cached_tokens,
+                    keep_ms,
+                })
             }
             Err(err) => {
-                match err {
-                    RuntimeError::Invalid(_)
-                    | RuntimeError::ContextLength { .. }
-                    | RuntimeError::NoMtpHead => *self = before,
-                    RuntimeError::Engine(_) | RuntimeError::Contract(_) => self.clear(),
-                }
+                self.clear();
                 Err(err)
             }
         }
