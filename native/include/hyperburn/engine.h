@@ -311,8 +311,11 @@ typedef struct hyperburn_engine_desc {
     hyperburn_status (*set_sampling)(hyperburn_engine *, const hyperburn_sampling *);
     /* A conversation's state as bytes in the caller's memory, and back: what attention keeps, in parts by position, and
      * snapshot slots, which have all the rest. An engine without this has NULL here, which the host treats as
-     * HYPERBURN_ERR_UNSUPPORTED, or returns that. None of the five takes a round that waits for its commit, except
-     * kv_load, which ends it. What is refused with HYPERBURN_ERR_INVALID has changed nothing.
+     * HYPERBURN_ERR_UNSUPPORTED, or returns that. kv_save and slot_load refuse while a round waits for its commit;
+     * kv_load ends it. What is refused with HYPERBURN_ERR_INVALID has changed nothing.
+     *
+     * Sizes and positions are checked, contents are not: bytes that are damaged, or that belong to other tokens, load
+     * without an error and give wrong output. Whoever keeps them outside of memory must check them.
      *
      * After a device error in kv_save, slot_save or slot_load the engine has no recurrent state, as after kv_load: it
      * refuses forward, round and snapshot until a restore or a prefill from 0. It keeps its tokens, what attention

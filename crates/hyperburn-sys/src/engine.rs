@@ -556,7 +556,8 @@ pub trait Engine {
     /// Makes `tokens` the engine's sequence, from parts that `kv_save` made of them, in order and without gaps. Where
     /// two overlap, the later one counts. Drops every slot. The engine then has no recurrent state: `slot_load` and
     /// `restore` come next, or a `prefill` from 0. After any error but `Status::Invalid` and `Status::Unsupported`,
-    /// which change nothing, it holds no sequence.
+    /// which change nothing, it holds no sequence. The bytes themselves are not checked: damaged ones, or those of
+    /// other tokens, load without an error and give wrong output.
     fn kv_load(&mut self, _tokens: &[i32], _parts: &[KvPart]) -> Result<(), EngineError> {
         Err(no_state())
     }

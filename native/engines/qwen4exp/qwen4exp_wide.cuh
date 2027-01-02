@@ -301,8 +301,9 @@ int next_slot(Q4Engine& e, const WidePass& wp, bool steal) {
 //    The first layer of each expert size has none of its size behind it, and without a place its experts would be read
 //    one after the other while everything waits. The later layer has places by then, so it reads what it lost through
 //    the queue.
-// The last layers of a size may still find none, if decoding used all that the finished ones hold. Their experts are then
-// read directly. That is rare: 36 of 24,500 in a run of the coding suite with a RAM tier of 12 GB.
+// The last layers of a size may still find none, if decoding used all that the finished ones hold and none of it is in
+// VRAM as well. Their experts are then read directly. That is rare: 36 of 24,500 in a run of the coding suite with a
+// RAM tier of 12 GB.
 int ram_place(Q4Engine& e, int layer, uint64_t bytes) {
     ExpertManager& ex = e.ex;
     Wide& w = e.wide;
