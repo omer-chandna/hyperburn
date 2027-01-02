@@ -35,7 +35,7 @@ hyperburn models                # GGUFs already on disk (Ollama, LM Studio, Hugg
 hyperburn pull qwen4-35b-a3b:q6_k   # resumable, SHA-256 verified download (~51 GB; q4_k_m is ~35 GB)
 hyperburn config set recommend.quant q5_k_m
 hyperburn config get recommend.quant
-hyperburn config set serve.ctx 80K   # hyperburn serve, service and connect defaults: serve.port, serve.ctx, serve.kv, serve.idle_timeout
+hyperburn config set serve.ctx 80K   # hyperburn serve, service and connect defaults: serve.port, serve.ctx, serve.kv, serve.idle_timeout, serve.keep_ram
 hyperburn config set serve.kv kv8
 hyperburn config set serve.idle_timeout 15m
 hyperburn config path
