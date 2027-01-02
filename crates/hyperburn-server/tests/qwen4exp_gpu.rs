@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use common::{post_json, request};
 use hyperburn_runtime::{
-    Costs, Finish, GenRequest, Kept, PrefixCache, RuntimeError, Sampling, generate, generate_with,
-    greedy_reference,
+    Costs, Finish, GenRequest, Kept, KeptFiles, ModelStamp, PrefixCache, RuntimeError, Sampling,
+    generate, generate_with, greedy_reference,
 };
 use hyperburn_server::placement::{PlaceRequest, place};
 use hyperburn_server::{
@@ -804,4 +804,284 @@ async fn replies_come_back_as_the_same_tokens() {
     // The engine is gone before the next test makes one.
     stop.notify_one();
     server.await.unwrap().unwrap();
+}
+
+/// Conversations persisted on the SSD survive switches and a full engine/server restart across all KV formats (and
+/// tiered KV in RAM), producing bit-identical replies and states, and measuring 10,000-token SSD switch latency
+/// (in-process, after restart, and miss cost).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+async fn ssd_kept_conversations_survive_restart_and_measure_10k_switch() {
+    let _gpu = GPU.lock().await;
+    const NEW: usize = 32;
+    const SYSTEM: usize = 1501;
+    let text = text();
+    let go_on = &mut |_: &[i32]| ControlFlow::Continue(());
+    let gguf_path = gguf();
+    let shards = hyperburn_gguf::GgufModel::open(&gguf_path)
+        .expect("open GGUF model")
+        .shards;
+    let stamp = ModelStamp::from_files(&shards).expect("model stamp");
+
+    // 1. All KV formats + tiered KV: switch + restart produces bit-identical replies and state.
+    for set in [
+        &[("kv_mode", 1)][..],
+        &[("kv_mode", 0)],
+        &[("kv_mode", 2)],
+        &[("kv_mode", 1), ("kv_vram_mib", 48)],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        let a1 = [&text[..SYSTEM], &text[2000..4302]].concat();
+        let b1 = [&text[..SYSTEM], &text[4500..5603]].concat();
+        let (a2, b2, want_a2, want_b2, want_kv, want_slot);
+        {
+            let mut e = create_with(8192, set);
+            let kf = KeptFiles::open(
+                conv_dir.clone(),
+                4 << 30,
+                stamp.clone(),
+                e.info().state_format.clone(),
+            );
+            let mut cache = PrefixCache::new(e.info().n_snapshot_slots).with_kept_files(kf);
+            let ra1 = cache
+                .generate(&mut e, &req(&a1, NEW), &[SYSTEM, a1.len() - 3], go_on)
+                .unwrap();
+            cache.finish(&mut e).unwrap();
+            let rb1 = cache
+                .generate(&mut e, &req(&b1, NEW), &[SYSTEM, b1.len() - 3], go_on)
+                .unwrap();
+            cache.finish(&mut e).unwrap();
+            // Unload hook writes active conversation B to SSD too (A was written on switch to B).
+            cache.save_current(&mut e).unwrap();
+            assert_eq!(cache.kept_files().unwrap().count(), 2);
+
+            a2 = [a1.as_slice(), &ra1.out.tokens, &text[700..731]].concat();
+            b2 = [b1.as_slice(), &rb1.out.tokens, &text[800..831]].concat();
+            want_a2 = generate(&mut e, &req(&a2, NEW), go_on).unwrap().tokens;
+            want_b2 = generate(&mut e, &req(&b2, NEW), go_on).unwrap().tokens;
+            let held = [b2.as_slice(), &want_b2[..NEW - 1]].concat();
+            e.prefill(&held, 0, &[], false).unwrap();
+            e.snapshot(0).unwrap();
+            let mut kv = vec![0; e.kv_bytes(0, held.len()).unwrap()];
+            e.kv_save(0, held.len(), &mut kv).unwrap();
+            let mut slot = vec![0; e.info().slot_bytes];
+            e.slot_save(0, &mut slot).unwrap();
+            want_kv = kv;
+            want_slot = slot;
+        }
+
+        // Fresh engine + fresh KeptFiles pointing at the same folder (full restart).
+        let mut e = create_with(8192, set);
+        let kf = KeptFiles::open(
+            conv_dir.clone(),
+            4 << 30,
+            stamp.clone(),
+            e.info().state_format.clone(),
+        );
+        assert_eq!(
+            kf.count(),
+            2,
+            "{set:?}: expected 2 conversations after restart"
+        );
+        let mut cache = PrefixCache::new(e.info().n_snapshot_slots).with_kept_files(kf);
+
+        let ga2 = cache
+            .generate(&mut e, &req(&a2, NEW), &[SYSTEM, a2.len() - 3], go_on)
+            .unwrap();
+        cache.finish(&mut e).unwrap();
+        assert_eq!(ga2.cached_tokens, a1.len() + NEW - 1, "{set:?}: a2 cached");
+        assert_eq!(ga2.out.tokens, want_a2, "{set:?}: a2 tokens");
+
+        let gb2 = cache
+            .generate(&mut e, &req(&b2, NEW), &[SYSTEM, b2.len() - 3], go_on)
+            .unwrap();
+        cache.finish(&mut e).unwrap();
+        assert_eq!(gb2.cached_tokens, b1.len() + NEW - 1, "{set:?}: b2 cached");
+        assert_eq!(gb2.out.tokens, want_b2, "{set:?}: b2 tokens");
+
+        let held_len = b2.len() + NEW - 1;
+        let slot_idx = cache
+            .slot_lens()
+            .iter()
+            .position(|l| *l == Some(held_len))
+            .expect("end slot");
+        let mut got_kv = vec![0; e.kv_bytes(0, held_len).unwrap()];
+        e.kv_save(0, held_len, &mut got_kv).unwrap();
+        let mut got_slot = vec![0; e.info().slot_bytes];
+        e.slot_save(slot_idx, &mut got_slot).unwrap();
+        assert!(got_kv == want_kv, "{set:?}: SSD restored KV differs");
+        assert!(got_slot == want_slot, "{set:?}: SSD restored state differs");
+        println!(
+            "SSD restart OK {set:?}: a2 keep_ms={:.1} b2 keep_ms={:.1}",
+            ga2.keep_ms, gb2.keep_ms
+        );
+    }
+
+    // 2. End-to-end HTTP server restart with keep_ram = 0, keep_ssd = 4 GiB.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        let cfg = ServerConfig {
+            port: 0,
+            ctx: 8192,
+            keep_ram: Some(0),
+            keep_ssd: 4 << 30,
+            conversations_dir: Some(conv_dir.clone()),
+            ..ServerConfig::default()
+        };
+        let user = |s: &str| json!({"role": "user", "content": s});
+        let system = "You are a terse assistant for a Rust code base. ".repeat(150);
+        let mut chat_a = vec![
+            json!({"role": "system", "content": system}),
+            user(&format!(
+                "{} What is a trait?",
+                "Read the whole question carefully. ".repeat(300)
+            )),
+        ];
+        let mut chat_b = vec![
+            json!({"role": "system", "content": system}),
+            user(&format!(
+                "{} What is a lifetime?",
+                "Read the whole question carefully. ".repeat(300)
+            )),
+        ];
+
+        // Server 1: run A then B, then shut down cleanly (unload saves B; switch saved A).
+        {
+            let state = AppState::new(&cfg, Arc::new(Qwen4)).unwrap();
+            let (addr, stop, server) = start(&cfg, state).await;
+            for chat in [&mut chat_a, &mut chat_b] {
+                let body =
+                    json!({"model": "qwen4", "temperature": 0, "max_tokens": 40, "messages": chat});
+                let (status, v) = post_json(addr, "/v1/chat/completions", &body).await;
+                assert_eq!(status, 200, "{v}");
+                chat.push(v["choices"][0]["message"].clone());
+            }
+            stop.notify_one();
+            server.await.unwrap().unwrap();
+        }
+        assert!(
+            hyperburn_runtime::kept_files::is_dir_private(&conv_dir).unwrap(),
+            "conversations folder must be private"
+        );
+
+        // Server 2 (restart): both A and B resume from SSD with < 30 new tokens each.
+        {
+            let state = AppState::new(&cfg, Arc::new(Qwen4)).unwrap();
+            let (addr, stop, server) = start(&cfg, state).await;
+            for (name, chat) in [("A", &mut chat_a), ("B", &mut chat_b)] {
+                chat.push(user("Go on."));
+                let body =
+                    json!({"model": "qwen4", "temperature": 0, "max_tokens": 40, "messages": chat});
+                let (status, v) = post_json(addr, "/v1/chat/completions", &body).await;
+                assert_eq!(status, 200, "{v}");
+                let prompt = v["usage"]["prompt_tokens"].as_u64().unwrap();
+                let cached = v["usage"]["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap();
+                let new = prompt - cached;
+                println!("HTTP restart {name}: prompt={prompt}, cached={cached}, new={new}");
+                assert!(
+                    prompt > 2000 && new < 30,
+                    "{name}: expected SSD hit after restart, read {new} of {prompt}"
+                );
+            }
+            stop.notify_one();
+            server.await.unwrap().unwrap();
+        }
+    }
+
+    // 3. Measure 10,000-token switch from SSD (in-process, after restart, and miss cost).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        let a_10k: Vec<i32> = text.iter().copied().cycle().take(10_003).collect();
+        let b_10k: Vec<i32> = text[2000..].iter().copied().cycle().take(10_003).collect();
+        let c_miss: Vec<i32> = text[4000..].iter().copied().cycle().take(2048).collect();
+        let (a_next, b_next);
+        {
+            let mut e = create_with(16384, &[("kv_mode", 1)]);
+            let kf = KeptFiles::open(
+                conv_dir.clone(),
+                4 << 30,
+                stamp.clone(),
+                e.info().state_format.clone(),
+            );
+            let mut cache = PrefixCache::new(e.info().n_snapshot_slots).with_kept_files(kf);
+            let ra = cache
+                .generate(&mut e, &req(&a_10k, 16), &[1500, a_10k.len() - 3], go_on)
+                .unwrap();
+            cache.finish(&mut e).unwrap();
+            // Switch to B (saves 10,018-tok A to SSD, finds nothing for B).
+            let rb = cache
+                .generate(&mut e, &req(&b_10k, 16), &[1500, b_10k.len() - 3], go_on)
+                .unwrap();
+            cache.finish(&mut e).unwrap();
+            println!(
+                "SSD_BENCH 10k save-only (A->B miss): keep_ms={:.1} prompt_ms={:.1}",
+                rb.keep_ms, rb.out.prompt_ms
+            );
+
+            a_next = [a_10k.as_slice(), &ra.out.tokens, &text[100..250]].concat();
+            b_next = [b_10k.as_slice(), &rb.out.tokens, &text[300..450]].concat();
+
+            // In-process switch back to A (saves B, loads 10K A from SSD, prefills 151 new tokens).
+            let ga = cache
+                .generate(&mut e, &req(&a_next, 16), &[1500, a_next.len() - 3], go_on)
+                .unwrap();
+            cache.finish(&mut e).unwrap();
+            assert_eq!(ga.cached_tokens, a_10k.len() + 15);
+            println!(
+                "SSD_BENCH 10k switch in-process (B->A save+load): keep_ms={:.1} prompt_ms={:.1} cached={}",
+                ga.keep_ms, ga.out.prompt_ms, ga.cached_tokens
+            );
+
+            // Switch to C that finds nothing when A is already updated (saves grown A, miss on C).
+            let gc = cache
+                .generate(&mut e, &req(&c_miss, 16), &[c_miss.len() - 3], go_on)
+                .unwrap();
+            cache.finish(&mut e).unwrap();
+            println!(
+                "SSD_BENCH miss after grown A (incremental save + miss): keep_ms={:.1} prompt_ms={:.1}",
+                gc.keep_ms, gc.out.prompt_ms
+            );
+
+            // Pure miss cost when nothing is saved (short current convo < 1024, lookup across disk entries).
+            let short = &text[6000..6500];
+            cache.generate(&mut e, &req(short, 16), &[], go_on).unwrap();
+            cache.finish(&mut e).unwrap();
+            let gm = cache
+                .generate(&mut e, &req(&text[6500..7000], 16), &[], go_on)
+                .unwrap();
+            cache.finish(&mut e).unwrap();
+            println!(
+                "SSD_BENCH pure lookup miss (no save): keep_ms={:.3} prompt_ms={:.1}",
+                gm.keep_ms, gm.out.prompt_ms
+            );
+        }
+
+        // After restart: load 10K B from SSD on a cold engine (load-only, no prior convo to save).
+        {
+            let mut e = create_with(16384, &[("kv_mode", 1)]);
+            let t_open = Instant::now();
+            let kf = KeptFiles::open(
+                conv_dir.clone(),
+                4 << 30,
+                stamp.clone(),
+                e.info().state_format.clone(),
+            );
+            let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+            let mut cache = PrefixCache::new(e.info().n_snapshot_slots).with_kept_files(kf);
+            let gb = cache
+                .generate(&mut e, &req(&b_next, 16), &[1500, b_next.len() - 3], go_on)
+                .unwrap();
+            cache.finish(&mut e).unwrap();
+            assert_eq!(gb.cached_tokens, b_10k.len() + 15);
+            println!(
+                "SSD_BENCH 10k switch after restart (load-only): open_ms={:.2} keep_ms={:.1} prompt_ms={:.1} cached={}",
+                open_ms, gb.keep_ms, gb.out.prompt_ms, gb.cached_tokens
+            );
+        }
+    }
 }

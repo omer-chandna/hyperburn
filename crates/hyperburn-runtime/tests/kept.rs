@@ -304,7 +304,7 @@ fn a_shared_start_is_kept_once() {
     for a in &mut agents {
         a.turn(&mut s, 100);
     }
-    // The last one stays in the engine. Of the others, each keeps its own 2,000 tokens, its reply and that state.
+    // The last one stays in the engine. Of the others, each has its own 2,000 tokens, its reply and that state.
     let own = 2000 + NEW as u64 - 1;
     let want = 3 * (4096 + own) * 4 + (4096 + 3 * own) * 4 + 4 * SLOT;
     assert_eq!(s.kept(), (3, want));

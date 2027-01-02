@@ -20,7 +20,7 @@ use hyperburn_sys::engine::{Engine, EngineError, KvPart, Status};
 pub(crate) const PART: usize = 1024;
 
 /// Bytes that the engine handed out.
-type Bytes = Arc<Box<[u8]>>;
+pub(crate) type Bytes = Arc<Box<[u8]>>;
 
 /// A kept conversation.
 #[derive(Clone)]
@@ -113,7 +113,7 @@ const TOUCHING: usize = 4;
 ///
 /// The system gives out memory at its first use, 4 KiB at a time. For one recurrent state that took 14 ms on Windows,
 /// while the copy into it takes 3 ms. Four threads take 3 ms.
-fn zeroed(n: usize) -> Option<Box<[u8]>> {
+pub(crate) fn zeroed(n: usize) -> Option<Box<[u8]>> {
     if n == 0 {
         return Some(Box::default());
     }
@@ -180,6 +180,22 @@ impl Kept {
     /// Whether any conversation can be saved or loaded.
     pub(crate) fn is_active(&self) -> bool {
         self.budget > 0 || !self.all.is_empty()
+    }
+
+    /// Cached bytes of part `[from, to)` if any kept conversation matches `tokens[..to]`.
+    pub(crate) fn cached_part(&self, tokens: &[i32], from: usize, to: usize) -> Option<Bytes> {
+        self.all
+            .iter()
+            .filter(|k| common(&k.tokens, tokens) >= to)
+            .find_map(|k| k.part(from, to).cloned())
+    }
+
+    /// Cached bytes of recurrent state at `pos` if any kept conversation matches `tokens[..pos]`.
+    pub(crate) fn cached_state(&self, tokens: &[i32], pos: usize) -> Option<Bytes> {
+        self.all
+            .iter()
+            .filter(|k| common(&k.tokens, tokens) >= pos)
+            .find_map(|k| k.state(pos).cloned())
     }
 
     fn tick(&mut self) -> u64 {

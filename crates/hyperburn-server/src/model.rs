@@ -17,7 +17,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hyperburn_gguf::{GgufFile, SamplingDefaults};
-use hyperburn_runtime::{Finish, GenRequest, Kept, PrefixCache, RuntimeError, snap_points};
+use hyperburn_runtime::{
+    Finish, GenRequest, Kept, KeptFiles, ModelStamp, PrefixCache, RuntimeError, snap_points,
+};
 use hyperburn_sys::engine::{Engine, EngineDesc, ExpertStats, ModelInfo, Status};
 use hyperburn_tokenizer::{ChatTemplate, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
@@ -111,6 +113,11 @@ pub struct ServerConfig {
     /// RAM for conversations that are not in the engine (`serve.keep_ram`), out of the same budget. `None` = what is
     /// left once every expert has a place (see [`hyperburn_plan::PlanRequest::keep_ram`]).
     pub keep_ram: Option<u64>,
+    /// Disk budget for conversations kept on the SSD (`serve.keep_ssd`), in bytes. 0 = off (default; no folder or
+    /// file is created).
+    pub keep_ssd: u64,
+    /// Where kept conversations are stored when `keep_ssd > 0`. `None` disables disk storage.
+    pub conversations_dir: Option<PathBuf>,
     /// Where `hyperburn tune` keeps its results. `None` = engines run with their default settings.
     pub tune_dir: Option<PathBuf>,
     /// The engine is dropped after this long without a request.
@@ -143,6 +150,8 @@ impl Default for ServerConfig {
             ram_budget: None,
             ram_safety: hyperburn_plan::RAM_SAFETY_BYTES,
             keep_ram: None,
+            keep_ssd: 0,
+            conversations_dir: None,
             tune_dir: None,
             idle_unload: Duration::from_secs(3600),
             ping_every: Duration::from_secs(10),
@@ -370,7 +379,7 @@ impl Worker {
                 match self.rx.recv_timeout(wait) {
                     Ok(j) => j,
                     Err(RecvTimeoutError::Timeout) => {
-                        self.unload();
+                        self.unload_saving();
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -391,7 +400,7 @@ impl Worker {
                 }
             }
         }
-        self.unload();
+        self.unload_saving();
     }
 
     fn stats(&mut self) -> ServerStats {
@@ -420,6 +429,16 @@ impl Worker {
         if self.loaded.take().is_some() {
             (self.hook)(Event::Unloaded);
         }
+    }
+
+    /// Saves the active conversation to the SSD store (when opt-in is enabled) before unloading a healthy engine.
+    fn unload_saving(&mut self) {
+        if let Some(l) = &mut self.loaded
+            && let Err(e) = l.cache.save_current(l.engine.as_mut())
+        {
+            eprintln!("[serve] cannot save conversation before unload: {e}");
+        }
+        self.unload();
     }
 
     fn handle(&mut self, req: ChatRequest, tx: UnboundedSender<Msg>) {
@@ -487,7 +506,7 @@ impl Worker {
         if self.loaded.as_ref().is_some_and(|l| l.key == key) {
             return Ok(());
         }
-        self.unload();
+        self.unload_saving();
         let l = load(spec, key, &self.cfg)?;
         self.loaded = Some(l);
         (self.hook)(Event::Loaded);
@@ -931,12 +950,52 @@ fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<
         Some(p) => p.plan.keep_ram_bytes,
         None => cfg.keep_ram.unwrap_or(0),
     };
-    let cache = PrefixCache::new(info.n_snapshot_slots).with_kept(Kept::new(keep));
+    let mut cache = PrefixCache::new(info.n_snapshot_slots).with_kept(Kept::new(keep));
     if keep > 0 && info.state_format.is_empty() {
         eprintln!(
             "[serve] note: `serve.keep_ram` has no effect: engine `{}` cannot keep conversations",
             spec.engine.name()
         );
+    }
+    if cfg.keep_ssd > 0
+        && let Some(dir) = &cfg.conversations_dir
+    {
+        if info.state_format.is_empty() || info.n_snapshot_slots == 0 {
+            eprintln!(
+                "[serve] note: `serve.keep_ssd` has no effect: engine `{}` cannot keep conversations",
+                spec.engine.name()
+            );
+        } else {
+            let owned_shards: Vec<PathBuf>;
+            let files: &[PathBuf] = match &placed {
+                Some(p) => &p.placement.files,
+                None => {
+                    owned_shards = hyperburn_gguf::GgufModel::open(&spec.gguf)
+                        .map(|m| m.shards)
+                        .unwrap_or_else(|_| vec![spec.gguf.clone()]);
+                    &owned_shards
+                }
+            };
+            match ModelStamp::from_files(files) {
+                Ok(stamp) => {
+                    let kf = KeptFiles::open(
+                        dir.clone(),
+                        cfg.keep_ssd,
+                        stamp,
+                        info.state_format.clone(),
+                    );
+                    eprintln!(
+                        "[serve] keeping conversations on SSD (up to {} MiB in {})",
+                        cfg.keep_ssd >> 20,
+                        dir.display()
+                    );
+                    cache = cache.with_kept_files(kf);
+                }
+                Err(e) => {
+                    eprintln!("[serve] cannot fingerprint model files for `serve.keep_ssd`: {e}");
+                }
+            }
+        }
     }
     if let Ok(st) = engine.expert_stats() {
         eprintln!("[serve] {}", st.ram_tier());
@@ -1535,5 +1594,34 @@ mod tests {
         a.ask(&mut w);
         assert_eq!(b.ask(&mut w).0, ["kv_save", "unloaded", "fail", "idle"]);
         assert_eq!(b.ask(&mut w).0, ["loaded", "done", "idle"]);
+    }
+
+    /// With `keep_ssd = 0` no folder is created even across switches and unloads; with `keep_ssd > 0`
+    /// the active conversation is saved on clean unload and resumes after reloading.
+    #[test]
+    fn ssd_conversations_survive_unload_and_off_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        let mut w = Watch::with(8192, None, None);
+        w.worker.cfg.keep_ram = Some(0);
+        w.worker.cfg.keep_ssd = 0;
+        w.worker.cfg.conversations_dir = Some(conv_dir.clone());
+        let (mut a, mut b) = (Chat::new("a"), Chat::new("b"));
+        a.ask(&mut w);
+        b.ask(&mut w);
+        w.worker.unload_saving();
+        assert!(!conv_dir.exists(), "off must create no folder");
+
+        // Turn SSD keeping on: unload saves active conversation, reload restores it from SSD.
+        w.worker.cfg.keep_ssd = 16 << 20;
+        let (mut a, mut b) = (Chat::new("a"), Chat::new("b"));
+        assert_eq!(a.ask(&mut w).1, 0);
+        assert_eq!(b.ask(&mut w).1, 0);
+        w.worker.unload_saving();
+        assert!(conv_dir.is_dir());
+
+        // After unload, reload picks up both A (saved on switch) and B (saved on unload) from SSD.
+        assert_eq!(b.ask(&mut w).1, 2007);
+        assert_eq!(a.ask(&mut w).1, 2007);
     }
 }

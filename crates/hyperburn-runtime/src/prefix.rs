@@ -30,6 +30,7 @@ use hyperburn_sys::engine::{Engine, EngineError, Snap, Status};
 
 use crate::generate::check;
 use crate::kept::common;
+use crate::kept_files::{DiskKeptId, KeptFiles};
 use crate::{Costs, GenOutput, GenRequest, Kept, KeptId, Reuse, RuntimeError, generate_with};
 
 /// A conversation is kept if a request is about to rewrite so many of its tokens: all behind the state it goes on from,
@@ -120,8 +121,10 @@ pub struct PrefixCache {
     asked: Option<usize>,
     /// What the engine's rounds cost, for the next request to start from.
     costs: Costs,
-    /// The conversations that are not in the engine.
+    /// The conversations that are not in the engine (RAM).
     kept: Option<Kept>,
+    /// Opt-in conversations persisted on the SSD.
+    kept_files: Option<KeptFiles>,
 }
 
 /// A generation through the cache.
@@ -147,6 +150,7 @@ impl PrefixCache {
             asked: None,
             costs: Costs::default(),
             kept: None,
+            kept_files: None,
         }
     }
 
@@ -157,9 +161,53 @@ impl PrefixCache {
         self
     }
 
-    /// The conversations that are kept, for tests and logs.
+    /// Persists conversations that leave the engine (or on unload) in `kept_files`. Off when `budget == 0`.
+    pub fn with_kept_files(mut self, kept_files: KeptFiles) -> Self {
+        self.kept_files = Some(kept_files);
+        self
+    }
+
+    /// The conversations kept in RAM, for tests and logs.
     pub fn kept(&self) -> Option<&Kept> {
         self.kept.as_ref()
+    }
+
+    /// The conversations kept on disk, for tests and logs.
+    pub fn kept_files(&self) -> Option<&KeptFiles> {
+        self.kept_files.as_ref()
+    }
+
+    /// Saves the engine's current conversation to the SSD store before an unload (idle timeout, model swap, or
+    /// shutdown). Does nothing when SSD storage is off or the engine holds less than [`WORTH_KEEPING`] tokens.
+    pub fn save_current<E: Engine + ?Sized>(&mut self, e: &mut E) -> Result<(), EngineError> {
+        if e.info().state_format.is_empty()
+            || !self.kept_files.as_ref().is_some_and(KeptFiles::is_active)
+        {
+            return Ok(());
+        }
+        if let Err(err) = self.finish(e) {
+            if err.status == Status::Device {
+                return Err(err);
+            }
+            eprintln!("cannot keep the state at the end of the last reply: {err}");
+        }
+        let Some((end, states)) = self.save_states() else {
+            return Ok(());
+        };
+        if end < WORTH_KEEPING {
+            return Ok(());
+        }
+        let mut kept_files = self.kept_files.take().expect("checked active");
+        let res = kept_files.save(e, self.kept.as_ref(), &self.kv[..end], &states, None);
+        self.kept_files = Some(kept_files);
+        match res {
+            Err(err) if err.status == Status::Device => Err(err),
+            Err(err) => {
+                eprintln!("cannot save the conversation on unload: {err}");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
     }
 
     /// Forgets every prefix in the engine: it was recreated, or something else ran on it. The kept conversations stay,
@@ -202,6 +250,23 @@ impl PrefixCache {
         best
     }
 
+    /// The valid slots to save for the conversation currently in the engine: its end position and the `(slot, pos)`
+    /// list (newest state, plus the first state after the system prompt if `>= WORTH_LOADING`).
+    fn save_states(&self) -> Option<(usize, Vec<(usize, usize)>)> {
+        let mut slots: Vec<(usize, usize)> = (0..self.slots.len())
+            .filter(|&i| self.valid(i))
+            .filter_map(|i| Some((i, self.slots[i].as_ref()?.len())))
+            .collect();
+        slots.sort_by_key(|(_, pos)| *pos);
+        let &(last, end) = slots.last()?;
+        let first = slots[0];
+        let mut states = vec![(last, end)];
+        if first.1 < end && first.1 >= WORTH_LOADING {
+            states.push(first);
+        }
+        Some((end, states))
+    }
+
     /// Puts a kept conversation into the engine if `ids` goes on with it, and before that keeps the one in the
     /// engine if this request is about to rewrite it. Only a device error is one for the request: after any other
     /// the prompt is read from what the engine still holds.
@@ -209,24 +274,73 @@ impl PrefixCache {
         if e.info().state_format.is_empty() {
             return Ok(());
         }
-        let Some(mut kept) = self.kept.take() else {
-            return Ok(());
-        };
+        let mut kept = self.kept.take();
+        let mut kept_files = self.kept_files.take();
         let held = self.longest(ids).map_or(0, |(_, len)| len);
-        let next = kept.best(ids);
-        let next = next.filter(|(_, pos)| *pos >= held + WORTH_LOADING);
-        let next = next.map(|(id, _)| id);
-        let mut done = self.keep(&mut kept, e, ids, held, next);
+
+        enum Next {
+            Ram(KeptId),
+            Disk(DiskKeptId),
+        }
+
+        let ram_best = kept
+            .as_ref()
+            .filter(|k| k.is_active())
+            .and_then(|k| k.best(ids))
+            .filter(|(_, pos)| *pos >= held + WORTH_LOADING);
+        let disk_best = kept_files
+            .as_ref()
+            .filter(|k| k.is_active())
+            .and_then(|k| k.best(ids))
+            .filter(|(_, pos)| *pos >= held + WORTH_LOADING);
+
+        // Prefer whichever store has the longer match, breaking ties in favor of RAM.
+        let next = match (ram_best, disk_best) {
+            (Some((rid, rpos)), Some((did, dpos))) => {
+                if dpos > rpos {
+                    Some(Next::Disk(did))
+                } else {
+                    Some(Next::Ram(rid))
+                }
+            }
+            (Some((rid, _)), None) => Some(Next::Ram(rid)),
+            (None, Some((did, _))) => Some(Next::Disk(did)),
+            (None, None) => None,
+        };
+
+        let next_ram = match &next {
+            Some(Next::Ram(id)) => Some(*id),
+            _ => None,
+        };
+        let next_disk = match &next {
+            Some(Next::Disk(id)) => Some(id.dir_name.as_str()),
+            _ => None,
+        };
+
+        let mut done = self.keep(
+            kept.as_mut(),
+            kept_files.as_mut(),
+            e,
+            ids,
+            held,
+            next.is_some(),
+            next_ram,
+            next_disk,
+        );
         if let Err(err) = &done
             && err.status != Status::Device
         {
             eprintln!("cannot keep the last conversation: {err}");
             done = Ok(());
         }
-        if let (Ok(()), Some(id)) = (&done, next) {
+        if let (Ok(()), Some(which)) = (&done, next) {
             // Right or wrong, no slot holds what it held.
             self.clear();
-            match kept.load(e, id) {
+            let loaded = match which {
+                Next::Ram(id) => kept.as_mut().expect("ram").load(e, id),
+                Next::Disk(id) => kept_files.as_mut().expect("disk").load(e, &id),
+            };
+            match loaded {
                 Ok(loaded) => {
                     self.kv = loaded.tokens;
                     for (slot, pos) in loaded.slots {
@@ -237,46 +351,57 @@ impl PrefixCache {
                 Err(err) => eprintln!("cannot go on with a kept conversation: {err}"),
             }
         }
-        self.kept = Some(kept);
+        self.kept = kept;
+        self.kept_files = kept_files;
         done
     }
 
     /// Keeps the conversation the engine holds, as far as a state can bring it back, if the prompt `ids` is about to
     /// rewrite enough of it: with the state at its end, and the one that other conversations may share, which is the
     /// first one: after the system prompt.
+    #[allow(clippy::too_many_arguments)]
     fn keep<E: Engine + ?Sized>(
         &self,
-        kept: &mut Kept,
+        mut kept: Option<&mut Kept>,
+        kept_files: Option<&mut KeptFiles>,
         e: &mut E,
         ids: &[i32],
         held: usize,
-        next: Option<KeptId>,
+        loading_other: bool,
+        next_ram: Option<KeptId>,
+        next_disk: Option<&str>,
     ) -> Result<(), EngineError> {
-        let mut slots: Vec<(usize, usize)> = (0..self.slots.len())
-            .filter(|&i| self.valid(i))
-            .filter_map(|i| Some((i, self.slots[i].as_ref()?.len())))
-            .collect();
-        slots.sort_by_key(|(_, pos)| *pos);
-        let Some(&(last, end)) = slots.last() else {
+        let Some((end, states)) = self.save_states() else {
             return Ok(());
         };
         // What survives in the engine is what `plan` can actually restore (`held`, strictly shorter than `ids`), or
         // nothing if another conversation is about to be loaded.
-        let left = if next.is_none() { held } else { 0 };
+        let left = if !loading_other { held } else { 0 };
         if end.saturating_sub(left) < WORTH_KEEPING {
             return Ok(());
         }
         // A prompt that repeats the last one goes on with the same conversation. It has dropped or rewritten the
         // reply, which will not come back, and would push out conversations that do.
         let shared = common(&self.kv, ids);
-        if next.is_none() && self.asked.is_some_and(|pos| shared >= pos) {
+        if !loading_other && self.asked.is_some_and(|pos| shared >= pos) {
             return Ok(());
         }
-        let first = slots[0];
-        // A state that no prompt would be worth loading for only takes memory.
-        let both = first.1 < end && first.1 >= WORTH_LOADING;
-        let states = [(last, end), first];
-        kept.save(e, &self.kv[..end], &states[..1 + usize::from(both)], next)
+        let tokens = &self.kv[..end];
+        if let Some(ram) = kept.as_deref_mut()
+            && ram.is_active()
+            && let Err(err) = ram.save(e, tokens, &states, next_ram)
+        {
+            if err.status == Status::Device {
+                return Err(err);
+            }
+            eprintln!("cannot keep the last conversation in RAM: {err}");
+        }
+        if let Some(disk) = kept_files
+            && disk.is_active()
+        {
+            disk.save(e, kept.as_deref(), tokens, &states, next_disk)?;
+        }
+        Ok(())
     }
 
     /// Plans a prefill of `ids`: the longest valid slot that starts `ids` is restored, and the
@@ -445,7 +570,9 @@ impl PrefixCache {
             Ok(()) => {}
         }
         check(e.info(), req)?;
-        let keep_ms = if self.kept.as_ref().is_some_and(Kept::is_active) {
+        let active = self.kept.as_ref().is_some_and(Kept::is_active)
+            || self.kept_files.as_ref().is_some_and(KeptFiles::is_active);
+        let keep_ms = if active {
             let changing = Instant::now();
             if let Err(err) = self.switch(e, req.prompt) {
                 self.clear();
