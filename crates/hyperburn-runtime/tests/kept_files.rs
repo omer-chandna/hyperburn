@@ -844,13 +844,14 @@ fn corrupt_ssd_falls_back_to_ram_and_smaller_ctx_preserves_disk_entry() {
 
     // 3. Conversation saved under large ctx is skipped (not deleted!) when opened under smaller max_seq.
     let conv_dir3 = tmp.path().join("conversations3");
-    {
+    let p = toks(9, 4500);
+    let reply_p = {
         let mut big = DiskServed::open(&conv_dir3, ROOM, &model);
-        let p = toks(9, 4500);
-        big.ask(&p, &[2500, p.len() - 4]);
+        let (reply_p, _) = big.ask(&p, &[2500, p.len() - 4]);
         big.cache.save_current(&mut big.e).unwrap();
         assert_eq!(list_dir(&conv_dir3).unwrap().conversations.len(), 1);
-    }
+        reply_p
+    };
     let kf_small = KeptFiles::open(
         conv_dir3.clone(),
         ROOM,
@@ -858,13 +859,14 @@ fn corrupt_ssd_falls_back_to_ram_and_smaller_ctx_preserves_disk_entry() {
         s.e.info.state_format.clone(),
     )
     .with_disk_probe(plenty_of_disk);
-    let p = toks(9, 4500);
-    // At max_seq = 4000, end = 5120 > 4000 for state 4515, but state 2500 (end = 3072 <= 4000) fits;
-    // at max_seq = 2000, neither state fits, so best returns None without deleting the folder.
+    let next_p = cat(&[&p, &reply_p, &[1]]);
+    let end_pos = p.len() + NEW - 1; // 4515; part_end for state 4515 is 4515, for state 2500 is 3072.
     assert_eq!(
-        kf_small.best(&cat(&[&p, &[1]]), 4000).map(|(_, pos)| pos),
-        Some(2500)
+        kf_small.best(&next_p, end_pos).map(|(_, pos)| pos),
+        Some(end_pos)
     );
-    assert_eq!(kf_small.best(&cat(&[&p, &[1]]), 2000), None);
+    assert_eq!(kf_small.best(&next_p, 4000).map(|(_, pos)| pos), Some(2500));
+    assert_eq!(kf_small.best(&next_p, 3072).map(|(_, pos)| pos), Some(2500));
+    assert_eq!(kf_small.best(&next_p, 3000), None);
     assert_eq!(list_dir(&conv_dir3).unwrap().conversations.len(), 1);
 }
