@@ -445,7 +445,11 @@ mod tests {
                 let (all, part) = (all.as_f64().unwrap(), part.as_f64().unwrap());
                 // The prompt's time is rounded to 0.1 ms.
                 assert!(part <= all + 0.05, "{turn}");
-                assert!(part > 0.0 || keep == 0, "{turn}");
+                if keep == 0 {
+                    assert_eq!(part, 0.0, "{turn}");
+                } else {
+                    assert!(part >= 0.0, "{turn}");
+                }
             }
         }
     }

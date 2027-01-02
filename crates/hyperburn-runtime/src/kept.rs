@@ -15,8 +15,8 @@ use std::sync::Arc;
 use hyperburn_sys::engine::{Engine, EngineError, KvPart, Status};
 
 /// Positions in a part, a multiple of 4 as the engine asks. Only whole parts are shared, and the last one of a
-/// conversation is copied again when it has grown: smaller parts share more and copy less, but each is a call that waits
-/// for the GPU. Saving 10,000 tokens took 38 ms in one part, 40 ms in parts of 1,024 and 48 ms in parts of 256.
+/// conversation is copied again when it has grown: smaller parts share more and copy less, but each waits for the
+/// GPU. Saving 10,000 tokens took 38 ms in one part, 40 ms in parts of 1,024 and 48 ms in parts of 256.
 pub(crate) const PART: usize = 1024;
 
 /// Bytes that the engine handed out.
@@ -125,15 +125,20 @@ fn zeroed(n: usize) -> Option<Box<[u8]>> {
         (!p.is_null()).then(|| Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)))
     }?;
     if n >= LARGE {
+        let touch = |share: &mut [u8]| {
+            for page in share.chunks_mut(4096) {
+                *std::hint::black_box(&mut page[0]) = 0;
+            }
+        };
         std::thread::scope(|s| {
-            for share in bytes.chunks_mut(n.div_ceil(TOUCHING)) {
-                let touch = || {
-                    for page in share.chunks_mut(4096) {
-                        *std::hint::black_box(&mut page[0]) = 0;
-                    }
-                };
+            let mut shares = bytes.chunks_mut(n.div_ceil(TOUCHING));
+            let first = shares.next();
+            for share in shares {
                 // Without the thread, the copy into the memory does it.
-                let _ = std::thread::Builder::new().spawn_scoped(s, touch);
+                let _ = std::thread::Builder::new().spawn_scoped(s, || touch(share));
+            }
+            if let Some(share) = first {
+                touch(share);
             }
         });
     }
@@ -172,14 +177,19 @@ impl Kept {
         size(self.all.iter(), &[])
     }
 
+    /// Whether any conversation can be saved or loaded.
+    pub(crate) fn is_active(&self) -> bool {
+        self.budget > 0 || !self.all.is_empty()
+    }
+
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock
     }
 
-    /// Keeps the conversation `tokens`, which the engine holds, with the states in `slots`: each a slot and the position
-    /// it was taken at. What is kept of it already, or of another one with the same beginning, is not copied again. It
-    /// takes the place of its older self, and then of those used longest ago, but never of `next`.
+    /// Keeps `tokens`, which the engine holds, with the states in `slots`: each a slot and the position it was taken
+    /// at. What is kept of it already, or of another one with the same beginning, is not copied again. It takes the
+    /// place of its older self, and then of those used longest ago, but never of `next`.
     ///
     /// Not kept, without an error: one that does not fit the budget, for which no other is given up, and one that the
     /// system has no memory for. After an error it is not kept either.
@@ -190,7 +200,19 @@ impl Kept {
         slots: &[(usize, usize)],
         next: Option<KeptId>,
     ) -> Result<(), EngineError> {
-        if self.budget == 0 || tokens.is_empty() || slots.is_empty() {
+        let mut unique = Vec::with_capacity(slots.len());
+        for &(slot, pos) in slots {
+            if pos == 0 || pos > tokens.len() {
+                return Err(EngineError {
+                    status: Status::Invalid,
+                    message: format!("snapshot position {pos} is outside 1..={}", tokens.len()),
+                });
+            }
+            if !unique.iter().any(|&(_, p)| p == pos) {
+                unique.push((slot, pos));
+            }
+        }
+        if self.budget == 0 || tokens.is_empty() || unique.is_empty() {
             return Ok(());
         }
         // What there is of it, and the size of what there is not.
@@ -213,7 +235,7 @@ impl Kept {
         }
         let state_bytes = e.info().slot_bytes;
         let mut states = Vec::new();
-        for &(slot, pos) in slots {
+        for &(slot, pos) in &unique {
             let state = find(pos, &|k| k.state(pos).cloned());
             match &state {
                 Some(state) => there.push(state.clone()),
@@ -305,7 +327,22 @@ impl Kept {
 
 impl Conversation {
     fn put<E: Engine + ?Sized>(&self, e: &mut E, pos: usize) -> Result<Loaded, EngineError> {
+        if pos == 0 || pos > self.tokens.len() {
+            return Err(EngineError {
+                status: Status::Invalid,
+                message: format!(
+                    "snapshot position {pos} is outside 1..={}",
+                    self.tokens.len()
+                ),
+            });
+        }
         let n_parts = pos.div_ceil(PART);
+        if n_parts > self.parts.len() {
+            return Err(EngineError {
+                status: Status::Invalid,
+                message: format!("missing KV part {n_parts} of {}", self.parts.len()),
+            });
+        }
         let end = self.tokens.len().min(n_parts * PART);
         let parts: Vec<KvPart> = self.parts[..n_parts]
             .iter()

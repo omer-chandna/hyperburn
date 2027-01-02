@@ -24,7 +24,7 @@ pub use generate::{
     Finish, GenOutput, GenRequest, Reuse, SpecStats, generate, generate_with, greedy_reference,
 };
 pub use hyperburn_sys::engine::Sampling;
-pub use kept::{Kept, KeptId};
+pub use kept::{Kept, KeptId, Loaded};
 pub use learned::Costs;
 pub use prefix::{CachedGen, PrefixCache, snap_points};
 

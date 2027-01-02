@@ -40,8 +40,9 @@ const WORTH_LOADING: usize = 512;
 
 /// Positions in a chat prompt, each an `<|im_start|>`, whose prefix a follow-up request is likely to
 /// share:
-/// - the end of the system prompt (tools and instructions do not change within a session), which is where the first user
-///   message begins: Qwen4's template makes two system messages of it, the tools and the instructions;
+/// - the end of the system prompt (tools and instructions do not change within a session), which is the
+///   first message after all leading system messages: Qwen4's template emits two system messages (tools
+///   and instructions);
 /// - the first reply after the last real user message: when the next user message arrives, the
 ///   template re-renders the replies after it without their (empty) think block, so snapshots
 ///   after that point stop matching;
@@ -49,32 +50,44 @@ const WORTH_LOADING: usize = 512;
 ///
 /// Ported from `ChatFormat.snap_points` in `serve.py`. That one decodes the tokens after an
 /// `<|im_start|>` and tests the text; the tokenizer is not available here, so this matches token
-/// ids. `user` is the ids of the text `user`, and `tool_user` those of `user\n<tool_response>`. A
-/// message is a real user message when the ids after its `<|im_start|>` (the same 4-id window the
-/// source decodes) start with `user` and do not start with `tool_user`. Get both sequences by
-/// encoding those strings with the model's tokenizer; they must tokenize the same way inside a
-/// rendered prompt (the pre-tokenizer splits at `user` and at the newline, so they do).
+/// ids. `system` is the ids of `system`, `user` those of `user`, and `tool_user` those of
+/// `user\n<tool_response>`. A message is a real user message when the ids after its `<|im_start|>`
+/// (the same 4-id window the source decodes) start with `user` and do not start with `tool_user`.
+/// Get these sequences by encoding those strings with the model's tokenizer; they must tokenize the
+/// same way inside a rendered prompt (the pre-tokenizer splits at the role word and newline, so
+/// they do).
 ///
 /// Qwen4 renders a tool result as its own `<|im_start|>tool` message. It does not start with `user`,
 /// so it is never a real user message and needs no `tool_user` entry (pass any sequence).
 ///
 /// The positions are sorted and distinct, and each is the index of an `<|im_start|>`.
-pub fn snap_points(ids: &[i32], im_start: i32, user: &[i32], tool_user: &[i32]) -> Vec<usize> {
+pub fn snap_points(
+    ids: &[i32],
+    im_start: i32,
+    system: &[i32],
+    user: &[i32],
+    tool_user: &[i32],
+) -> Vec<usize> {
     let starts: Vec<usize> = ids
         .iter()
         .enumerate()
         .filter(|&(_, &t)| t == im_start)
         .map(|(i, _)| i)
         .collect();
+    let is_system =
+        |i: usize| !system.is_empty() && ids[i + 1..ids.len().min(i + 5)].starts_with(system);
     let is_user = |i: usize| {
         let head = &ids[i + 1..ids.len().min(i + 5)];
         head.starts_with(user) && !head.starts_with(tool_user)
     };
     let mut pts = Vec::new();
     if starts.len() >= 2 {
-        let opens = starts.iter().copied().find(|&i| is_user(i));
-        // A conversation that opens with the user has no system prompt.
-        pts.push(opens.filter(|&i| i != starts[0]).unwrap_or(starts[1]));
+        let after_system = if is_system(starts[0]) {
+            starts.iter().copied().find(|&i| !is_system(i))
+        } else {
+            None
+        };
+        pts.push(after_system.unwrap_or(starts[1]));
     }
     let before_last = starts.len().saturating_sub(1);
     let last_user = starts[..before_last].iter().rposition(|&i| is_user(i));
@@ -156,6 +169,7 @@ impl PrefixCache {
         self.slots.iter_mut().for_each(|s| *s = None);
         self.kv.clear();
         self.pending = None;
+        self.asked = None;
     }
 
     /// Length of the prefix each slot holds (`None` for an empty slot), for tests and logs.
@@ -188,9 +202,9 @@ impl PrefixCache {
         best
     }
 
-    /// Puts a kept conversation into the engine if `ids` goes on with it, and before that keeps the one the engine holds
-    /// if this request is about to rewrite it. Only a device error is one for the request: after any other the prompt
-    /// is read from what the engine still holds.
+    /// Puts a kept conversation into the engine if `ids` goes on with it, and before that keeps the one in the
+    /// engine if this request is about to rewrite it. Only a device error is one for the request: after any other
+    /// the prompt is read from what the engine still holds.
     fn switch<E: Engine + ?Sized>(&mut self, e: &mut E, ids: &[i32]) -> Result<(), EngineError> {
         if e.info().state_format.is_empty() {
             return Ok(());
@@ -202,7 +216,7 @@ impl PrefixCache {
         let next = kept.best(ids);
         let next = next.filter(|(_, pos)| *pos >= held + WORTH_LOADING);
         let next = next.map(|(id, _)| id);
-        let mut done = self.keep(&mut kept, e, ids, next);
+        let mut done = self.keep(&mut kept, e, ids, held, next);
         if let Err(err) = &done
             && err.status != Status::Device
         {
@@ -235,6 +249,7 @@ impl PrefixCache {
         kept: &mut Kept,
         e: &mut E,
         ids: &[i32],
+        held: usize,
         next: Option<KeptId>,
     ) -> Result<(), EngineError> {
         let mut slots: Vec<(usize, usize)> = (0..self.slots.len())
@@ -245,16 +260,15 @@ impl PrefixCache {
         let Some(&(last, end)) = slots.last() else {
             return Ok(());
         };
-        // What is left of it is what the longest state before the first other token brings back. If another conversation
-        // is loaded, that is nothing.
-        let shared = common(&self.kv, ids);
-        let left = slots.iter().rev().map(|(_, pos)| *pos);
-        let left = left.filter(|_| next.is_none()).find(|pos| *pos <= shared);
-        if end - left.unwrap_or(0) < WORTH_KEEPING {
+        // What survives in the engine is what `plan` can actually restore (`held`, strictly shorter than `ids`), or
+        // nothing if another conversation is about to be loaded.
+        let left = if next.is_none() { held } else { 0 };
+        if end.saturating_sub(left) < WORTH_KEEPING {
             return Ok(());
         }
-        // A prompt that repeats the last one goes on with the same conversation. It has dropped or rewritten the reply,
-        // which will not come back, and would push out conversations that do.
+        // A prompt that repeats the last one goes on with the same conversation. It has dropped or rewritten the
+        // reply, which will not come back, and would push out conversations that do.
+        let shared = common(&self.kv, ids);
         if next.is_none() && self.asked.is_some_and(|pos| shared >= pos) {
             return Ok(());
         }
@@ -431,12 +445,16 @@ impl PrefixCache {
             Ok(()) => {}
         }
         check(e.info(), req)?;
-        let changing = Instant::now();
-        if let Err(err) = self.switch(e, req.prompt) {
-            self.clear();
-            return Err(err.into());
-        }
-        let keep_ms = changing.elapsed().as_secs_f64() * 1000.0;
+        let keep_ms = if self.kept.as_ref().is_some_and(Kept::is_active) {
+            let changing = Instant::now();
+            if let Err(err) = self.switch(e, req.prompt) {
+                self.clear();
+                return Err(err.into());
+            }
+            changing.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
         let mut reuse = self.plan(req.prompt, snap_points);
         if !e.info().decodes_as_prefill {
             reuse.end = None;
@@ -449,8 +467,17 @@ impl PrefixCache {
         match generate_with(e, &planned, &mut self.costs, on_tokens) {
             Ok(mut out) => {
                 self.committed(req.prompt, &reuse, &out);
-                let inside = snap_points.iter().filter(|&&p| p < req.prompt.len());
-                self.asked = inside.max().copied();
+                // The generation-prompt header (e.g. `<|im_start|>assistant\n<think>`) is a few tokens at the end of
+                // the prompt; a point farther back is an earlier boundary (such as the system prompt), not the reply.
+                const GEN_HEADER_MAX: usize = 32;
+                let header = snap_points
+                    .iter()
+                    .copied()
+                    .filter(|&p| {
+                        p > 0 && p < req.prompt.len() && req.prompt.len() - p <= GEN_HEADER_MAX
+                    })
+                    .max();
+                self.asked = Some(header.unwrap_or(req.prompt.len()));
                 out.prompt_ms += keep_ms;
                 Ok(CachedGen {
                     out,

@@ -315,6 +315,7 @@ struct Text {
     tok: Tokenizer,
     template: ChatTemplate,
     im_start: Option<i32>,
+    system: Vec<i32>,
     user: Vec<i32>,
     tool_user: Vec<i32>,
     sampling: SamplingDefaults,
@@ -559,7 +560,7 @@ impl Worker {
         let (id, created) = (new_id(), now());
         let model = spec.name.clone();
         let points = match t.im_start {
-            Some(im) => snap_points(&ids, im, &t.user, &t.tool_user),
+            Some(im) => snap_points(&ids, im, &t.system, &t.user, &t.tool_user),
             None => Vec::new(),
         };
         out.send(Msg::Started {
@@ -768,6 +769,7 @@ fn load_text(path: &Path) -> Result<Text, (Unusable, String)> {
     let sampling = gguf.sampling_defaults();
     Ok(Text {
         im_start: tok.id("<|im_start|>"),
+        system: tok.encode("system"),
         user: tok.encode("user"),
         tool_user: tok.encode("user\n<tool_response>"),
         tok,

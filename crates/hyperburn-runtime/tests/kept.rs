@@ -107,6 +107,12 @@ impl Engine for Probe {
         if self.huge {
             return Ok(isize::MAX as usize / 64);
         }
+        if let Some((_, status)) = self.fails.iter().find(|(name, _)| *name == "kv_bytes") {
+            return Err(EngineError {
+                status: *status,
+                message: "kv_bytes failed".into(),
+            });
+        }
         self.e.kv_bytes(from, to)
     }
     fn kv_save(&mut self, from: usize, to: usize, dst: &mut [u8]) -> Result<(), EngineError> {
@@ -298,7 +304,7 @@ fn a_shared_start_is_kept_once() {
     for a in &mut agents {
         a.turn(&mut s, 100);
     }
-    // The last one is in the engine only. Of the others, each has its own 2,000 tokens, its reply, and the state there.
+    // The last one stays in the engine. Of the others, each keeps its own 2,000 tokens, its reply and that state.
     let own = 2000 + NEW as u64 - 1;
     let want = 3 * (4096 + own) * 4 + (4096 + 3 * own) * 4 + 4 * SLOT;
     assert_eq!(s.kept(), (3, want));
@@ -776,4 +782,89 @@ fn any_order_gives_what_a_fresh_engine_gives() {
     }
     assert!(loads > 50, "{loads} loads");
     assert!(most > 2, "{most} kept at once");
+}
+
+/// A single-message prompt whose only snapshot point is 0, or a prompt whose snapshot points end at the system
+/// prompt, must still be kept when another conversation arrives.
+#[test]
+fn unusual_snap_points_do_not_hide_a_conversation_switch() {
+    // snap_points = &[0]
+    let mut s = Served::new(ROOM);
+    let a = toks(1, 3000);
+    let (reply_a, _) = s.ask(&a, &[0]);
+    s.ask(&toks(2, 3000), &[0]);
+    assert_eq!(s.kept().0, 1, "snap point 0 must not block saving");
+    assert_eq!(s.ask(&cat(&[&a, &reply_a, &[1]]), &[0]).1, 3000 + NEW - 1);
+
+    // snap_points = &[system] only (no generation prompt point at the end)
+    let mut s = Served::new(ROOM);
+    let system = toks(10, 1500);
+    let a = cat(&[&system, &toks(11, 2000)]);
+    let b = cat(&[&system, &toks(12, 2000)]);
+    let (reply_a, _) = s.ask(&a, &[1500]);
+    assert_eq!(s.ask(&b, &[1500]).1, 1500);
+    assert_eq!(
+        s.kept().0,
+        1,
+        "a different conversation sharing only the system prompt must save the first"
+    );
+    assert_eq!(
+        s.ask(&cat(&[&a, &reply_a, &[1]]), &[1500]).1,
+        3500 + NEW - 1
+    );
+}
+
+/// A shorter prompt ending right on a valid snapshot forces a fresh prefill from an earlier slot (or 0), so the
+/// conversation being wiped must be kept when it has 1,024 or more tokens past what is actually restored.
+#[test]
+fn prompt_ending_at_snapshot_boundary_still_keeps_overwritten_conversation() {
+    let mut s = Served::new(ROOM);
+    let system = toks(20, 2000);
+    let a = cat(&[&system, &toks(21, 500)]);
+    let (reply_a, _) = s.ask(&a, &[2000, a.len() - 4]);
+    // Ending right at 2,000 cannot restore the 2,000 slot (must read >= 1 token), so all 2,515 tokens are wiped.
+    assert_eq!(s.ask(&system, &[]).1, 0);
+    assert_eq!(s.kept().0, 1);
+    assert_eq!(
+        s.ask(&cat(&[&a, &reply_a, &[1]]), &[2000]).1,
+        a.len() + NEW - 1
+    );
+}
+
+/// Direct `Kept::save` rejects out-of-range or zero positions and deduplicates repeated positions, and `Kept::load`
+/// works even with a single snapshot slot.
+#[test]
+fn kept_save_validates_slots_and_load_fits_one_slot() {
+    let mut e = Probe::new();
+    let p = toks(30, 2000);
+    e.prefill(&p, 0, &[Snap { pos: 1000, slot: 0 }], false)
+        .unwrap();
+    e.snapshot(1).unwrap();
+    let mut kept = Kept::new(ROOM);
+
+    for bad in [(0, 0), (1, 2001)] {
+        let err = kept.save(&mut e, &p, &[bad], None).unwrap_err();
+        assert_eq!(err.status, Status::Invalid, "{bad:?}");
+    }
+    // Duplicate positions are deduplicated and do not waste memory or slots.
+    kept.save(&mut e, &p, &[(1, 2000), (1, 2000), (0, 1000)], None)
+        .unwrap();
+    assert_eq!(kept.count(), 1);
+    let expected = 2000 * PER_TOKEN + 2 * SLOT;
+    assert_eq!(kept.bytes(), expected);
+
+    // Loading into a 1-slot engine restores the target position without error.
+    let (id, pos) = kept.best(&cat(&[&p, &[1]])).unwrap();
+    assert_eq!(pos, 2000);
+    e.info.n_snapshot_slots = 1;
+    let loaded = kept.load(&mut e, id).unwrap();
+    assert_eq!(loaded.slots, [(0, 2000)]);
+
+    // Device error from kv_bytes fails the request and clears the cache.
+    let mut s = Served::new(ROOM);
+    s.ask(&toks(40, 3000), &[]);
+    s.e.fails = vec![("kv_bytes", Status::Device)];
+    let err = s.try_ask(&toks(41, 3000), &[]).unwrap_err();
+    assert!(matches!(err, RuntimeError::Engine(e) if e.status == Status::Device));
+    assert!(s.cache.slot_lens().iter().all(Option::is_none));
 }
