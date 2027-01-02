@@ -336,4 +336,5 @@ Fill in and commit `docs/perf/2026-12-agent-connect-live-checklist.md`:
   - Merged PR #26 (A5, longer lookup matches, `718c4f7`) after the full GPU suites. Built the prompt work of phase B, each part with a
     review and its measurements: the reply ends before its snapshot, ABI 7, a better split of a prompt's experts between CPU
     and GPU, outputs by the copy engine, an index four times as fast, n-gram rows read by four threads. Dropped reading
-    experts ahead of their layer: nothing waits for the SSD from 750 tokens on.
+    experts ahead of their layer: with the usual RAM the
+    GPU hardly waits for the SSD from 750 tokens on.

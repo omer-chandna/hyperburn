@@ -63,7 +63,7 @@ e: &mut E) -> Result<(), EngineError>` takes the pending one. `PrefixCache::gene
 - **Reverted (146ba9a), the bound on what drafts may cost would not hold:** `Learned::learn`: cap `first_ms` and `chain_ms` in `lead` as `verify_ms` is capped. Test:
   `one_slow_draft_does_not_stop_drafts`.
 - [x] Measure `session` (follow-up times unchanged) and the time from the last token to `Done` through the server.
-- [x] Commits: `perf(server): finish a reply before its snapshot`, `fix(runtime): do not let one slow draft stop drafts`.
+- [x] Commits: `perf(server): finish a reply before its snapshot`, `fix(runtime): do not let one slow draft stop drafts` (reverted).
 
 ### Task 2: Profile of prompts
 
@@ -85,8 +85,8 @@ e: &mut E) -> Result<(), EngineError>` takes the pending one. `PrefixCache::gene
 - Modify: `native/engines/qwen4exp/qwen4exp_wide.cuh`, `qwen4exp_lookahead.cuh`, `qwen4exp_cuda.cu`
 - Test: `crates/hyperburn-sys/tests/qwen4exp_gpu.rs`
 
-**Result: reading ahead was dropped.** A prototype changed prompts of 750 to 6,144 tokens by -0.1 to +0.6 %. The `ram_place` step
-is built. Numbers: `docs/perf/2026-12-30-engine-speed-round-2.md`, section 5.
+**Result: reading ahead was dropped.** A prototype changed prompts of 750 to 6,144 tokens by -0.1 to +0.6 % with a RAM
+tier of 15.3 GB and by -0.2 to -2.3 % with 12 GB. The `ram_place` step is built. Numbers: `docs/perf/2026-12-30-engine-speed-round-2.md`, section 5.
 
 - **Not written, nothing left to test:** failing GPU tests: `experts_read_ahead_change_no_bit` (6,144 and 750 tokens, a third of the experts on the SSD, against an
   engine without reading ahead), `a_failed_read_ahead_is_read_again`.
@@ -96,7 +96,7 @@ is built. Numbers: `docs/perf/2026-12-30-engine-speed-round-2.md`, section 5.
 - **Dropped:** a wide pass of 512 columns or more reads the file-tier experts of the next one or two layers into places of layers that
   are done. Not into places that a later layer of this pass needs, and only while reads for the current layer do not wait.
 - [x] Measure `agent`, `session`, `coding` on both model files, 3 alternating pairs, with the RAM as it is and with
-  `--ram-budget` as in Task 2.
+  `--ram-budget` as in Task 2. Left out: `session` with a budget, `session` on Q6_K, Q6_K with a budget.
 - [x] Commit: `perf(qwen4exp): read no expert of a prompt past the queue`.
 
 ### Task 4: Share the CPU's output buffer, and time the early copies right
@@ -144,7 +144,8 @@ before Task 3. Each is measured and kept or dropped alone. Prototypes, with equa
   failed row read is an error as today, a failed expert read is read again, no buffer is used after the queue ends.
 - **Dropped (-1.1 to -1.4 %):** the pass waits for its rows where layer 1 is launched, not at its start.
 - [x] Measure 750, 1,500, 6,144 tokens of both texts, `coding`, `edit`.
-- [x] Commits: `feat(bench): prompts from a text file`, `perf(runtime): <threads>`, `perf(qwen4exp): <wait later>`.
+- [x] Commits: `feat(bench): prompts from a text file`, `perf(runtime): <threads>`, `perf(qwen4exp): <wait later>`
+  (dropped).
 
 ### Task 11: Copy the CPU's outputs to VRAM instead of fetching them with a kernel
 
