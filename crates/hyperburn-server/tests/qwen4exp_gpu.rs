@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use common::{post_json, request};
 use hyperburn_runtime::{
-    Costs, Finish, GenRequest, PrefixCache, RuntimeError, generate, generate_with, greedy_reference,
+    Costs, Finish, GenRequest, Kept, PrefixCache, RuntimeError, Sampling, generate, generate_with,
+    greedy_reference,
 };
 use hyperburn_server::placement::{PlaceRequest, place};
 use hyperburn_server::{
@@ -47,9 +48,20 @@ fn qwen4exp() -> EngineDesc {
 
 /// The engine with the default settings, placed as the server places it.
 fn create(ctx: usize) -> NativeEngine {
+    create_with(ctx, &[])
+}
+
+/// The same with these settings.
+fn create_with(ctx: usize, set: &[(&str, i32)]) -> NativeEngine {
     let desc = qwen4exp();
+    let mut tunables: Vec<i32> = desc.tunables().iter().map(|t| t.default).collect();
+    for (name, value) in set {
+        let i = desc.tunables().iter().position(|t| t.name == *name);
+        tunables[i.expect("a setting of the engine")] = *value;
+    }
     let want = PlaceRequest {
         ctx,
+        tunables: &tunables,
         ram_safety: hyperburn_plan::RAM_SAFETY_BYTES,
         ..PlaceRequest::default()
     };
@@ -242,6 +254,109 @@ async fn prefixes_under_experts_are_read_again() {
     assert_eq!((got.cached_tokens, got.out.tokens), (0, want));
 }
 
+/// Two agents in turn, each of whose conversations leaves the engine and comes back, get what a fresh engine gives:
+/// every reply, with drafts, greedy and sampled, and at the end every bit of the state. In each KV format, and with KV
+/// entries in RAM. No conversation ends at a multiple of 4.
+#[tokio::test]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+async fn kept_conversations_equal_ones_that_never_left() {
+    let _gpu = GPU.lock().await;
+    const NEW: usize = 48;
+    const SYSTEM: usize = 1501;
+    let text = text();
+    let go_on = &mut |_: &[i32]| ControlFlow::Continue(());
+    let sampling = |turn: usize| {
+        (turn % 2 == 1).then_some(Sampling {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 20,
+            seed: turn as u64,
+        })
+    };
+    for set in [
+        &[("kv_mode", 1)][..],
+        &[("kv_mode", 0)],
+        &[("kv_mode", 2)],
+        &[("kv_mode", 1), ("kv_vram_mib", 48)],
+    ] {
+        let mut e = create_with(8192, set);
+        // Each agent's turns on a fresh engine: the prompt, where its last message begins, and the reply.
+        let mut turns: Vec<(Vec<i32>, usize, GenRequest<'static>, Vec<i32>)> = Vec::new();
+        let mut own = [
+            [&text[..SYSTEM], &text[2000..4302]].concat(),
+            [&text[..SYSTEM], &text[4500..5603]].concat(),
+        ];
+        for turn in 0..3 {
+            for (agent, prompt) in own.iter_mut().enumerate() {
+                let r = GenRequest {
+                    prompt: &[],
+                    sampling: sampling(turn),
+                    ..req(&[], NEW)
+                };
+                let out = generate(
+                    &mut e,
+                    &GenRequest {
+                        prompt,
+                        ..r.clone()
+                    },
+                    go_on,
+                );
+                let reply = out.expect("fresh").tokens;
+                let replied = if turn == 0 { 0 } else { prompt.len() - 31 };
+                turns.push((prompt.clone(), replied, r, reply.clone()));
+                prompt.extend(&reply);
+                let at = 700 * turn + 100 * agent;
+                prompt.extend(&text[at..at + 31]);
+            }
+        }
+
+        let mut cache = PrefixCache::new(e.info().n_snapshot_slots).with_kept(Kept::new(1 << 30));
+        let mut drafted = 0;
+        for (i, (prompt, replied, r, want)) in turns.iter().enumerate() {
+            let points = [SYSTEM, prompt.len() - 3];
+            let r = GenRequest {
+                prompt,
+                ..r.clone()
+            };
+            let got = cache.generate(&mut e, &r, &points, go_on).expect("a reply");
+            cache.finish(&mut e).expect("the end of the reply");
+            println!(
+                "{set:?}, turn {i}: {} tokens, {} of them cached, {:.0} ms, {:.0} of them for the change; {:?}",
+                prompt.len(),
+                got.cached_tokens,
+                got.out.prompt_ms,
+                got.keep_ms,
+                cache.kept()
+            );
+            // All up to the last reply, whose last token the engine had not read.
+            let finds = [0, SYSTEM].get(i).copied().unwrap_or(replied.max(&1) - 1);
+            assert_eq!(got.cached_tokens, finds, "{set:?}, turn {i}");
+            assert_eq!(got.out.tokens, *want, "{set:?}, turn {i}");
+            drafted += got.out.stats.drafted;
+        }
+        assert!(drafted > 0, "{set:?}: no drafts");
+
+        // The state now, and that after a fresh prefill of the same tokens.
+        let (prompt, _, _, reply) = turns.last().unwrap();
+        let held = [prompt.as_slice(), &reply[..NEW - 1]].concat();
+        let state = |e: &mut NativeEngine, slot: usize| {
+            let mut kv = vec![0; e.kv_bytes(0, held.len()).expect("a size")];
+            e.kv_save(0, held.len(), &mut kv).expect("the KV entries");
+            let mut recurrent = vec![0; e.info().slot_bytes];
+            e.slot_save(slot, &mut recurrent).expect("the state");
+            (kv, recurrent)
+        };
+        let lens = cache.slot_lens();
+        let slot = lens.iter().position(|l| *l == Some(held.len()));
+        let got = state(&mut e, slot.expect("the end of the last reply"));
+        e.prefill(&held, 0, &[], false).expect("prefill");
+        e.snapshot(0).expect("snapshot");
+        let want = state(&mut e, 0);
+        assert!(got.0 == want.0, "{set:?}: other KV entries");
+        assert!(got.1 == want.1, "{set:?}: another recurrent state");
+    }
+}
+
 struct Qwen4;
 
 impl ModelSource for Qwen4 {
@@ -411,6 +526,80 @@ async fn a_request_after_a_disconnect_equals_a_fresh_one() {
     );
 
     // The engine is gone before the next test makes one.
+    stop.notify_one();
+    server.await.unwrap().unwrap();
+}
+
+/// The server with `serve.keep_ram` set: of two agents in turn, each has only its new message read, and gets the reply
+/// that it gets with nobody else there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an NVIDIA GPU and HYPERBURN_QWEN4_GGUF"]
+async fn agents_in_turn_have_only_their_new_messages_read() {
+    let _gpu = GPU.lock().await;
+    let cfg = ServerConfig {
+        port: 0,
+        ctx: 8192,
+        keep_ram: Some(1_000_000_000),
+        ..ServerConfig::default()
+    };
+    let state = AppState::new(&cfg, Arc::new(Qwen4)).unwrap();
+    let (addr, stop, server) = start(&cfg, state).await;
+    // Sends the conversation and appends the reply as it came. Returns its text, and the prompt's tokens and how many
+    // of them were cached.
+    let ask = async |messages: &mut Vec<Value>| {
+        let body =
+            json!({"model": "qwen4", "temperature": 0, "max_tokens": 60, "messages": messages});
+        let (status, v) = post_json(addr, "/v1/chat/completions", &body).await;
+        assert_eq!(status, 200, "{v}");
+        let usage = &v["usage"];
+        let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+        let message = v["choices"][0]["message"].clone();
+        messages.push(message.clone());
+        (
+            message,
+            usage["prompt_tokens"].as_u64().unwrap(),
+            cached.unwrap(),
+        )
+    };
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let open = |question: &str| {
+        let system = "You are a terse assistant for a Rust code base. ".repeat(150);
+        vec![
+            json!({"role": "system", "content": system}),
+            user(&format!(
+                "{} {question}",
+                "Read the whole question. ".repeat(250)
+            )),
+        ]
+    };
+    let questions = ["What is a trait?", "What is a lifetime?"];
+    const MORE: &str = "Go on.";
+
+    // Each alone. The second turn goes on from the engine's own state.
+    let mut alone = Vec::new();
+    for q in questions {
+        let mut chat = open(q);
+        let first = ask(&mut chat).await;
+        chat.push(user(MORE));
+        let second = ask(&mut chat).await;
+        alone.push([first.0, second.0]);
+    }
+    // The other one's conversation in between, each time.
+    let mut chats = questions.map(open);
+    for turn in 0..2 {
+        for (chat, alone) in chats.iter_mut().zip(&alone) {
+            if turn > 0 {
+                chat.push(user(MORE));
+            }
+            let (reply, prompt, cached) = ask(chat).await;
+            println!("turn {turn}: prompt {prompt}, cached {cached}");
+            assert_eq!(reply, alone[turn]);
+            // Both share the system prompt. After that all but the new message is there.
+            let new = prompt - cached;
+            let most = if turn > 0 { 30 } else { 1300 };
+            assert!(prompt > 2500 && new < most, "{new} of {prompt} tokens read");
+        }
+    }
     stop.notify_one();
     server.await.unwrap().unwrap();
 }
