@@ -129,7 +129,7 @@ pub struct ServeConfig {
     pub keep_ram: Option<String>,
 }
 
-/// How much RAM keeps conversations: a size in bytes, 0 for `off`, or `None` for `auto`, which leaves it to the planner.
+/// RAM for kept conversations: a size in bytes, 0 for `off`, or `None` for `auto`, which leaves it to the planner.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeepRam(pub Option<u64>);
 

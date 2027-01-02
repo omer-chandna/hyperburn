@@ -636,13 +636,18 @@ pub fn plan(
     let engine_pinned = base_pinned.saturating_add(choice.kv_ram_bytes);
     let free_ram = available_ram
         .saturating_sub(req.ram_safety)
-        .saturating_sub(engine_pinned + HOST_RUNTIME_BYTES);
+        .saturating_sub(engine_pinned.saturating_add(HOST_RUNTIME_BYTES));
     let room = req.ram_budget.unwrap_or(u64::MAX).min(free_ram);
     let keep_ram = match req.keep_ram {
         Some(asked) => {
             if asked > room {
+                let why = if req.ram_budget.is_some_and(|b| b < free_ram) {
+                    "the RAM budget has no more"
+                } else {
+                    "there is no more beside the margin"
+                };
                 notes.push(format!(
-                    "conversations get {} MiB of RAM, not {}: there is no more beside the margin",
+                    "conversations get {} MiB of RAM, not {}: {why}",
                     room >> 20,
                     asked >> 20
                 ));
