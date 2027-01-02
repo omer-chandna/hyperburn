@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+const GB: u64 = 1_000_000_000;
+const MB: u64 = 1_000_000;
 const DEFAULT_RAM_SAFETY_GB: f64 = 2.0;
 
 /// Every key accepted by `config set` / `config get`.
@@ -30,6 +32,7 @@ pub const KEYS: &[&str] = &[
     "serve.ctx",
     "serve.kv",
     "serve.idle_timeout",
+    "serve.keep_ram",
     "connect.accept_feature_loss",
     "connect.anthropic_upstream",
     "connect.codex_upstream",
@@ -121,6 +124,37 @@ pub struct ServeConfig {
     /// Unload the loaded model after this long without requests, e.g. `15m`, `1h`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<String>,
+    /// RAM for the conversations that are not in the engine, as [`KeepRam`] reads it: `auto`, `off`, `1.5GB`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_ram: Option<String>,
+}
+
+/// How much RAM keeps conversations: a size in bytes, 0 for `off`, or `None` for `auto`, which leaves it to the planner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeepRam(pub Option<u64>);
+
+impl FromStr for KeepRam {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let value = s.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "auto" => return Ok(Self(None)),
+            "off" => return Ok(Self(Some(0))),
+            _ => {}
+        }
+        let units = [("gib", 1 << 30), ("mib", 1 << 20), ("gb", GB), ("mb", MB)];
+        let (number, unit) = units
+            .iter()
+            .find_map(|(name, bytes)| Some((value.strip_suffix(name)?, *bytes)))
+            .unwrap_or((&value, GB));
+        let bytes = number.trim().parse::<f64>().map(|n| n * unit as f64);
+        match bytes {
+            Ok(n) if (0.0..1e18).contains(&n) => Ok(Self(Some(n as u64))),
+            _ => Err(format!(
+                "invalid size '{s}' for conversations (use auto, off, or a size such as 1.5GB or 512MiB)"
+            )),
+        }
+    }
 }
 
 /// `hyperburn connect` and the forwarding it sets up.
@@ -428,6 +462,12 @@ impl Config {
                     self.serve.idle_timeout = Some(value.trim().to_ascii_lowercase());
                 }
             }
+            "serve.keep_ram" => {
+                if !none {
+                    value.parse::<KeepRam>().map_err(|e| anyhow!(e))?;
+                }
+                self.serve.keep_ram = opt(value);
+            }
             "connect.accept_feature_loss" => {
                 self.connect.accept_feature_loss = match value.to_ascii_lowercase().as_str() {
                     _ if none => None,
@@ -484,6 +524,7 @@ impl Config {
             "serve.ctx" => self.serve.ctx.map(|v| v.to_string()),
             "serve.kv" => self.serve.kv.clone(),
             "serve.idle_timeout" => self.serve.idle_timeout.clone(),
+            "serve.keep_ram" => self.serve.keep_ram.clone(),
             "connect.accept_feature_loss" => {
                 self.connect.accept_feature_loss.map(|v| v.to_string())
             }
@@ -510,6 +551,14 @@ impl Config {
             Some(raw) => parse_duration(raw),
             None => Ok(Duration::from_secs(DEFAULT_SERVE_IDLE_SECS)),
         }
+    }
+
+    pub fn serve_keep_ram(&self) -> Result<KeepRam> {
+        let Some(raw) = &self.serve.keep_ram else {
+            return Ok(KeepRam::default());
+        };
+        raw.parse()
+            .map_err(|e| anyhow!("config `serve.keep_ram`: {e}"))
     }
 
     /// The RAM safety margin in bytes (decimal GB).
@@ -597,6 +646,38 @@ mod tests {
         c.set("serve.idle_timeout", "none").unwrap();
         assert_eq!(c.serve_kv(), "auto");
         assert_eq!(c.serve_idle_timeout().unwrap(), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn keep_ram_is_auto_off_or_a_size() {
+        let mut c = Config::default();
+        assert_eq!(c.serve_keep_ram().unwrap(), KeepRam(None));
+        for (value, bytes) in [
+            ("auto", None),
+            ("off", Some(0)),
+            ("0", Some(0)),
+            ("1", Some(1_000_000_000)),
+            ("1.5", Some(1_500_000_000)),
+            ("1.5GB", Some(1_500_000_000)),
+            ("1GiB", Some(1 << 30)),
+            ("512 MiB", Some(512 << 20)),
+            ("800mb", Some(800_000_000)),
+        ] {
+            c.set("serve.keep_ram", value).unwrap();
+            assert_eq!(c.serve_keep_ram().unwrap(), KeepRam(bytes), "{value}");
+            assert_eq!(c.get("serve.keep_ram").as_deref(), Some(value));
+        }
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(unknown_keys(&text).is_empty(), "{text}");
+        for bad in ["", "much", "-1", "1TB", "GB", "inf", "NaN", "1e300"] {
+            assert!(c.set("serve.keep_ram", bad).is_err(), "{bad}");
+        }
+        c.set("serve.keep_ram", "none").unwrap();
+        assert_eq!(c.get("serve.keep_ram"), None);
+        // A hand-written config is checked when it is used.
+        c.serve.keep_ram = Some("much".into());
+        let e = c.serve_keep_ram().unwrap_err().to_string();
+        assert!(e.contains("serve.keep_ram") && e.contains("much"), "{e}");
     }
 
     #[test]

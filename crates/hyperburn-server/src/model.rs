@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hyperburn_gguf::{GgufFile, SamplingDefaults};
-use hyperburn_runtime::{Finish, GenRequest, PrefixCache, RuntimeError, snap_points};
+use hyperburn_runtime::{Finish, GenRequest, Kept, PrefixCache, RuntimeError, snap_points};
 use hyperburn_sys::engine::{Engine, EngineDesc, ExpertStats, ModelInfo, Status};
 use hyperburn_tokenizer::{ChatTemplate, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
@@ -108,6 +108,9 @@ pub struct ServerConfig {
     /// RAM kept free of model data (`memory.ram_safety_gb`). An explicit `ram_budget` is planned
     /// without it, but the engine takes no more than leaves this much free.
     pub ram_safety: u64,
+    /// RAM for conversations that are not in the engine (`serve.keep_ram`), out of the same budget. `None` = what is
+    /// left once every expert has a place (see [`hyperburn_plan::PlanRequest::keep_ram`]).
+    pub keep_ram: Option<u64>,
     /// Where `hyperburn tune` keeps its results. `None` = engines run with their default settings.
     pub tune_dir: Option<PathBuf>,
     /// The engine is dropped after this long without a request.
@@ -139,6 +142,7 @@ impl Default for ServerConfig {
             kv: KvMode::Auto,
             ram_budget: None,
             ram_safety: hyperburn_plan::RAM_SAFETY_BYTES,
+            keep_ram: None,
             tune_dir: None,
             idle_unload: Duration::from_secs(3600),
             ping_every: Duration::from_secs(10),
@@ -874,6 +878,7 @@ fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<
             tunables: &set.values,
             ram_budget: cfg.ram_budget,
             ram_safety: cfg.ram_safety,
+            keep_ram: cfg.keep_ram,
             expert_uses: set.expert_uses.as_deref(),
             ..PlaceRequest::default()
         },
@@ -919,7 +924,18 @@ fn load(spec: &ModelSpec, key: (PathBuf, String), cfg: &ServerConfig) -> Result<
         info.max_seq,
         info.vram_bytes >> 20
     );
-    let cache = PrefixCache::new(info.n_snapshot_slots);
+    // Without a placement there are no experts to share the RAM with, and no plan that says what is left.
+    let keep = match &placed {
+        Some(p) => p.plan.keep_ram_bytes,
+        None => cfg.keep_ram.unwrap_or(0),
+    };
+    let cache = PrefixCache::new(info.n_snapshot_slots).with_kept(Kept::new(keep));
+    if keep > 0 && info.state_format.is_empty() {
+        eprintln!(
+            "[serve] note: `serve.keep_ram` has no effect: engine `{}` cannot keep conversations",
+            spec.engine.name()
+        );
+    }
     if let Ok(st) = engine.expert_stats() {
         eprintln!("[serve] {}", st.ram_tier());
     }
@@ -938,7 +954,7 @@ mod tests {
     use hyperburn_gguf::Value;
     use hyperburn_gguf::testutil::GgufBuilder;
     use hyperburn_sys::engine::{
-        EngineError, NativeEngine, Prefill, RoundIn, RoundOut, Sampling, Snap,
+        EngineError, KvPart, NativeEngine, Prefill, RoundIn, RoundOut, Sampling, Snap,
     };
     use hyperburn_sys::{Completion, HostIo, Placement, Request};
     use std::io;
@@ -1137,7 +1153,7 @@ mod tests {
         Worker {
             rx: channel().1,
             cfg: ServerConfig {
-                ctx: 256,
+                ctx: engine.info().max_seq,
                 ..ServerConfig::default()
             },
             source: Arc::new(OneModel(spec.clone())),
@@ -1224,6 +1240,8 @@ mod tests {
         seen: Vec<&'static str>,
         /// The text of the last answer.
         content: String,
+        /// How much of its prompt was cached.
+        cached: usize,
         /// The client leaves at the first token.
         leaves: bool,
     }
@@ -1235,6 +1253,7 @@ mod tests {
                     Msg::Done(c) => {
                         self.seen.push("done");
                         self.content = c.content;
+                        self.cached = c.cached_tokens;
                     }
                     Msg::Fail(_) => self.seen.push("fail"),
                     _ => {}
@@ -1244,11 +1263,13 @@ mod tests {
         }
     }
 
-    /// The toy engine, which logs its snapshots between passes. They fail with `fails`.
+    /// The toy engine, which logs its snapshots between passes and what is saved of a conversation. The first fail with
+    /// `fails`, the others with `keep_fails`.
     struct Watched {
         e: NativeEngine,
         log: Arc<Mutex<Log>>,
         fails: Option<Status>,
+        keep_fails: Option<Status>,
     }
 
     impl Engine for Watched {
@@ -1295,6 +1316,29 @@ mod tests {
         fn set_sampling(&mut self, sampling: Option<Sampling>) -> Result<(), EngineError> {
             self.e.set_sampling(sampling)
         }
+        fn kv_bytes(&self, from: usize, to: usize) -> Result<usize, EngineError> {
+            self.e.kv_bytes(from, to)
+        }
+        fn kv_save(&mut self, from: usize, to: usize, dst: &mut [u8]) -> Result<(), EngineError> {
+            self.log.lock().unwrap().note("kv_save");
+            match self.keep_fails {
+                None => self.e.kv_save(from, to, dst),
+                Some(status) => Err(EngineError {
+                    status,
+                    message: "the copy failed".into(),
+                }),
+            }
+        }
+        fn kv_load(&mut self, tokens: &[i32], parts: &[KvPart]) -> Result<(), EngineError> {
+            self.log.lock().unwrap().note("kv_load");
+            self.e.kv_load(tokens, parts)
+        }
+        fn slot_save(&mut self, slot: usize, dst: &mut [u8]) -> Result<(), EngineError> {
+            self.e.slot_save(slot, dst)
+        }
+        fn slot_load(&mut self, slot: usize, pos: usize, src: &[u8]) -> Result<(), EngineError> {
+            self.e.slot_load(slot, pos, src)
+        }
     }
 
     /// A worker over a [`Watched`] toy, and what sends it a request and returns what happened and the answer's text.
@@ -1306,6 +1350,19 @@ mod tests {
 
     impl Watch {
         fn new(fails: Option<Status>) -> Self {
+            Self::with(256, fails, None)
+        }
+
+        /// One that keeps conversations.
+        fn keeping(keep_fails: Option<Status>) -> Self {
+            let mut w = Self::with(8192, None, keep_fails);
+            w.worker.cfg.keep_ram = Some(1 << 20);
+            let l = w.worker.loaded.as_mut().unwrap();
+            l.cache = PrefixCache::new(8).with_kept(Kept::new(1 << 20));
+            w
+        }
+
+        fn with(ctx: usize, fails: Option<Status>, keep_fails: Option<Status>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let gguf = dir.path().join("m.gguf");
             std::fs::write(&gguf, letters()).unwrap();
@@ -1313,10 +1370,11 @@ mod tests {
             let engine = Watched {
                 e: hyperburn_sys::engine::builtin_engines()
                     .remove(0)
-                    .create(&gguf, 256, &[])
+                    .create(&gguf, ctx, &[])
                     .unwrap(),
                 log: log.clone(),
                 fails,
+                keep_fails,
             };
             let events = log.clone();
             let hook: Hook = Arc::new(move |e| {
@@ -1403,5 +1461,77 @@ mod tests {
         assert_eq!(seen, ["done", "idle"]);
         // The reply that is not cut has its state saved again.
         assert_eq!(w.ask(hello()), (vec!["done", "snapshot", "idle"], whole));
+    }
+
+    /// Requests of two agents in turn: each conversation's messages so far.
+    struct Chat(Vec<serde_json::Value>);
+
+    impl Chat {
+        fn new(letter: &str) -> Self {
+            Self(vec![
+                serde_json::json!({"role": "user", "content": letter.repeat(2000)}),
+            ])
+        }
+
+        /// Sends it. Returns what happened, and how many tokens of the prompt the engine did not read.
+        fn ask(&mut self, w: &mut Watch) -> (Vec<&'static str>, usize) {
+            let (seen, content) = w.ask(ChatRequest {
+                messages: self.0.clone(),
+                ..hello()
+            });
+            if seen.contains(&"done") {
+                self.0
+                    .push(serde_json::json!({"role": "assistant", "content": content}));
+                self.0
+                    .push(serde_json::json!({"role": "user", "content": "more"}));
+            }
+            (seen, w.log.lock().unwrap().cached)
+        }
+    }
+
+    /// An agent's conversation is there when it comes back, also if the other's client has left in between. An unload,
+    /// which another model causes too, gives back the memory of all.
+    #[test]
+    fn two_agents_in_turn_go_on_where_they_were() {
+        let mut w = Watch::keeping(None);
+        let (mut a, mut b) = (Chat::new("a"), Chat::new("b"));
+        let done = vec!["done", "snapshot", "idle"];
+        assert_eq!(a.ask(&mut w), (done.clone(), 0));
+        assert_eq!(b.ask(&mut w).1, 0);
+        let back = vec!["kv_save", "kv_save", "kv_load", "done", "snapshot", "idle"];
+        assert_eq!(a.ask(&mut w), (back.clone(), 2007));
+        w.log.lock().unwrap().leaves = true;
+        assert!(!b.ask(&mut w).0.contains(&"done"));
+        w.log.lock().unwrap().leaves = false;
+        assert_eq!(a.ask(&mut w).1, 2007 + 1 + 4 + 7);
+
+        w.worker.unload();
+        assert_eq!(a.ask(&mut w).1, 0);
+        // The engine is now one that `load` made, with the configured size.
+        b.ask(&mut w);
+        let before = a.ask(&mut w).1;
+        assert!(before > 2000, "{before} tokens cached");
+        let l = w.worker.loaded.as_ref().unwrap();
+        assert_eq!(l.cache.kept().unwrap().count(), 2);
+    }
+
+    /// As in any request, a device error ends the engine, and the next request gets a new one. Any other failure to
+    /// keep a conversation is nobody's loss but its own.
+    #[test]
+    fn a_conversation_that_cannot_be_kept_fails_only_if_the_device_did() {
+        let mut w = Watch::keeping(Some(Status::Oom));
+        let (mut a, mut b) = (Chat::new("a"), Chat::new("b"));
+        for c in [&mut a, &mut b] {
+            let (seen, cached) = c.ask(&mut w);
+            assert!(seen.ends_with(&["done", "snapshot", "idle"]), "{seen:?}");
+            assert_eq!(cached, 0);
+        }
+        assert_eq!(a.ask(&mut w).1, 0);
+
+        let mut w = Watch::keeping(Some(Status::Device));
+        let (mut a, mut b) = (Chat::new("a"), Chat::new("b"));
+        a.ask(&mut w);
+        assert_eq!(b.ask(&mut w).0, ["kv_save", "unloaded", "fail", "idle"]);
+        assert_eq!(b.ask(&mut w).0, ["loaded", "done", "idle"]);
     }
 }
