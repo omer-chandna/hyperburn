@@ -27,7 +27,8 @@ use crate::{Costs, GenOutput, GenRequest, Reuse, RuntimeError, generate_with};
 
 /// Positions in a chat prompt, each an `<|im_start|>`, whose prefix a follow-up request is likely to
 /// share:
-/// - the end of the system prompt (tools and instructions do not change within a session);
+/// - the end of the system prompt (tools and instructions do not change within a session), which is where the first user
+///   message begins: Qwen4's template makes two system messages of it, the tools and the instructions;
 /// - the first reply after the last real user message: when the next user message arrives, the
 ///   template re-renders the replies after it without their (empty) think block, so snapshots
 ///   after that point stop matching;
@@ -52,21 +53,18 @@ pub fn snap_points(ids: &[i32], im_start: i32, user: &[i32], tool_user: &[i32]) 
         .filter(|&(_, &t)| t == im_start)
         .map(|(i, _)| i)
         .collect();
+    let is_user = |i: usize| {
+        let head = &ids[i + 1..ids.len().min(i + 5)];
+        head.starts_with(user) && !head.starts_with(tool_user)
+    };
     let mut pts = Vec::new();
     if starts.len() >= 2 {
-        pts.push(starts[1]);
+        let opens = starts.iter().copied().find(|&i| is_user(i));
+        // A conversation that opens with the user has no system prompt.
+        pts.push(opens.filter(|&i| i != starts[0]).unwrap_or(starts[1]));
     }
-    let mut last_user = None;
-    for (j, &i) in starts
-        .iter()
-        .enumerate()
-        .take(starts.len().saturating_sub(1))
-    {
-        let head = &ids[i + 1..ids.len().min(i + 5)];
-        if head.starts_with(user) && !head.starts_with(tool_user) {
-            last_user = Some(j);
-        }
-    }
+    let before_last = starts.len().saturating_sub(1);
+    let last_user = starts[..before_last].iter().rposition(|&i| is_user(i));
     if let Some(j) = last_user {
         pts.push(starts[j + 1]);
     }

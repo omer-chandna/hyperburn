@@ -659,6 +659,26 @@ fn snap_points_pick_system_end_last_user_reply_and_generation_prompt() {
     assert_eq!(snap_points(&late, IM_START, &user, &tool_user), [3, 7]);
 }
 
+/// Qwen4 puts its tools into a system message of its own, before the conversation's. The system prompt ends after both:
+/// a point between them would have another conversation read its instructions again.
+#[test]
+fn a_system_prompt_of_two_messages_ends_after_the_second() {
+    let (user, tool_user) = ([USER], [USER, NL, TOOL_RESPONSE]);
+    let ids = [
+        IM_START, 1, NL, 5, //  0: system, the tools
+        IM_START, 1, NL, 6, //  4: system, the instructions
+        IM_START, USER, NL, 3, //  8: user
+        IM_START, 4, NL, 4, // 12: assistant
+        IM_START, USER, NL, 3, // 16: user
+        IM_START, 4, NL, // 20: generation prompt
+    ];
+    let points = |ids: &[i32]| snap_points(ids, IM_START, &user, &tool_user);
+    assert_eq!(points(&ids), [8, 20]);
+    assert_eq!(points(&ids[..15]), [8, 12]);
+    // Without any system message the point stays where the first reply begins, in longer conversations too.
+    assert_eq!(points(&ids[8..]), [4, 12]);
+}
+
 /// Qwen4 puts a tool result in its own `<|im_start|>tool` message, not in a `user` one. Such a
 /// message is not a real user message, so the reply after the last real user message is still the
 /// point, and the tool message itself is no snap point.
