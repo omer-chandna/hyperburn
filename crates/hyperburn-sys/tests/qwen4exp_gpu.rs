@@ -1106,6 +1106,8 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
             want,
             "{fits} MiB"
         );
+        // Before a token is decoded: it may find in RAM what the prompt has read.
+        let after_prompt = eng.expert_stats().expect("expert_stats").layer_hits;
         let next = eng
             .forward(&task.greedy_tokens[..1], task.prompt_tokens.len())
             .expect("forward");
@@ -1123,9 +1125,9 @@ fn qwen4exp_ram_shortage_demotes_to_the_file_tier() {
         // takes places from the later ones when it has none of their size behind it.
         for l in [0, 8, 32] {
             assert_eq!(
-                st.layer_hits[l][1] > 0,
+                after_prompt[l][1] > 0,
                 fits > 0,
-                "{fits} MiB, layer {l}: {st:?}"
+                "{fits} MiB, layer {l}: {after_prompt:?}"
             );
         }
     }
@@ -4219,7 +4221,7 @@ fn qwen4exp_prompt_passes_make_do_with_few_slots() {
     }
 }
 
-/// With a third of the experts on the SSD, a prompt reads them through the queue, into the RAM tier: for the first
+/// With almost 40 % of the experts on the SSD, a prompt reads them through the queue, into the RAM tier: for the first
 /// layer of each size too, which finds no place of its size among the layers before it. Read directly, they would
 /// come one by one while the GPU waits.
 #[cfg(feature = "cuda")]
@@ -4232,7 +4234,10 @@ fn qwen4exp_prompts_read_no_expert_directly() {
     let set = [("kv_mode", 0)];
     let pl = planned_placement(&desc, 8192, &set, Some(12 << 30));
     let on_ssd = pl.expert_tier.iter().filter(|&&t| t == TIER_FILE).count();
-    assert!(on_ssd > 2500, "{on_ssd} experts on the SSD");
+    assert!(
+        on_ssd > 2500,
+        "{on_ssd} experts on the SSD: this test needs a GPU that cannot hold them all"
+    );
     let io = FailingIo::open(&pl.files);
     let mut eng = desc
         .create_with(
