@@ -314,8 +314,8 @@ typedef struct hyperburn_engine_desc {
      * HYPERBURN_ERR_UNSUPPORTED, or returns that. kv_save and slot_load refuse while a round waits for its commit;
      * kv_load ends it. What is refused with HYPERBURN_ERR_INVALID has changed nothing.
      *
-     * Sizes and positions are checked, contents are not: bytes that are damaged, or that belong to other tokens, load
-     * without an error and give wrong output. Whoever keeps them outside of memory must check them.
+     * Sizes and positions are checked, contents are not: bytes that are damaged, or parts that belong to other tokens,
+     * load without an error and give wrong output. Whoever keeps them outside of memory must check them.
      *
      * After a device error in kv_save, slot_save or slot_load the engine has no recurrent state, as after kv_load: it
      * refuses forward, round and snapshot until a restore or a prefill from 0. It keeps its tokens, what attention
