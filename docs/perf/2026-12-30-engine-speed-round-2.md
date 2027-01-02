@@ -1,6 +1,7 @@
 # Engine speed, round 2 — Results
 
-- **Plan:** `docs/plans/2026-12-30-engine-speed-round-2.md`. Phase A was built on 2026-12-30 and 31.
+- **Plan:** `docs/plans/2026-12-30-engine-speed-round-2.md`. Phase A was built on 2026-12-30 and 31,
+  the prompt work of phase B (`docs/plans/2026-12-31-engine-speed-round-2-phase-b.md`) on 2026-12-31 and 2027-01-01.
 - **Machine:** RTX 4060 8 GB (PCIe 3.0 x4), Ryzen 5 7600X, 32 GB DDR5-4800, Windows 11, a desktop in normal use.
 - **Model:** Qwen4 35B-A3B `UD-Q4_K_M`, `kv8`, `--untuned`, unless a line says otherwise.
 - **How speeds were compared:** the old and the new program in turn, back to back, taking turns at going first. A change stays if
@@ -85,3 +86,65 @@ with other drafts, so a replay says little about effects of that size.
 - Longer matches with a `qwen35` file that has no draft head. It uses them too.
 - What drafting from 256 tokens costs in accepted drafts when a request sets no `top_k`.
 - KV formats other than `kv8` for speed (their output is tested).
+
+## 5. Phase B: prompts
+
+Phase A against the engine after all of this section, 2027-01-01, 18.8 to 19.0 GB of RAM free. Replies are equal in every pair.
+
+| Suite | Pairs | Before | After | Change | Decoding |
+|---|---:|---:|---:|---:|---:|
+| `coding`, prompts | 3 | 870 tok/s | 1,014 tok/s | **+16.5 %** | +1.5 % |
+| `edit`, prompts | 3 | 1,061 tok/s | 1,243 tok/s | **+17.1 %** | +1.3 % |
+| `coding` on `UD-Q6_K`, prompts | 3 | 674 tok/s | 782 tok/s | **+16.1 %** | +1.3 % |
+| `agent`, first 6,144 tokens | 3 | 5,948 ms | 4,413 ms | **-26 %** | +1.0 % (suite) |
+| `agent`, 150 / 750 new tokens | 3 | 389 / 998 ms | 357 / 873 ms | **-8 / -13 %** | |
+| `session`, next turn after a reply | 3 | 385 ms | 345 ms | **-10 %** | +0.3 % (suite) |
+| `session`, back to another conversation | 3 | 6,720 ms | 4,861 ms | **-28 %** | |
+| `long --ctx 262144`, 260,000 tokens | 1 | 356.3 s | 215.9 s | **-39 %** | +5.8 % |
+
+So the goals of v1.0 for 6,144, 150 and 750 tokens (6, 0.5 and 1.0 s) are all met now, with some room.
+
+**The text matters.** The prompts of the benchmark repeat themselves, so they need fewer rows of the n-gram table and fewer experts
+than real text. `bench --text FILE` takes the prompts from a file. The gains below are on real text (this repository's sources)
+unless a line says otherwise, in at least 3 pairs each.
+
+| Change | 750 tokens | 1,500 | 6,144 | Else |
+|---|---:|---:|---:|---|
+| The CPU leaves half of its output buffer to the split; copies made early end with the last router; the split prices the CPU's outputs | -7.9 % | -5.3 % | -29.4 % | 32,000: about -18 % |
+| The index scores four keys at once (kernel 4 to 5 times as fast) | | | | 32,000: -4.3 % (7 pairs); 260,000: -24 % (1 pair) |
+| Four threads read the n-gram rows (Windows) | -5.2 % | -4.5 % | -5.1 % | |
+| The copy engine brings the CPU's outputs to VRAM | -2.7 % | -4.7 % | -3.5 % | 32,000: -2.1 %; no gain at 300: +0.7 % over 10 pairs of 3 series |
+| Hardly any expert of a prompt is read directly any more, RAM tier of 12 GB | -4.2 % | -2.2 % | -0.3 % | `coding` prompts +9.0 %; nothing with a larger tier |
+| The reply ends before its snapshot is taken | | | | last text to end of stream: 21 to 0.05 ms |
+
+The last change but one was suspected of costing decode speed with all of the RAM: several series came out 0.5 to 1.3 %
+lower. The worst is `edit`, -1.3 % over 7 pairs, and -0.6 % without one disturbed pair. Counters settled it: while decoding,
+both versions read as many experts from the SSD and wait as long for them, and one build with the rule switched on and off
+shows +0.0 to +0.5 % (8 pairs).
+
+**Rejected:**
+
+| Idea | Result |
+|---|---|
+| Reading experts ahead of their layer | 750 to 6,144 tokens: -0.1 to +0.6 % with a RAM tier of 15.3 GB, -0.2 to -2.3 % with 12 GB. With 15.3 GB even a perfect guess gains nothing there: the GPU hardly waits for the SSD any more. Turns of 150 to 300 tokens gain 2 % with 15.3 GB and 4 to 9 % with 12 GB from a few experts a layer. Left for later. |
+| Waiting for the n-gram rows at layer 1 | -1.1 to -1.4 %, under the 2 % rule. |
+| A cap on how much one slow draft teaches the policy | Reverted before measuring: the bound on what drafts may cost would no longer hold. |
+
+## 6. Tests
+
+On the GPU, one suite after the other. "Passed" means every pinned hash, the logit bound of 0.3886 and bitwise equality.
+
+| Suite | Phase A (`7cca4bc`) | Phase B, prompts (`5a06c69`) |
+|---|---:|---:|
+| `hyperburn-sys`, `qwen4exp_gpu` | 72 of 72 | 78 of 79, see below |
+| `hyperburn-server`, `qwen4exp_gpu` | 5 of 5 | 5 of 5 |
+| `qwen35_gpu` of `hyperburn-sys` | not run | 18 of 18 |
+| `qwen35_gpu` of `hyperburn-runtime` / `hyperburn-server` | 10 / 1, all | 10 / 1, all |
+| `check_ops` | 0 failures | 0 failures |
+| `UD-Q6_K`: info, rounds with drafts, lent KV memory | 4 of 4 | 4 of 4 |
+
+`qwen4exp_pin_refusal_demotes_to_the_file_tier` failed: its output was right, but it looked for RAM hits in the last layer, whose
+places a prompt may take now. It looks at the first layer of each expert size since, and passes.
+
+The state of a conversation as bytes (ABI 7, not used yet): 10,003 tokens with `kv8` are 121 MB and take 37 ms to save and
+37 ms to load, a snapshot slot about 3 ms.

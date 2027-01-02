@@ -56,26 +56,26 @@ turns it on, on the SSD.
 e: &mut E) -> Result<(), EngineError>` takes the pending one. `PrefixCache::generate` leaves it pending; the next call to
 `generate` finishes it first if the caller did not.
 
-- [ ] Failing tests: `a_reply_is_done_before_its_snapshot` (the toy engine records the order of calls and the server's `Done`),
+- [x] Failing tests: `a_reply_is_done_before_its_snapshot` (the toy engine records the order of calls and the server's `Done`),
   `a_device_error_in_the_snapshot_unloads_the_engine_after_the_reply`, `a_reply_cut_by_a_stop_string_takes_no_snapshot`,
   `a_pending_snapshot_is_taken_before_the_next_request`.
-- [ ] Implement. The server sends `Done`, then calls `finish`, and treats a device error there as one in a request.
-- [ ] `Learned::learn`: cap `first_ms` and `chain_ms` in `lead` as `verify_ms` is capped. Test:
+- [x] Implement. The server sends `Done`, then calls `finish`, and treats a device error there as one in a request.
+- **Reverted (146ba9a), the bound on what drafts may cost would not hold:** `Learned::learn`: cap `first_ms` and `chain_ms` in `lead` as `verify_ms` is capped. Test:
   `one_slow_draft_does_not_stop_drafts`.
-- [ ] Measure `session` (follow-up times unchanged) and the time from the last token to `Done` through the server.
-- [ ] Commits: `perf(server): finish a reply before its snapshot`, `fix(runtime): do not let one slow draft stop drafts`.
+- [x] Measure `session` (follow-up times unchanged) and the time from the last token to `Done` through the server.
+- [x] Commits: `perf(server): finish a reply before its snapshot`, `fix(runtime): do not let one slow draft stop drafts`.
 
 ### Task 2: Profile of prompts
 
 **Files:** none in the repository. Scratch instrumentation, taken out again; the numbers go into the task's report.
 
-- [ ] For prompts of 150, 300, 750, 1,500, 6,144, 32,000 and 260,000 tokens (`--ctx 262144` for the last): time on the GPU by
+- [x] For prompts of 150, 300, 750, 1,500, 6,144, 32,000 and 260,000 tokens (`--ctx 262144` for the last): time on the GPU by
   part, waits by cause (copies, CPU experts, files), use of the link, use of the SSD, CPU time. Each with all experts in RAM or
   VRAM, and with 2,400 experts on the SSD (`--ram-budget`).
-- [ ] Bounds for B1, B2 and B3: what each prompt would take if file waits were zero, if the link and the CPU shared the misses
+- [x] Bounds for B1, B2 and B3: what each prompt would take if file waits were zero, if the link and the CPU shared the misses
   perfectly, and if `k_idx_score` read its keys once for 16 columns.
-- [ ] Name every other part that is worth 3 % or more of one of these prompts.
-- [ ] Decide with the rule: Task 3 is built if B1's bound is 4 % or more of the 6,144 or 750 prompt with experts on the SSD;
+- [x] Name every other part that is worth 3 % or more of one of these prompts.
+- [x] Decide with the rule: Task 3 is built if B1's bound is 4 % or more of the 6,144 or 750 prompt with experts on the SSD;
   Task 4's index part if its bound is 4 % of the 260,000 prompt; its follow-up part if the profile names a cause worth 4 % of
   the 750 prompt.
 
@@ -85,16 +85,19 @@ e: &mut E) -> Result<(), EngineError>` takes the pending one. `PrefixCache::gene
 - Modify: `native/engines/qwen4exp/qwen4exp_wide.cuh`, `qwen4exp_lookahead.cuh`, `qwen4exp_cuda.cu`
 - Test: `crates/hyperburn-sys/tests/qwen4exp_gpu.rs`
 
-- [ ] Failing GPU tests: `experts_read_ahead_change_no_bit` (6,144 and 750 tokens, a third of the experts on the SSD, against an
+**Result: reading ahead was dropped.** A prototype changed prompts of 750 to 6,144 tokens by -0.1 to +0.6 %. The `ram_place` step
+is built. Numbers: `docs/perf/2026-12-30-engine-speed-round-2.md`, section 5.
+
+- **Not written, nothing left to test:** failing GPU tests: `experts_read_ahead_change_no_bit` (6,144 and 750 tokens, a third of the experts on the SSD, against an
   engine without reading ahead), `a_failed_read_ahead_is_read_again`.
-- [ ] First: `ram_place` finds no place for the first layer of each expert size (0, 8, 32), so their experts are read one by one
+- [x] First: `ram_place` finds no place for the first layer of each expert size (0, 8, 32), so their experts are read one by one
   (683 reads, 530 ms of waits in one prompt of 6,144 tokens). They may take the place of the farthest later layer.
-- [ ] Without an oracle only 40 to 60 % of the experts read ahead are used: keep it limited, and off below about 300 tokens.
-- [ ] A wide pass of 512 columns or more reads the file-tier experts of the next one or two layers into places of layers that
+- **Dropped:** without an oracle only 40 to 60 % of the experts read ahead are used: keep it limited, and off below about 300 tokens.
+- **Dropped:** a wide pass of 512 columns or more reads the file-tier experts of the next one or two layers into places of layers that
   are done. Not into places that a later layer of this pass needs, and only while reads for the current layer do not wait.
-- [ ] Measure `agent`, `session`, `coding` on both model files, 3 alternating pairs, with the RAM as it is and with
+- [x] Measure `agent`, `session`, `coding` on both model files, 3 alternating pairs, with the RAM as it is and with
   `--ram-budget` as in Task 2.
-- [ ] Commit: `perf(qwen4exp): read a prompt's experts ahead of their layer`.
+- [x] Commit: `perf(qwen4exp): read no expert of a prompt past the queue`.
 
 ### Task 4: Share the CPU's output buffer, and time the early copies right
 
@@ -111,47 +114,47 @@ before Task 3. Each is measured and kept or dropped alone. Prototypes, with equa
 
 **Files:** `native/engines/qwen4exp/qwen4exp_wide.cuh`, `qwen4exp_engine.cuh`; test: `crates/hyperburn-sys/tests/qwen4exp_gpu.rs`
 
-- [ ] `cpu_early` uses at most half of `kCpuUses` places of a layer, so that the split always has the other half. The buffer keeps
+- [x] `cpu_early` uses at most half of `kCpuUses` places of a layer, so that the split always has the other half. The buffer keeps
   its size. A GPU test reads a prompt of 6,144 tokens in one pass and in short ones and compares the output bit for bit.
-- [ ] `copy_early` stops where the last router really runs. Not a constant factor: the engine learns from its own passes how
+- [x] `copy_early` stops where the last router really runs. Not a constant factor: the engine learns from its own passes how
   long it takes until a router has run (today `ms_per_col` stands for that), as it learns `ms_per_byte`. If a learned value
   does not gain what the factor of 0.5 gains, say why.
-- [ ] Look at the price of a copy in the split (30 % dearer: -6 to -9 % at 150 tokens, 0 to -3 % above). Same rule: learned or left.
-- [ ] Measure the three apart: `agent`, `session`, prompts of 6,144 and 32,000 tokens, `coding`.
-- [ ] Commits: `perf(qwen4exp): leave the split half of the CPU's output buffer`, `perf(qwen4exp): <early copies>`.
+- [x] Look at the price of a copy in the split (30 % dearer: -6 to -9 % at 150 tokens, 0 to -3 % above). Same rule: learned or left.
+- [x] Measure the three apart: `agent`, `session`, prompts of 6,144 and 32,000 tokens, `coding`.
+- [x] Commits: `perf(qwen4exp): leave the split half of the CPU's output buffer`, `perf(qwen4exp): <early copies>`.
 
 ### Task 9: Score four keys of the index at once
 
 **Files:** `native/engines/qwen4exp/qwen4exp_ops.cuh` (`k_idx_score`), its launch, `native/tools/qwen4exp_check/check_ops.cu`
 
-- [ ] `check_ops` compares every score with the kernel of today bit for bit, for 1 to `kIdxBatch` columns, every remainder and
+- [x] `check_ops` compares every score with the kernel of today bit for bit, for 1 to `kIdxBatch` columns, every remainder and
   positions from 1 to 262,079. The old kernel stays in the check tool only.
-- [ ] The prototype served four columns with one load of a key (8 and 16 at once were slower, 0.35 to 0.8 times). Built
+- [x] The prototype served four columns with one load of a key (8 and 16 at once were slower, 0.35 to 0.8 times). Built
   instead: four keys at once for one column, which is 4.1 to 4.7 times as fast as the old kernel with 64 columns.
-- [ ] Measure `long`, `long --ctx 262144` (1 pair), `agent`, `coding` (narrow passes must not get slower).
-- [ ] Commit: `perf(qwen4exp): score four keys of the index at once`.
+- [x] Measure `long`, `long --ctx 262144` (1 pair), `agent`, `coding` (narrow passes must not get slower).
+- [x] Commit: `perf(qwen4exp): score four keys of the index at once`.
 
 ### Task 10: Read n-gram rows with several threads, and wait for them later
 
 **Files:** the read queue behind `hyperburn_host_io` (runtime), `native/engines/qwen4exp/qwen4exp_cuda.cu` (rows of a pass), `bench`
 
-- [ ] The benchmark's text repeats and hides this cost: `bench` can read its prompts from a text file, and the measurement uses
+- [x] The benchmark's text repeats and hides this cost: `bench` can read its prompts from a text file, and the measurement uses
   one that does not repeat (the repository's own source code and documents).
-- [ ] Rows are read by several threads (4 in the prototype). Experts keep their order and their share of the drive. Tests: a
+- [x] Rows are read by several threads (4 in the prototype). Experts keep their order and their share of the drive. Tests: a
   failed row read is an error as today, a failed expert read is read again, no buffer is used after the queue ends.
-- [ ] The pass waits for its rows where layer 1 is launched, not at its start.
-- [ ] Measure 750, 1,500, 6,144 tokens of both texts, `coding`, `edit`.
-- [ ] Commits: `feat(bench): prompts from a text file`, `perf(runtime): <threads>`, `perf(qwen4exp): <wait later>`.
+- **Dropped (-1.1 to -1.4 %):** the pass waits for its rows where layer 1 is launched, not at its start.
+- [x] Measure 750, 1,500, 6,144 tokens of both texts, `coding`, `edit`.
+- [x] Commits: `feat(bench): prompts from a text file`, `perf(runtime): <threads>`, `perf(qwen4exp): <wait later>`.
 
 ### Task 11: Copy the CPU's outputs to VRAM instead of fetching them with a kernel
 
 **Files:** `native/engines/qwen4exp/qwen4exp_wide.cuh`, `qwen4exp_cuda.cu`, `qwen4exp_engine.cuh`
 
-- [ ] The copy engine brings the CPU's outputs of a batch to VRAM; the kernel that adds them reads VRAM. Wide passes only.
-- [ ] The buffer (64 MiB in the prototype) is counted by `vram_bytes` and the planner. Make it as small as the gain allows: 64 MiB
+- [x] The copy engine brings the CPU's outputs of a batch to VRAM; the kernel that adds them reads VRAM. Wide passes only.
+- [x] The buffer (64 MiB in the prototype) is counted by `vram_bytes` and the planner. Make it as small as the gain allows: 64 MiB
   are about 34 expert slots, and decoding has fewer then.
-- [ ] Measure `agent`, `session`, 6,144 and 32,000 tokens, `coding` and `edit` (fewer slots).
-- [ ] Commit: `perf(qwen4exp): copy the CPU's outputs to VRAM`.
+- [x] Measure `agent`, `session`, 6,144 and 32,000 tokens, `coding` and `edit` (fewer slots).
+- [x] Commit: `perf(qwen4exp): copy the CPU's outputs to VRAM`.
 
 ### Task 5: Hand out and take back a conversation's state
 
@@ -180,14 +183,14 @@ hyperburn_status (*slot_load)(hyperburn_engine *, int32_t slot, int32_t pos, con
 with `hyperburn_kv_part { int32_t from, to; const void *data; uint64_t bytes; }`, and `ModelInfo::slot_bytes` and
 `ModelInfo::state_format: String` (engine, format version, KV mode), empty for an engine without this.
 
-- [ ] Failing GPU tests, for `fp16`, `kv8`, `k8v4` and for KV in RAM (`kv_vram_mib`):
+- [x] Failing GPU tests, for `fp16`, `kv8`, `k8v4` and for KV in RAM (`kv_vram_mib`):
   `a_conversation_taken_back_equals_one_that_stayed` (6,000 tokens and 300 decoded ones, another conversation in between, then
   64 more tokens: logits, drafts and tokens bit-equal), in one part and in three; `kv_load_drops_all_slots`; wrong sizes, gaps
   and positions past the end are refused and leave the engine usable.
-- [ ] Implement: copies go through pinned memory that exists already (the staging of `load_ram_tier` or a snapshot's); no new
+- [x] Implement: copies go through pinned memory that exists already (the staging of `load_ram_tier` or a snapshot's); no new
   VRAM. `kv_load` calls `reserve_kv(n)` before it writes.
-- [ ] Measure saving and loading 10,000 tokens: at most 150 ms each.
-- [ ] Commit: `feat(engine): hand out and take back a conversation's state (ABI 7)`.
+- [x] Measure saving and loading 10,000 tokens: at most 150 ms each.
+- [x] Commit: `feat(engine): hand out and take back a conversation's state (ABI 7)`.
 
 ### Task 6: Keep the last conversations in RAM
 

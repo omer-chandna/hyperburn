@@ -133,8 +133,8 @@ fetches them while the GPU is busy with other blocks.
 - **26 % of the experts on the SSD:** prompts of 750, 1,500 and 6,144 tokens took as long as before, those of 150 and
   300 tokens 2 % less.
 - **42 %:** 150, 300 and 750 tokens took 9, 4 and 2 % less time, 1,500 and 6,144 tokens less than 1 %.
-- **A perfect guess** of the next layer's experts saved nothing from 750 tokens on, at either share. But nothing was
-  decoded between those prompts. After 128 decoded tokens a prompt of 750 waits some 40 ms for reads with 42 % on the
+- **A perfect guess** of the next layer's experts saved nothing from 750 tokens on, at either share. But only two tokens
+  were decoded between those prompts. After 128 decoded tokens a prompt of 750 waits some 40 ms for reads with 42 % on the
   SSD, and there a good guess may save more.
 
 ### 4.4 Saved state
